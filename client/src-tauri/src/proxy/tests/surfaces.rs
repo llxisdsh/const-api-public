@@ -468,7 +468,7 @@
                 r#"{ "type":"response.create", "model":"model-ws:free", "input":[{"role":"user","content":"stable cache prefix"}],"store":false,"prompt_cache_key":"keep" }"#,
                 r#"{ "type":"response.create", "model":"model-ws:free", "previous_response_id":"resp-wire-0","input":[],"store":false,"metadata":{"model":"model-ws:free","opaque":"unchanged"} }"#,
             ];
-            assert!(matches!(select_responses_websocket_route(&shared, &warp::http::HeaderMap::new(), frames[0].as_bytes()), ResponsesWebsocketRoute::Native(_)));
+            assert!(matches!(select_responses_websocket_route(&shared, &shared.config_snapshot(), &warp::http::HeaderMap::new(), frames[0].as_bytes()), ResponsesWebsocketRoute::Native(_)));
             let (proxy_address, proxy_server) = crate::bind_ephemeral!(crate::proxy_routes(shared), ([127,0,0,1],0));
             let proxy_task = tokio::spawn(proxy_server);
             let mut request = format!("ws://{proxy_address}/v1/responses").into_client_request().unwrap();
@@ -568,7 +568,7 @@
         assert!(completed.to_text().unwrap().contains("response.completed"));
         wait_idle("ws-stable-old").await;
         assert_eq!(shared.preferred_local_model_route(&key, context, now_unix()), Some(model_quota_route_key("ws-stable-new", "model-ws")), "an older bound socket cannot pull the shared session back");
-        match select_responses_websocket_route(&shared, &headers, success.as_bytes()) {
+        match select_responses_websocket_route(&shared, &shared.config_snapshot(), &headers, success.as_bytes()) {
             ResponsesWebsocketRoute::Native(route) => assert_eq!(route.channel().id, "ws-stable-new"),
             _ => panic!("expected the last completed native route"),
         }
@@ -633,10 +633,27 @@
     async fn responses_websocket_http_bridge_replays_a_custom_tool_call_before_its_output() {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+        async fn expect_completed(
+            socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        ) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let frame = socket.next().await.expect("response frame").expect("response message");
+                    let event: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+                    match event["type"].as_str() {
+                        Some("response.completed") => break,
+                        Some("error" | "response.failed") => panic!("bridge rejected the turn: {event}"),
+                        _ => {}
+                    }
+                }
+            }).await.expect("response terminal frame");
+        }
+
         let upstream_requests = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
         let upstream_requests_filter = upstream_requests.clone();
         let upstream = warp::post()
             .and(warp::path!("v1" / "responses"))
+            .and(warp::header::exact("accept-encoding", "identity"))
             .and(warp::body::json())
             .map(move |body: serde_json::Value| {
                 let mut requests = upstream_requests_filter
@@ -647,13 +664,13 @@
                     concat!(
                         "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_bridge_tool\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
                         "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"custom_tool_call\",\"call_id\":\"call_bridge_tool\",\"name\":\"exec\",\"input\":\"text('ok')\"}}\n\n",
-                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bridge_tool\",\"status\":\"completed\",\"output\":[]}}\n\n",
+                        "event: response.completed\ndata: {\"response\":{\"id\":\"resp_bridge_tool\",\"status\":\"completed\",\"output\":[]}}\n\n",
                         "data: [DONE]\n\n"
                     )
                 } else {
                     concat!(
                         "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_bridge_final\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
-                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bridge_final\",\"status\":\"completed\",\"output\":[]}}\n\n",
+                        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_bridge_final\",\"status\":\"completed\",\"model\":\"upstream-alias\",\"store\":true,\"output\":[]}}\n\n",
                         "data: [DONE]\n\n"
                     )
                 };
@@ -667,11 +684,11 @@
         config.api_key = "sk-local-websocket-bridge".to_string();
         config.account_device_api_key.clear();
         config.prefer_local_supply = true;
-        config.channels = vec![openai_api_channel(
-            "websocket-bridge-channel",
-            "model-bridge",
-            &format!("http://{upstream_address}/v1"),
-        )];
+        let base_url = format!("http://{upstream_address}/v1");
+        config.channels = vec![
+            openai_api_channel("websocket-bridge-channel", "model-bridge", &base_url),
+            openai_api_channel("websocket-bridge-next", "model-next", &base_url),
+        ];
         let shared = Arc::new(ProxyShared::from_config(
             normalize_config(config),
             Client::new(),
@@ -684,6 +701,7 @@
         let mut request = format!("ws://{proxy_address}/v1/responses")
             .into_client_request()
             .expect("client websocket request");
+        request.headers_mut().insert("accept-encoding", "gzip".parse().unwrap());
         request.headers_mut().insert(
             "authorization",
             "Bearer sk-local-websocket-bridge"
@@ -712,29 +730,13 @@
             .await
             .expect("first client frame");
 
-        loop {
-            let event = client
-                .next()
-                .await
-                .expect("first response terminal frame")
-                .expect("first response message")
-                .into_text()
-                .expect("first response text");
-            if serde_json::from_str::<serde_json::Value>(&event)
-                .ok()
-                .and_then(|event| event.get("type").cloned())
-                == Some(serde_json::json!("response.completed"))
-            {
-                break;
-            }
-        }
+        expect_completed(&mut client).await;
 
         client
             .send(tokio_tungstenite::tungstenite::Message::Text(
                 serde_json::json!({
                     "type": "response.create",
-                    "model": "model-bridge",
-                    "store": false,
+                    "store": true,
                     "stream": true,
                     "previous_response_id": "resp_bridge_tool",
                     "input": [{
@@ -749,27 +751,23 @@
             .await
             .expect("tool output client frame");
 
-        loop {
-            let event = client
-                .next()
-                .await
-                .expect("second response terminal frame")
-                .expect("second response message")
-                .into_text()
-                .expect("second response text");
-            if serde_json::from_str::<serde_json::Value>(&event)
-                .ok()
-                .and_then(|event| event.get("type").cloned())
-                == Some(serde_json::json!("response.completed"))
-            {
-                break;
-            }
+        expect_completed(&mut client).await;
+
+        for frame in [
+            serde_json::json!({"type":"response.create","previous_response_id":"resp_bridge_final","input":"continue"}),
+            serde_json::json!({"type":"response.create","model":"model-next","input":"switch model"}),
+            serde_json::json!({"type":"response.create","input":"continue on the new model"}),
+        ] {
+            client.send(tokio_tungstenite::tungstenite::Message::Text(frame.to_string().into()))
+                .await.expect("follow-up frame");
+            expect_completed(&mut client).await;
         }
 
         {
             let requests = upstream_requests.lock().expect("upstream requests");
-            assert_eq!(requests.len(), 2);
+            assert_eq!(requests.len(), 5);
             let continuation = &requests[1];
+            assert_eq!(continuation["model"], "model-bridge");
             assert!(continuation.get("previous_response_id").is_none());
             let input = continuation["input"]
                 .as_array()
@@ -779,6 +777,11 @@
             assert_eq!(input[1]["call_id"], "call_bridge_tool");
             assert_eq!(input[2]["type"], "custom_tool_call_output");
             assert_eq!(input[2]["call_id"], "call_bridge_tool");
+            assert_eq!(requests[2]["model"], "model-bridge");
+            assert_eq!(requests[2]["previous_response_id"], "resp_bridge_final");
+            assert_eq!(requests[2]["input"], serde_json::json!([{"role":"user","content":"continue"}]));
+            assert_eq!(requests[3]["model"], "model-next");
+            assert_eq!(requests[4]["model"], "model-next");
         }
         let _ = client.close(None).await;
         proxy_task.abort();
@@ -925,24 +928,36 @@
 
         for (safe, output_started, error_code) in [
             (true, false, "websocket_unavailable"),
+            (true, false, "no_supplier_duplex_route"),
             (false, false, "first_frame_timeout"),
             (true, true, "websocket_unavailable"),
         ] {
-            let requests = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+            let compatible_local = error_code == "no_supplier_duplex_route" || !safe || output_started;
+            let requests = Arc::new(StdMutex::new(Vec::new()));
             let captured = requests.clone();
-            let http = warp::path!("v1" / "responses").and(warp::post())
+            let http = warp::path::full().and(warp::post())
+                .and(warp::header::optional::<String>(PLATFORM_MODEL_ROUTE_MODE_HEADER))
                 .and(warp::header::optional::<String>("content-encoding"))
                 .and(warp::body::bytes())
-                .map(move |encoding: Option<String>, body: bytes::Bytes| {
+                .map(move |path: warp::path::FullPath, mode: Option<String>, encoding: Option<String>, body: bytes::Bytes| {
                     let raw = if encoding.as_deref() == Some("zstd") {
                         zstd::stream::decode_all(std::io::Cursor::new(body)).unwrap()
                     } else { body.to_vec() };
                     let body: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-                    captured.lock().unwrap().push(body);
+                    captured.lock().unwrap().push((path.as_str().to_owned(), body));
+                    if compatible_local && path.as_str() == "/v1/responses" {
+                        assert_eq!(mode.as_deref(), Some("exact-only"));
+                        return warp::http::Response::builder()
+                            .status(503)
+                            .header(PLATFORM_MODEL_ROUTE_MODE_APPLIED_HEADER, "exact-only")
+                            .header(PLATFORM_UPSTREAM_ATTEMPTS_USED_HEADER, "0")
+                            .header(PLATFORM_MODEL_FALLBACK_SAFE_HEADER, "1")
+                            .body(r#"{"error":{"message":"no exact route"}}"#).unwrap().into_response();
+                    }
                     warp::reply::with_header(
                         "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp-bridge\",\"status\":\"completed\",\"output\":[]}}\n\n",
                         "content-type", "text/event-stream",
-                    )
+                    ).into_response()
                 });
             let (http_address, server) = crate::bind_ephemeral!(http, ([127, 0, 0, 1], 0));
             let http_task = tokio::spawn(server);
@@ -963,6 +978,9 @@
                 let open: SupplierMessage = serde_json::from_str(
                     &socket.next().await.unwrap().unwrap().into_text().unwrap(),
                 ).unwrap();
+                if compatible_local {
+                    assert_eq!(open.payload["request"]["headers"][PLATFORM_MODEL_ROUTE_MODE_HEADER][0], "exact-only");
+                }
                 socket.send(WsMessage::Text(serde_json::json!({
                     "id":open.id,"type":"platform_duplex_opened","payload":{"ok":true}
                 }).to_string().into())).await.unwrap();
@@ -997,6 +1015,15 @@
             config.api_key = "sk-local-first-frame".into();
             config.account_device_api_key = "sk-device-test".into();
             config.channels.clear();
+            if compatible_local {
+                config.prefer_local_supply = true;
+                let mut local = verified_openai_channel("local-compatible", &["model-b"], &format!("http://{http_address}/compatible/v1"));
+                local.api_format = "openai_responses".into();
+                local.supported_protocols = vec!["openai_responses".into()];
+                local.surface_bindings[0].protocols[0].protocol = "openai_responses".into();
+                config.channels.push(local);
+                configure_model_compatibility_pair(&mut config, "platform-model", "model-b");
+            }
             config.endpoints = vec![Endpoint {
                 server_id: String::new(), name: "first-frame-probe".into(), enabled: true,
                 base_url: format!("http://{http_address}"),
@@ -1033,9 +1060,17 @@
                 let requests = requests.lock().unwrap();
                 if safe && !output_started {
                     assert_eq!(event["type"], "response.completed", "{event}");
-                    assert_eq!(requests.len(), 1, "exactly one HTTP bridge submission");
+                    let (path, body) = requests.last().unwrap();
+                    if compatible_local {
+                        assert_eq!(requests.len(), 2, "one pre-execution exact-route rejection and one local inference");
+                        assert_eq!(requests[0].0, "/v1/responses");
+                        assert_eq!(path, "/compatible/v1/responses");
+                        assert_eq!(body["model"], "model-b");
+                    } else {
+                        assert_eq!(requests.len(), 1, "exactly one HTTP bridge submission");
+                    }
                     for field in ["input", "tools", "instructions", "reasoning", "future"] {
-                        assert!(requests[0][field] == create[field], "lost {field}");
+                        assert!(body[field] == create[field], "lost {field}");
                     }
                 } else {
                     assert_eq!(event["error"]["code"], error_code);
@@ -1101,6 +1136,7 @@
                 .expect("platform open text");
             let open: SupplierMessage = serde_json::from_str(&open).expect("platform open JSON");
             assert_eq!(open.kind, "platform_duplex_open");
+            assert_eq!(open.payload["request"]["headers"][PLATFORM_MODEL_ROUTE_MODE_HEADER][0], "exact-only");
             socket
                 .send(WsMessage::Text(
                     serde_json::json!({
@@ -1249,7 +1285,9 @@
         config.account_device_api_key = "sk-platform-device".to_string();
         config.prefer_local_supply = true;
         config.protect_outgoing_secrets = true;
-        config.channels.clear();
+        // A ready local substitute must leave the platform's exact model on duplex.
+        config.channels = vec![local_model_channel(&["model-b"], &format!("http://{platform_address}/v1"))];
+        configure_model_compatibility_pair(&mut config, "platform-model", "model-b");
         config.endpoints = vec![Endpoint {
             server_id: String::new(),
             name: "mock-platform".to_string(),

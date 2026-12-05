@@ -82,7 +82,7 @@ describe("MarketPricesModal", () => {
     const id = snapshot.models[0].model;
     invoke.mockResolvedValue({ data: {
       ...snapshot, model_index: [id], models: [snapshot.models[0]],
-      model_directory: [{ id, imageInput: true, contextTokens: 128000 }],
+      model_directory: [{ id, operations: ["openai.audio_speech"], imageInput: true, outputs: ["audio"], contextTokens: 128000 }],
     } });
     directory.mockResolvedValue([{
       id, local: ["openai.images_edits"], platform: null, imageInput: false, outputs: ["image"], contextTokens: 64000,
@@ -90,17 +90,31 @@ describe("MarketPricesModal", () => {
     render(<MarketPricesModal platformAvailable onClose={vi.fn()} />);
     const filter = screen.getByRole("combobox", { name: "筛选模型用途" });
     const modelRow = async () => within((await screen.findByRole("heading", { name: id })).closest("article")!);
-    expect((await modelRow()).getByLabelText("所属")).toHaveTextContent("本机 / 平台");
-    await user.selectOptions(filter, "imageInput");
+    const all = await modelRow();
+    expect(all.getByLabelText("所属")).toHaveTextContent("本机 / 平台");
+    expect(all.getByText(/128K 上下文/)).toBeInTheDocument();
+    expect(all.queryByText("目录声明的输出类型")).not.toBeInTheDocument();
+    await user.click(all.getByRole("button", { name: `展开 ${id} 的详情` }));
+    expect(all.getByText("图片 · 音频")).toBeInTheDocument();
+    await user.click(all.getByRole("button", { name: `收起 ${id} 的详情` }));
+    await user.selectOptions(filter, "speech");
     const platformRow = await modelRow();
     expect(platformRow.getByLabelText("所属")).toHaveTextContent(/^平台$/);
-    expect(platformRow.getByText("支持图片输入 · 128K 上下文")).toBeInTheDocument();
+    expect(platformRow.getByText("文字配音 · 128K 上下文")).toBeInTheDocument();
+    await user.click(platformRow.getByRole("button", { name: `展开 ${id} 的详情` }));
+    expect(platformRow.getByText("音频")).toBeInTheDocument();
+    expect(platformRow.queryByText("图片")).not.toBeInTheDocument();
+    await user.click(platformRow.getByRole("button", { name: `收起 ${id} 的详情` }));
     await user.selectOptions(filter, "edit");
     const localRow = await modelRow();
     expect(localRow.getByLabelText("所属")).toHaveTextContent(/^本机$/);
     expect(localRow.getByText("改图 · 64K 上下文")).toBeInTheDocument();
     expect(localRow.getByLabelText("输入")).toHaveTextContent("—");
-    expect(localRow.getByRole("button", { name: /计费明细/ })).toBeDisabled();
+    expect(localRow.getByLabelText("所属")).not.toHaveAttribute("title", expect.stringContaining("平台渠道"));
+    await user.click(localRow.getByRole("button", { name: `展开 ${id} 的详情` }));
+    expect(localRow.getByText("图片")).toBeInTheDocument();
+    expect(localRow.queryByText("音频")).not.toBeInTheDocument();
+    expect(localRow.queryByText(/目录 ¥/)).not.toBeInTheDocument();
   });
 
   test("filters the entire live directory by operation and keeps local and platform evidence separate", async () => {
@@ -109,6 +123,7 @@ describe("MarketPricesModal", () => {
     const listed = Array.from({ length: 11 }, (_, i) => ({ id: `text-${i}` }));
     invoke.mockResolvedValue({ data: { ...snapshot, model_index: listed.map((m) => m.id), models: [],
       model_directory: [...listed, { id: "qwen-image" }, { id: "platform-canvas", operations: [generate] },
+        { id: "image-auto", outputs: ["image"] }, { id: "k3-edit", operations: [edit], outputs: ["image"] },
         { id: "voice", operations: ["openai.audio_speech"] }, { id: "audio-chat", outputs: ["audio"] }] } });
     directory.mockResolvedValue([
       { id: "qwen-image", local: [generate, edit], platform: null, outputs: ["image"] },
@@ -119,35 +134,94 @@ describe("MarketPricesModal", () => {
     ]);
     render(<MarketPricesModal platformAvailable onClose={vi.fn()} />);
     const filter = await screen.findByRole("combobox", { name: "筛选模型用途" });
+    expect(within(filter).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "全部用途", "文生图", "改图", "生成或处理视频", "文字配音", "生成音乐",
+    ]);
     await user.selectOptions(filter, "generate");
     const qwen = (await screen.findByRole("heading", { name: "qwen-image" })).closest("article")!;
     expect(within(qwen).getByLabelText("所属")).toHaveTextContent(/^本机$/);
-    expect(within(qwen).getByText("生图 · 改图")).toBeInTheDocument();
+    expect(within(qwen).getByText("文生图 · 改图")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "platform-canvas" })).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "native-canvas" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "image-auto" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "k3-edit" })).not.toBeInTheDocument();
     expect(screen.queryByText("titan-embed-image")).not.toBeInTheDocument();
-    for (const [op, model] of [["edit","qwen-image"],["video","video"],["speech","voice"],["music","soundtrack"],["imageInput","titan-embed-image"]]) {
-      await user.selectOptions(filter, op);
-      await waitFor(() => expect(screen.getAllByRole("heading", { level: 3 }).map((c) => c.textContent)).toEqual([model]));
+    const tasks = {
+      edit: ["k3-edit", "qwen-image"], video: ["video"], speech: ["voice"],
+      music: ["soundtrack"],
+    };
+    for (const [task, models] of Object.entries(tasks)) {
+      await user.selectOptions(filter, task);
+      await waitFor(() => expect(screen.getAllByRole("heading", { level: 3 }).map((c) => c.textContent).sort()).toEqual(models));
     }
-    await user.selectOptions(filter, "audioOutput");
-    expect(await screen.findByRole("heading", { name: "audio-chat" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "soundtrack" })).toBeInTheDocument();
-    expect(screen.queryByText("titan-embed-image")).not.toBeInTheDocument();
+    await user.selectOptions(filter, "all");
+    const search = screen.getByRole("searchbox", { name: "搜索模型 ID" });
+    await user.type(search, "titan-embed-image");
+    expect(await screen.findByRole("heading", { name: "titan-embed-image" })).toBeInTheDocument();
+    expect(screen.queryByText("支持图片输入")).not.toBeInTheDocument();
+    await user.clear(search);
+    await user.type(search, "audio-chat");
+    const chat = within((await screen.findByRole("heading", { name: "audio-chat" })).closest("article")!);
+    expect(chat.queryByText("音频")).not.toBeInTheDocument();
+    await user.click(chat.getByRole("button", { name: "展开 audio-chat 的详情" }));
+    expect(chat.getByText("音频")).toBeInTheDocument();
+    expect(chat.getByText("当前渠道未列出可用的媒体生成操作。")).toBeInTheDocument();
+    expect(chat.queryByText("当前价格目录没有可展示的计费项。")).not.toBeInTheDocument();
     expect(directory).toHaveBeenCalledExactlyOnceWith({ localOnly: true });
   });
 
-  test("previews qualified image rates using their actual billing unit", async () => {
-    invoke.mockResolvedValue({data:{...snapshot, models:[{...snapshot.models[0], reference_components:[
-      {meter_kind:"image_output_unit",qualifier:"1k",unit:"per_image",price_usd:0.03},
-      {meter_kind:"image_output_unit",qualifier:"4k",unit:"per_image",price_usd:0.08},
-    ]}]}});
-    render(<MarketPricesModal platformAvailable cnyPerUSD={7} onClose={vi.fn()} />);
-    expect(await screen.findByText("目录 ¥0.21–¥0.56 · 图像输出 · 每张图像")).toBeInTheDocument();
+  test("keeps unattributed outputs in the all-tasks view on older combined directories", async () => {
+    const user = userEvent.setup();
+    const id = "legacy-canvas";
+    invoke.mockResolvedValue({ data: { ...snapshot, model_index: [], models: [] } });
+    directory.mockResolvedValue([{ id, local: ["openai.images_edits"], platform: [], imageInput: true, outputs: ["audio"] }]);
+    render(<MarketPricesModal platformAvailable onClose={vi.fn()} />);
+    await user.click(await screen.findByRole("button", { name: `展开 ${id} 的详情` }));
+    expect(screen.getByText("音频")).toBeInTheDocument();
+    const filter = screen.getByRole("combobox", { name: "筛选模型用途" });
+    await user.selectOptions(filter, "edit");
+    await waitFor(() => expect(screen.getByLabelText("所属")).toHaveTextContent(/^本机$/));
+    expect(screen.queryByText("音频")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: `展开 ${id} 的详情` })).toBeDisabled();
+    expect(directory).toHaveBeenCalledExactlyOnceWith({ localOnly: false });
   });
 
-  test("shows context capacity once without a separate variant rules section", async () => {
-    invoke.mockResolvedValue({data:{...snapshot, models:[{...snapshot.models[0], model:"claude-sonnet-4-6", context_tokens:1000000}], variant_rules:[{id:"const-1m-v2",suffix:"[1m]",mode:"multiplier",enabled:true,multiplier:1}]}});
+  test.each([
+    {
+      example: "qualified image rates",
+      rates: [
+        { meter_kind: "image_output_unit", qualifier: "1k", unit: "per_image", price_usd: 0.03 },
+        { meter_kind: "image_output_unit", qualifier: "4k", unit: "per_image", price_usd: 0.08 },
+      ],
+      label: "目录 ¥0.21–¥0.56 · 图像输出 · 每张图像",
+    },
+    {
+      example: "byte-priced speech",
+      rates: [{ meter_kind: "input_utf8_bytes", unit: "per_1m_bytes", price_usd: 15 }],
+      label: "目录 ¥105 · 输入文本字节 · 每百万 UTF-8 字节",
+    },
+    {
+      example: "completed music track",
+      rates: [{ meter_kind: "request", qualifier: "completed_music_track", unit: "per_request", price_usd: 0.04 }],
+      label: "目录 ¥0.28 · 每首",
+    },
+    {
+      example: "video output tokens",
+      rates: [{ meter_kind: "video_output_tokens", unit: "per_1m_tokens", price_usd: 7 }],
+      label: "目录 ¥49 · 视频输出 · 每百万 Token",
+    },
+  ])("previews $example with its billing unit", async ({ rates, label }) => {
+    invoke.mockResolvedValue({ data: { ...snapshot, models: [{ ...snapshot.models[0], reference_components: rates }] } });
+    render(<MarketPricesModal platformAvailable cnyPerUSD={7} onClose={vi.fn()} />);
+    expect(await screen.findByText(label)).toBeInTheDocument();
+  });
+
+  test.each([
+    { context_tokens: 1000000 },
+    { context_tokens: 200000, max_context_tokens: 1000000, input_tokens: 900000 },
+    { context_tokens: 200000, input_tokens: 1000000 },
+  ])("shows the largest available quote capacity once for %j", async (limits) => {
+    invoke.mockResolvedValue({data:{...snapshot, models:[{...snapshot.models[0], model:"claude-sonnet-4-6", ...limits}], variant_rules:[{id:"const-1m-v2",suffix:"[1m]",mode:"multiplier",enabled:true,multiplier:1}]}});
     render(<MarketPricesModal platformAvailable onClose={vi.fn()} />);
     await screen.findByRole("heading", {name:"claude-sonnet-4-6"});
     expect(screen.getByText("1M 上下文")).toBeInTheDocument();
@@ -685,7 +759,7 @@ describe("MarketPricesModal", () => {
       <MarketPricesModal platformAvailable={false} onClose={vi.fn()} />,
     );
     const row = (await screen.findByRole("heading", { name: "private-canvas" })).closest("article")!;
-    expect(within(row).getByText("生图 · 32K 上下文")).toBeInTheDocument();
+    expect(within(row).getByText("文生图 · 32K 上下文")).toBeInTheDocument();
     expect(within(row).getByLabelText("所属")).toHaveTextContent(/^本机$/);
     expect(within(row).getByLabelText("输入")).toHaveTextContent("—");
     expect(directory).toHaveBeenCalledExactlyOnceWith({ localOnly: true });

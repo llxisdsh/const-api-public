@@ -21,7 +21,9 @@ async fn openrouter_account_refresh_reaches_compact_media_discovery_with_skill_d
             {"id":"qwen/qwen-image-3","architecture":image,"supported_parameters":{"input_references":{"min":0,"max":3}}},
             {"id":"minimax/minimax-h3-image","architecture":image,"supported_parameters":{"input_references":{"min":1,"max":2}}},
             {"id":"openrouter/auto","architecture":image,"supported_parameters":{"input_references":{"min":0,"max":2}}}
-        ]}))));
+        ]}))))
+        .or(warp::post().and(warp::path!("v1" / "videos")).and(warp::body::json())
+            .map(|body: serde_json::Value| warp::reply::json(&body)));
     let (addr, server) = crate::bind_ephemeral!(route, ([127, 0, 0, 1], 0));
     let server = tokio::spawn(server);
     let mut channel = crate::channel_from_supplier("router".into(), &crate::default_supplier_config());
@@ -42,6 +44,21 @@ async fn openrouter_account_refresh_reaches_compact_media_discovery_with_skill_d
     let registered_ops = registration.payload["channels"][0]["supported_operations"].as_array().unwrap();
     assert!(registered_ops.contains(&json!(crate::image_models::GENERATE)));
     assert!(registered_ops.contains(&json!(crate::image_models::EDIT)));
+    assert!(registered_ops.contains(&json!(crate::media_models::VIDEO)));
+    // Replay the platform's short request name and the negotiated account model
+    // against a loopback HTTP supplier, with the actual executor and wire body.
+    let video = crate::channel_executor::execute_channel_request(
+        &crate::short_http_client(), &channel, crate::channel_executor::ChannelRequest {
+            method: reqwest::Method::POST, path: "/v1/videos".into(), raw_query: String::new(),
+            has_query: false, headers: reqwest::header::HeaderMap::new(),
+            body: bytes::Bytes::from_static(br#"{"model":"wan-3.0","prompt":"test","duration":5}"#),
+            stream_requested: Some(false), selected_upstream_model: Some("alibaba/wan-3.0".into()),
+            selected_target_protocol: None, cache_identity: None, safety_identifier: None,
+        },
+    ).await.unwrap();
+    assert_eq!(video.response.status(), reqwest::StatusCode::OK);
+    let sent: serde_json::Value = video.response.json().await.unwrap();
+    assert_eq!(sent, json!({"model":"alibaba/wan-3.0","prompt":"test","duration":5}));
     let evidence = registration.payload["channels"][0]["native_capabilities"].as_array().unwrap();
     let advertises = |suffix: &str, op: &str| evidence.iter().any(|e|
         e["source"] == "openrouter_images" && e["state"] == "supported"
@@ -56,7 +73,7 @@ async fn openrouter_account_refresh_reaches_compact_media_discovery_with_skill_d
     config.configure_image_skill = false;
     config.channels = vec![channel];
     let entries = local_model_entries(&config, &ready);
-    let resp = local_models_response(&config, crate::surface::ApiSurface::OpenAi, &entries, true).unwrap();
+    let resp = local_models_response(&config, crate::surface::ApiSurface::OpenAi, &entries, true, "fallback").unwrap();
     let body = crate::test_body_bytes(resp.into_body()).await.unwrap();
     let catalog = serde_json::from_slice(&body).unwrap();
     let found = crate::media_cli::discovery(&catalog).unwrap();
@@ -107,16 +124,21 @@ async fn native_media_directory_is_available_with_no_skill_or_local_supplier() {
     let mut config = default_config();
     config.configure_image_skill = false;
     config.channels.clear();
-    let platform = serde_json::json!({"data":[{"id":"studio-voice","const_api":{
-        "media_operations":[crate::media_models::SPEECH],"speech_stream_format":"sse"
-    }}]});
+    let speech = crate::media_models::SPEECH;
+    let request = serde_json::json!({"response_format":"mp3","max_output_seconds":120,"rounding":"ceil_seconds_per_file"});
+    let platform = serde_json::json!({"data":[
+        {"id":"studio-voice","const_api":{"media_operations":[speech],"speech_stream_format":"sse"}},
+        {"id":"seed-audio-1-0","const_api":{"media_operations":[speech],"platform_media_pricing":{(speech):{"openrouter_request":request}}}}
+    ]});
     for prefer_local in [true, false] {
         let response = merge_local_models_response(warp::reply::json(&platform).into_response(), &config,
             crate::surface::ApiSurface::OpenAi, &[], prefer_local, true).await.unwrap();
         let bytes = crate::test_body_bytes(response.into_body()).await.unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(payload["data"][0]["const_api"]["media_operations"], serde_json::json!([crate::media_models::SPEECH]));
-        assert_eq!(payload["data"][0]["const_api"]["speech_stream_format"], "sse");
+        let directory = crate::media_cli::discovery(&payload).unwrap();
+        assert_eq!(directory["speech"], serde_json::json!(["seed-audio-1-0","studio-voice"]));
+        assert_eq!(directory["platform_pricing"]["seed-audio-1-0"][speech]["openrouter_request"], request);
+        assert_eq!(directory["speech_sse"], serde_json::json!(["studio-voice"]));
     }
 }
 
@@ -189,10 +211,82 @@ async fn model_discovery_rules_survive_local_merge_on_all_surfaces() {
 }
 
 #[tokio::test]
+async fn dev_local_tool_catalog_reads_admin_rules_without_importing_platform_models() {
+    use crate::model_discovery::{self, CATALOG_HEADER, POLICY_SOURCE_FIELD};
+    use crate::tool_model_injection::ToolModelInjectionSettings;
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let platform = warp::path!("v1" / "models").and(warp::get())
+        .and(warp::header::exact("authorization", "Bearer sk-platform-device"))
+        .and(warp::header::exact(CATALOG_HEADER, "compact-v1"))
+        .map(move || {
+            if count.fetch_add(1, SeqCst) == 0 {
+                return warp::reply::with_status("unavailable", StatusCode::SERVICE_UNAVAILABLE).into_response();
+            }
+            warp::reply::json(&json!({
+                "data": [{"id":"platform-only"}],
+                "const_api_model_presentation": {"schema_version":1,"rules":[
+                    {"pattern":"local-old","hidden":true},
+                    {"pattern":"local-*","hidden":false},
+                    {"pattern":"platform-*","hidden":false}
+                ]}
+            })).into_response()
+        });
+    let (upstream, server) = crate::bind_ephemeral!(platform, ([127,0,0,1], 0));
+    let platform = tokio::spawn(server);
+    let shared = model_catalog_test_shared(upstream, Duration::from_secs(2));
+    {
+        let mut cfg = shared.live_config.lock().unwrap();
+        cfg.development_request_route = DevRequestRoute::LocalOnly;
+        cfg.allow_model_equivalence = false;
+        cfg.channels = vec![local_model_channel(&["local-new", "local-old", "unlisted"], "http://127.0.0.1:9/v1")];
+    }
+    let (address, server) = crate::bind_ephemeral!(crate::proxy_routes(shared.clone()), ([127,0,0,1], 0));
+    let listener = tokio::spawn(server);
+    let mut cfg = (*shared.config_snapshot()).clone();
+    cfg.listen = address.to_string();
+    let settings_read = || async { model_discovery::read_tool_catalog(&cfg).await.unwrap() };
+    let ordinary = Client::new().get(format!("http://{address}/v1/models")).bearer_auth(&cfg.api_key)
+        .send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(ordinary[POLICY_SOURCE_FIELD], "fallback");
+    assert_eq!(reads.load(SeqCst), 0);
+
+    let restricted = ToolModelInjectionSettings { all_models: false, extra_models: vec!["unlisted".into()] };
+    let failed = settings_read().await;
+    assert_eq!(restricted.select_from_payload("opencode", &failed).unwrap_err(), "TOOL_MODEL_RECOMMENDATIONS_UNAVAILABLE");
+    assert_eq!(ToolModelInjectionSettings::default().select_from_payload("opencode", &failed).unwrap().len(), 3);
+    for _ in 0..2 {
+        let payload = settings_read().await;
+        assert_eq!(payload[POLICY_SOURCE_FIELD], "platform");
+        let rules = model_discovery::ModelPresentation::recommendations_from_payload(&payload).unwrap().unwrap();
+        assert_eq!(rules.recommended_patterns(), ["local-*", "platform-*"]);
+        let selected = restricted.select_from_payload("opencode", &payload).unwrap();
+        assert_eq!(selected.iter().map(|model| model.id.as_str()).collect::<Vec<_>>(), ["local-new", "unlisted"]);
+        let entries = payload["data"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry["const_api"]["operations_by_source"].get("platform").is_none()));
+    }
+    assert_eq!(reads.load(SeqCst), 2, "reuse the successful compact platform snapshot");
+    shared.live_config.lock().unwrap().development_request_route = DevRequestRoute::PlatformOnly;
+    let payload = settings_read().await;
+    assert_eq!(payload["data"].as_array().unwrap().len(), 1);
+    assert_eq!(payload["data"][0]["id"], "platform-only");
+    shared.live_config.lock().unwrap().development_request_route = DevRequestRoute::LocalOnly;
+    shared.platform_api_key.lock().unwrap().clear();
+    assert_eq!(settings_read().await[POLICY_SOURCE_FIELD], "fallback");
+    assert_eq!(reads.load(SeqCst), 2);
+    listener.abort();
+    platform.abort();
+}
+
+#[tokio::test]
 async fn local_model_sorting_does_not_invent_admin_recommendations() {
     let config = default_config();
     let response = local_models_response(&config, crate::surface::ApiSurface::OpenAi,
-        &[serde_json::json!({"id":"gpt-test"})], true).unwrap();
+        &[serde_json::json!({"id":"gpt-test"})], true, "fallback").unwrap();
     let payload: serde_json::Value = serde_json::from_slice(&crate::test_body_bytes(response.into_body()).await.unwrap()).unwrap();
     assert!(crate::model_discovery::ModelPresentation::from_payload(&payload).is_some());
     assert!(crate::model_discovery::ModelPresentation::recommendations_from_payload(&payload).unwrap().is_none());

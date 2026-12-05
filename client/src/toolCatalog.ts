@@ -64,7 +64,7 @@ export const TOOL_CATALOG = {
   "claude-science": {
     tool: "claude-science",
     title: "Claude Science",
-    description: "Anthropic’s Claude Science is a public-beta research workbench for connecting scientific databases and compute environments, running specialist analyses, and keeping a reviewable evidence trail for work that must stand up to scrutiny.",
+    description: "Anthropic’s Claude Science is a public-beta research workbench for connecting scientific databases and compute environments, running specialist analyses, and keeping a reviewable evidence trail. Sign in with your Claude account to use it.",
     protocols: ["anthropic_messages"],
     defaultProtocol: "anthropic_messages",
     modelSyncPolicy: "none",

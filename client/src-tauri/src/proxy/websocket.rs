@@ -434,6 +434,7 @@ fn attach_upstream_websocket_count_snapshot(
 
 fn responses_websocket_terminal_metadata_from_value(
     event: &serde_json::Value,
+    receipt_status: Option<u16>,
 ) -> Option<ResponsesWebsocketTerminalMetadata> {
     let event_type = event.get("type").and_then(serde_json::Value::as_str)?;
     let default_status = match event_type {
@@ -471,6 +472,7 @@ fn responses_websocket_terminal_metadata_from_value(
         .or_else(|| error.and_then(|value| value.get("status_code")))
         .and_then(serde_json::Value::as_u64)
         .and_then(|status| u16::try_from(status).ok())
+        .or(receipt_status)
         .or_else(|| {
             error_code
                 .as_deref()
@@ -478,6 +480,8 @@ fn responses_websocket_terminal_metadata_from_value(
         })
         .unwrap_or_else(|| match error_code.as_deref() {
             Some("rate_limit_exceeded" | "slow_down") => 429,
+            Some(code) if crate::upstream_failure::responses_spend_limit_code(code) => 429,
+            Some("bio_policy" | "misalignment_policy_violation" | "cyber_policy") => 403,
             Some("server_is_overloaded" | "policy_capacity_unavailable" | "websocket_connection_limit_reached") => 503,
             Some("context_length_exceeded" | "invalid_request_error" | "previous_response_not_found" | "content_policy_violation") => 400,
             _ => default_status,
@@ -518,7 +522,7 @@ fn responses_websocket_terminal_metadata(
     text: &str,
 ) -> Option<ResponsesWebsocketTerminalMetadata> {
     let event = serde_json::from_str::<serde_json::Value>(text).ok()?;
-    responses_websocket_terminal_metadata_from_value(&event)
+    responses_websocket_terminal_metadata_from_value(&event, None)
 }
 
 fn responses_websocket_rejected_continuation(
@@ -594,6 +598,7 @@ fn normalize_unreplayable_codex_continuation_rejection(
 fn attach_responses_websocket_terminal_metadata(
     payload: &mut serde_json::Map<String, serde_json::Value>,
     metadata: &ResponsesWebsocketTerminalMetadata,
+    interrupt_forwarded: bool,
 ) {
     payload.insert(
         "provider_event_type".to_string(),
@@ -620,16 +625,12 @@ fn attach_responses_websocket_terminal_metadata(
         payload.insert("retry_after_seconds".to_string(), value.into());
     }
     if !(200..300).contains(&metadata.status) {
-        payload.insert(
-            "error_kind".to_string(),
-            metadata
-                .error_code
-                .as_ref()
-                .or(metadata.error_type.as_ref())
-                .cloned()
-                .unwrap_or_else(|| metadata.event_type.clone())
-                .into(),
-        );
+        let kind = if metadata.status == 499 && metadata.event_type == "response.cancelled" {
+            if interrupt_forwarded { "downstream_cancelled" } else { "upstream_cancelled" }
+        } else {
+            metadata.error_code.as_deref().or(metadata.error_type.as_deref()).unwrap_or(&metadata.event_type)
+        };
+        payload.insert("error_kind".into(), kind.into());
         payload
             .entry("failure_scope".to_string())
             .or_insert_with(|| "request".into());
@@ -669,7 +670,7 @@ fn supplier_responses_websocket_connect_error_payload(
     .as_object()
     .cloned()
     .unwrap_or_default();
-    attach_responses_websocket_terminal_metadata(&mut payload, &metadata);
+    attach_responses_websocket_terminal_metadata(&mut payload, &metadata, false);
     payload.insert(
         "failure_scope".to_string(),
         if metadata.status == 401 {
@@ -872,12 +873,13 @@ enum ResponsesWebsocketNativeRoute {
 enum ResponsesWebsocketLocalRoute {
     Native(ResponsesWebsocketNativeRoute),
     HttpBridge(&'static str),
+    Compatible,
     Unavailable,
 }
 
 enum ResponsesWebsocketRoute {
     Native(ResponsesWebsocketNativeRoute),
-    Platform,
+    Platform(PlatformModelRouteMode),
     HttpBridge(&'static str),
 }
 
@@ -931,12 +933,23 @@ fn http_surface_turn_admission(
     .map(Some)
 }
 
+enum SubscriptionWebsocketEnd<'a> {
+    Provider { status: u16, interrupt_forwarded: bool },
+    DownstreamCancelled,
+    Interrupted { stage: &'static str, cause: &'static str },
+    Classified(&'a serde_json::Map<String, serde_json::Value>),
+}
+
 struct NativeSubscriptionWebsocketRequest {
     config: SupplierConfig,
     request_body: String,
     model: String,
     started_at: std::time::Instant,
     raw_sse: String,
+    upstream_bytes: usize,
+    delivered_bytes: usize,
+    output: crate::protocol::stream::DeliveredStreamOutput,
+    delivered_output: bool,
     upstream_send_ms: Option<u64>,
     first_sse_event_ms: Option<u64>,
     first_meaningful_event_ms: Option<u64>,
@@ -972,6 +985,10 @@ impl NativeSubscriptionWebsocketRequest {
             model,
             started_at,
             raw_sse: String::new(),
+            upstream_bytes: 0,
+            delivered_bytes: 0,
+            output: crate::protocol::stream::DeliveredStreamOutput::new("openai_responses"),
+            delivered_output: false,
             upstream_send_ms: None,
             first_sse_event_ms: None,
             first_meaningful_event_ms: None,
@@ -993,10 +1010,17 @@ impl NativeSubscriptionWebsocketRequest {
         );
     }
 
+    fn mark_delivered(&mut self, bytes: usize) {
+        self.delivered_bytes += bytes;
+        self.delivered_output = self.output.produced;
+    }
+
     fn observe(&mut self, text: &str) -> Option<u16> {
+        self.upstream_bytes += text.len();
         let Ok(event) = serde_json::from_str::<serde_json::Value>(text) else {
             return None;
         };
+        self.output.observe_responses_frame(&event);
         let elapsed_ms = self
             .started_at
             .elapsed()
@@ -1022,10 +1046,9 @@ impl NativeSubscriptionWebsocketRequest {
             self.raw_sse.push_str("\n\n");
         }
         if let Some(usage) = self.upstream_usage.as_mut() {
-            usage.push(text.as_bytes());
-            usage.push(b"\n");
+            usage.observe_json(&event);
         }
-        let terminal = responses_websocket_terminal_metadata_from_value(&event);
+        let terminal = responses_websocket_terminal_metadata_from_value(&event, None);
         if let Some(terminal) = terminal.as_ref() {
             self.terminal_metadata = Some(terminal.clone());
         }
@@ -1034,11 +1057,19 @@ impl NativeSubscriptionWebsocketRequest {
 
     fn finalize(
         mut self,
-        status: u16,
-        failure_scope: Option<&str>,
+        end: SubscriptionWebsocketEnd<'_>,
         shared: Option<&ProxyShared>,
         channel: &ChannelConfig,
     ) {
+        let (status, failure_scope) = match end {
+            SubscriptionWebsocketEnd::Provider { status, .. } => (status, (status == 499).then_some("request")),
+            SubscriptionWebsocketEnd::DownstreamCancelled => (499, Some("request")),
+            SubscriptionWebsocketEnd::Interrupted { .. } => (502, Some("channel")),
+            SubscriptionWebsocketEnd::Classified(failure) => (
+                failure.get("status").and_then(serde_json::Value::as_u64).unwrap_or(502) as u16,
+                failure.get("failure_scope").and_then(serde_json::Value::as_str),
+            ),
+        };
         if !self.billable {
             if let Some(shared) = shared {
                 if (200..300).contains(&status) {
@@ -1049,7 +1080,9 @@ impl NativeSubscriptionWebsocketRequest {
             }
             return;
         }
-        let mut payload = http_response_payload(status, "text/event-stream", self.raw_sse.clone());
+        let provider_terminal = matches!(end, SubscriptionWebsocketEnd::Provider { .. });
+        let raw = if provider_terminal { self.raw_sse.clone() } else { String::new() };
+        let mut payload = http_response_payload(status, "text/event-stream", raw);
         payload.insert("stream".to_string(), serde_json::Value::Bool(true));
         payload.insert(
             "upstream_stream".to_string(),
@@ -1069,11 +1102,11 @@ impl NativeSubscriptionWebsocketRequest {
         );
         payload.insert(
             "response_wire_bytes".to_string(),
-            serde_json::json!(self.raw_sse.len()),
+            serde_json::json!(self.upstream_bytes),
         );
         payload.insert(
             "upstream_response_bytes".to_string(),
-            serde_json::json!(self.raw_sse.len()),
+            serde_json::json!(self.upstream_bytes),
         );
         payload.insert(
             "upstream_send_ms".to_string(),
@@ -1109,32 +1142,45 @@ impl NativeSubscriptionWebsocketRequest {
                 serde_json::Value::String(scope.to_string()),
             );
         }
-        if let Some(metadata) = self.terminal_metadata.as_ref() {
-            attach_responses_websocket_terminal_metadata(&mut payload, metadata);
+        payload.insert("response_body_bytes".into(), self.delivered_bytes.into());
+        if !(200..300).contains(&status) {
+            payload.insert("upstream_response_received".into(), (self.upstream_bytes > 0).into());
+            payload.insert("response_started".into(), (self.delivered_bytes > 0).into());
+            payload.insert("usable_output_produced".into(), self.delivered_output.into());
         }
-        if status == 499 {
-            payload.insert(
-                "error_kind".to_string(),
-                serde_json::Value::String("downstream_cancelled".to_string()),
-            );
-        } else if !(200..300).contains(&status) {
-            insert_subscription_route_model_failure_evidence(
-                &mut payload,
-                status,
-                &self.raw_sse,
-                Some(&self.model),
-            );
+        match end {
+            SubscriptionWebsocketEnd::Provider { interrupt_forwarded, .. } => {
+                if let Some(metadata) = self.terminal_metadata.as_ref() {
+                    attach_responses_websocket_terminal_metadata(&mut payload, metadata, interrupt_forwarded);
+                }
+                if status >= 400 && status != 499 {
+                    insert_subscription_route_model_failure_evidence(&mut payload, status, &self.raw_sse, Some(&self.model));
+                }
+            }
+            SubscriptionWebsocketEnd::DownstreamCancelled => {
+                payload.insert("error_kind".into(), "downstream_cancelled".into());
+            }
+            SubscriptionWebsocketEnd::Interrupted { stage, cause } => {
+                payload.insert("error_kind".into(), "upstream_websocket_interrupted".into());
+                payload.insert("failure_stage".into(), stage.into());
+                payload.insert("transport_cause".into(), cause.into());
+            }
+            SubscriptionWebsocketEnd::Classified(failure) => {
+                for field in ["error_kind", "error_code", "failure_stage", "transport_cause", "request_sent"] {
+                    if let Some(value) = failure.get(field) {
+                        payload.insert(field.into(), value.clone());
+                    }
+                }
+            }
         }
         let (upstream_usage, terminal_failure) = self
-            .upstream_usage
-            .take()
+            .upstream_usage.take()
             .map(|usage| usage.finish_observed(Some(&self.model)))
             .unwrap_or_default();
-        let observed_status = if status == 499 { status } else {
-            terminal_failure.as_ref().map(|failure| failure.effective_status()).unwrap_or(status)
-        };
-        if status != 499 {
-            if let Some(failure) = terminal_failure { failure.attach(&mut payload); }
+        let mut observed_status = status;
+        if provider_terminal && status != 499 && let Some(failure) = terminal_failure {
+            observed_status = failure.effective_status();
+            failure.attach(&mut payload);
         }
         attach_upstream_usage(&mut payload, upstream_usage.as_ref());
         let elapsed = self.started_at.elapsed();
@@ -1176,28 +1222,22 @@ impl NativeSubscriptionWebsocketRequest {
     }
 
     fn upstream_usage_snapshot(&self) -> Option<SupplierUpstreamUsage> {
-        self.upstream_usage.clone().and_then(|usage| usage.finish())
+        self.upstream_usage.as_ref().and_then(SupplierUpstreamUsageAccumulator::observed_usage)
     }
 }
 
 fn select_responses_websocket_local_route(
     shared: &ProxyShared,
+    config: &ClientConfig,
     client_headers: &warp::http::HeaderMap,
     first_body: &[u8],
 ) -> ResponsesWebsocketLocalRoute {
-    let config = shared.config_snapshot();
-    let skip_local = client_headers
-        .get(SKIP_LOCAL_SHORT_CIRCUIT_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| matches!(value, "1" | "true" | "yes"));
-    if skip_local {
+    let route = config.development_request_route;
+    if route.skips_local(client_headers) {
         return ResponsesWebsocketLocalRoute::Unavailable;
     }
-    let force_local = client_headers
-        .get(USE_LOCAL_SHORT_CIRCUIT_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| matches!(value, "1" | "true" | "yes"));
-    let platform_authenticated = shared
+    let force_local = route.requests_local(client_headers);
+    let platform_authenticated = route != DevRequestRoute::LocalOnly && shared
         .platform_api_key
         .lock()
         .map(|value| !value.trim().is_empty())
@@ -1213,7 +1253,7 @@ fn select_responses_websocket_local_route(
     };
     let owned = match select_resource_owned_local_channel(
         &shared.local_resource_owners,
-        &config,
+        config,
         &http_route,
         "/v1/responses",
         first_body,
@@ -1232,7 +1272,7 @@ fn select_responses_websocket_local_route(
     let affinity_key =
         local_model_route_affinity_key("/v1/responses", client_headers, first_body).unwrap_or_default();
     let preference_context =
-        local_model_route_preference_context(&config, platform_authenticated, true);
+        local_model_route_preference_context(config, platform_authenticated, true);
     let preferred_route = if resource_owned {
         None
     } else {
@@ -1244,7 +1284,7 @@ fn select_responses_websocket_local_route(
     };
     let exact = owned.or_else(|| {
         let select = |required_route| select_ready_local_channel_with_model_route_policy(
-            &config, &warp::http::Method::POST, "/v1/responses", first_body,
+            config, &warp::http::Method::POST, "/v1/responses", first_body,
             &ready_channel_ids, &model_quota_routes, now_unix(), ModelMatchMode::ExactOnly,
             required_route, &excluded, &excluded,
         );
@@ -1254,7 +1294,7 @@ fn select_responses_websocket_local_route(
 
     let Some(selection) = exact else {
         let compatible = select_ready_local_channel_with_model_quota_and_match(
-            &config,
+            config,
             &warp::http::Method::POST,
             "/v1/responses",
             first_body,
@@ -1266,7 +1306,7 @@ fn select_responses_websocket_local_route(
         .ok()
         .flatten();
         return if compatible.is_some() {
-            ResponsesWebsocketLocalRoute::HttpBridge("local_compatible_route")
+            ResponsesWebsocketLocalRoute::Compatible
         } else {
             ResponsesWebsocketLocalRoute::Unavailable
         };
@@ -1276,54 +1316,17 @@ fn select_responses_websocket_local_route(
         key == local_model_route_key(selection.channel, &selection.route_model)
     }) {
         reselect_preferred_local_channel(
-            shared, &config, selection, &affinity_key, &warp::http::Method::POST,
+            shared, config, selection, &affinity_key, &warp::http::Method::POST,
             "/v1/responses", first_body, &ready_channel_ids, ModelMatchMode::ExactOnly,
             &excluded, &excluded,
         )
     } else {
         selection
     };
-    let selection = selection.channel.clone();
-
-    let Ok(execution_kind) =
-        crate::channel_executor::execution_kind_for_source(selection.source_driver())
-    else {
-        return ResponsesWebsocketLocalRoute::HttpBridge("local_route_requires_http");
-    };
-    match execution_kind {
-        crate::source_driver::ExecutionKind::OpenAiSubscription
-            if crate::codex_identity::codex_request_is_native(Some(client_headers)) =>
-        {
-            ResponsesWebsocketLocalRoute::Native(
-                ResponsesWebsocketNativeRoute::OpenAiSubscription {
-                    channel: Box::new(selection),
-                },
-            )
-        }
-        crate::source_driver::ExecutionKind::HttpSurface => {
-            if selection.source_driver() == crate::source_driver::SourceDriverId::CopilotSubscription {
-                return ResponsesWebsocketLocalRoute::HttpBridge("local_websocket_unsupported");
-            }
-            if crate::detection::responses_features::operation_support(&selection.detection_checks, "openai.responses_websocket") != Some(true) {
-                // Native HTTP-surface WebSockets are opt-in: an unknown probe
-                // result must keep the HTTP bridge available instead of
-                // turning an unverified capability into a failed request.
-                return ResponsesWebsocketLocalRoute::HttpBridge("local_websocket_unverified");
-            }
-            let Some(target) = crate::channel_surface::channel_surface_target(
-                &selection,
-                crate::surface::ApiSurface::OpenAi,
-                Some(crate::protocol::kind::ProtocolKind::OpenAiResponses),
-                true,
-            ) else {
-                return ResponsesWebsocketLocalRoute::HttpBridge("local_http_route");
-            };
-            ResponsesWebsocketLocalRoute::Native(ResponsesWebsocketNativeRoute::HttpSurface {
-                channel: Box::new(selection),
-                target,
-            })
-        }
-        _ => ResponsesWebsocketLocalRoute::HttpBridge("local_route_requires_http"),
+    match responses_channel_route(selection.channel, None, client_headers) {
+        Ok(ResponsesChannelRoute::Native(route)) => ResponsesWebsocketLocalRoute::Native(route),
+        Ok(ResponsesChannelRoute::Adapted { local_reason, .. }) => ResponsesWebsocketLocalRoute::HttpBridge(local_reason),
+        Err(_) => ResponsesWebsocketLocalRoute::HttpBridge("local_http_route"),
     }
 }
 
@@ -1334,16 +1337,12 @@ fn local_responses_websocket_promotion(
     selected_at: std::time::Instant,
 ) -> Option<LocalRoutePromotion> {
     let route = crate::surface::resolve_api_route("POST", "/v1/responses", false)?;
-    if local_resource_references(&route, "/v1/responses", body).iter().any(|reference| {
-        shared.local_resource_owners.get(
-            reference.surface, reference.resource_type, &reference.resource_id,
-        ).is_some()
-    }) {
+    if shared.local_resource_owners.owns_request_resource(&route, "/v1/responses", body) {
         // Continuing an existing resource is not a free choice of stable route.
         return None;
     }
     let config = shared.config_snapshot();
-    let platform_authenticated = shared.platform_api_key.lock()
+    let platform_authenticated = config.development_request_route != DevRequestRoute::LocalOnly && shared.platform_api_key.lock()
         .map(|value| !value.trim().is_empty()).unwrap_or(false);
     Some(LocalRoutePromotion {
         affinity_key: local_model_route_affinity_key("/v1/responses", client_headers, body)?,
@@ -1354,13 +1353,10 @@ fn local_responses_websocket_promotion(
 
 fn platform_responses_websocket_allowed(
     shared: &ProxyShared,
+    route: DevRequestRoute,
     client_headers: &warp::http::HeaderMap,
 ) -> bool {
-    let force_local = client_headers
-        .get(USE_LOCAL_SHORT_CIRCUIT_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| matches!(value, "1" | "true" | "yes"));
-    if force_local {
+    if route.requests_local(client_headers) {
         return false;
     }
     shared
@@ -1372,18 +1368,26 @@ fn platform_responses_websocket_allowed(
 
 fn select_responses_websocket_route(
     shared: &ProxyShared,
+    config: &ClientConfig,
     client_headers: &warp::http::HeaderMap,
     first_body: &[u8],
 ) -> ResponsesWebsocketRoute {
-    match select_responses_websocket_local_route(shared, client_headers, first_body) {
+    match select_responses_websocket_local_route(shared, config, client_headers, first_body) {
         ResponsesWebsocketLocalRoute::Native(route) => ResponsesWebsocketRoute::Native(route),
         ResponsesWebsocketLocalRoute::HttpBridge(reason) => {
             ResponsesWebsocketRoute::HttpBridge(reason)
         }
+        ResponsesWebsocketLocalRoute::Compatible => {
+            if platform_responses_websocket_allowed(shared, config.development_request_route, client_headers) {
+                ResponsesWebsocketRoute::Platform(PlatformModelRouteMode::ExactOnly)
+            } else {
+                ResponsesWebsocketRoute::HttpBridge("local_compatible_route")
+            }
+        }
         ResponsesWebsocketLocalRoute::Unavailable
-            if platform_responses_websocket_allowed(shared, client_headers) =>
+            if platform_responses_websocket_allowed(shared, config.development_request_route, client_headers) =>
         {
-            ResponsesWebsocketRoute::Platform
+            ResponsesWebsocketRoute::Platform(PlatformModelRouteMode::Configured)
         }
         ResponsesWebsocketLocalRoute::Unavailable => {
             ResponsesWebsocketRoute::HttpBridge("platform_duplex_unavailable")
@@ -1391,19 +1395,12 @@ fn select_responses_websocket_route(
     }
 }
 
-async fn connect_platform_responses_websocket(
-    shared: &ProxyShared,
-    client_headers: &warp::http::HeaderMap,
-) -> Result<(crate::supplier::PlatformDuplexSession, Endpoint, String)> {
-    connect_platform_duplex(shared, client_headers, None).await
-}
-
 async fn connect_platform_duplex(
     shared: &ProxyShared,
     client_headers: &warp::http::HeaderMap,
     native: Option<(&str, &str)>,
 ) -> Result<(crate::supplier::PlatformDuplexSession, Endpoint, String)> {
-    connect_platform_duplex_with_call(shared, client_headers, native, None).await
+    connect_platform_duplex_with_call(shared, client_headers, native, None, PlatformModelRouteMode::Configured).await
 }
 
 async fn connect_platform_duplex_with_call(
@@ -1411,6 +1408,7 @@ async fn connect_platform_duplex_with_call(
     client_headers: &warp::http::HeaderMap,
     native: Option<(&str, &str)>,
     call_body: Option<&[u8]>,
+    model_route_mode: PlatformModelRouteMode,
 ) -> Result<(crate::supplier::PlatformDuplexSession, Endpoint, String)> {
     let config = shared.config_snapshot();
     let endpoints: Vec<_> = config
@@ -1439,7 +1437,7 @@ async fn connect_platform_duplex_with_call(
             client_headers,
             &config,
             &platform_api_key,
-            PlatformModelRouteMode::Configured,
+            model_route_mode,
             MODEL_REQUEST_MAX_UPSTREAM_ATTEMPTS,
         ) {
             Ok(headers) => headers,
@@ -1698,37 +1696,11 @@ fn is_responses_metadata_frame(text: &str) -> bool {
     })
 }
 
-fn responses_websocket_supplier_route(
-    config: &SupplierConfig,
-) -> Result<(ResponsesWebsocketNativeRoute, ChannelConfig)> {
-    let channel_id = if config.channel_id.trim().is_empty() {
-        config.node_id.clone()
-    } else {
-        config.channel_id.clone()
-    };
-    let channel = channel_from_supplier(channel_id, config);
-    let route = match crate::channel_executor::execution_kind_for_source(config.source_driver)? {
-        crate::source_driver::ExecutionKind::OpenAiSubscription => {
-            ResponsesWebsocketNativeRoute::OpenAiSubscription {
-                channel: Box::new(channel.clone()),
-            }
-        }
-        crate::source_driver::ExecutionKind::HttpSurface => {
-            let target = crate::channel_surface::channel_surface_target(
-                &channel,
-                crate::surface::ApiSurface::OpenAi,
-                Some(crate::protocol::kind::ProtocolKind::OpenAiResponses),
-                true,
-            )
-            .ok_or_else(|| anyhow!("channel does not declare OpenAI Responses WebSocket"))?;
-            ResponsesWebsocketNativeRoute::HttpSurface {
-                channel: Box::new(channel.clone()),
-                target,
-            }
-        }
-        _ => return Err(anyhow!("supplier driver does not support Responses WebSocket")),
-    };
-    Ok((route, channel))
+fn channel_has_native_responses_websocket(channel: &ChannelConfig) -> bool {
+    channel.source_driver() != crate::source_driver::SourceDriverId::CopilotSubscription
+        && crate::detection::responses_features::operation_support(
+            &channel.detection_checks, "openai.responses_websocket",
+        ) == Some(true)
 }
 
 const SUPPLIER_DUPLEX_TURN_ID_FIELD: &str = "_const_duplex_turn_id";
@@ -1757,12 +1729,17 @@ fn supplier_duplex_terminal_error_payload(
     message: &str,
     status: u16,
 ) -> serde_json::Map<String, serde_json::Value> {
+    let (code, scope, wire_type, error_type) = if status == 499 {
+        ("downstream_cancelled", "request", "downstream_cancelled", "downstream_cancelled")
+    } else {
+        ("upstream_websocket_interrupted", "channel", "upstream_error", "transport_error")
+    };
     let data = serde_json::json!({
         "type": "error",
         "status": status,
         "error": {
-            "type": "upstream_error",
-            "code": "upstream_websocket_interrupted",
+            "type": wire_type,
+            "code": code,
             "message": message,
         }
     })
@@ -1772,10 +1749,10 @@ fn supplier_duplex_terminal_error_payload(
         "data": data,
         "turn_terminal": true,
         "status": status,
-        "failure_scope": "channel",
-        "error_kind": "upstream_websocket_interrupted",
-        "error_type": "transport_error",
-        "error_code": "upstream_websocket_interrupted",
+        "failure_scope": scope,
+        "error_kind": code,
+        "error_type": error_type,
+        "error_code": code,
         "message": message,
     })
     .as_object()
@@ -2116,7 +2093,16 @@ pub(crate) async fn run_supplier_responses_duplex(
         return Err(anyhow!("invalid Responses WebSocket surface envelope"));
     }
     let client_headers = wire.header_map()?;
-    let (route, channel) = responses_websocket_supplier_route(config)?;
+    let channel_id = if config.channel_id.is_empty() { &config.node_id } else { &config.channel_id };
+    let channel = channel_from_supplier(channel_id.clone(), config);
+    let route = match responses_channel_route(&channel, wire.selected_target_protocol.as_deref(), &client_headers)? {
+        ResponsesChannelRoute::Native(route) => route,
+        ResponsesChannelRoute::Adapted { upstream_owns_responses, .. } => {
+            return Box::pin(run_adapted_supplier_responses(
+                client, config, open, wire, upstream_owns_responses, commands, outbound, admission,
+            )).await;
+        }
+    };
     let subscription_cache_identity = wire.cache_identity.clone()
         .or_else(|| Some(uuid::Uuid::new_v4().to_string()));
     let mut upstream_client_headers = codex_subscription_websocket_headers(
@@ -2138,7 +2124,7 @@ pub(crate) async fn run_supplier_responses_duplex(
     if matches!(route, ResponsesWebsocketNativeRoute::OpenAiSubscription { .. }) {
         // Duplex opens before its first response.create frame. Use the same
         // scoped fallback as later frames when no caller handshake ID exists.
-        let identity = crate::supplier::prepare_codex_subscription_identity(
+        let identity = crate::supplier::prepare_codex_subscription_body(
             &config.channel_id, "{}", subscription_cache_identity.as_deref(), Some(&client_headers),
         )?;
         crate::supplier::complete_codex_conversation_headers(&mut upstream_client_headers, &identity);
@@ -2236,6 +2222,7 @@ pub(crate) async fn run_supplier_responses_duplex(
     let mut active_turn_id: Option<String> = None;
     let mut active_turn_sequence = 0u64;
     let mut active_response_started = false;
+    let mut interrupt_forwarded = false;
     let mut turn_active = false;
 
     loop {
@@ -2254,6 +2241,9 @@ pub(crate) async fn run_supplier_responses_duplex(
             }
             command = commands.recv() => {
                 let Some(command) = command else {
+                    if let Some(request) = active_request.take() {
+                        request.finalize(SubscriptionWebsocketEnd::DownstreamCancelled, None, &channel);
+                    }
                     upstream_sender
                         .close(&mut upstream_receiver, "downstream_closed")
                         .await;
@@ -2272,6 +2262,7 @@ pub(crate) async fn run_supplier_responses_duplex(
                             .ok_or_else(|| anyhow!("supplier duplex text frame is missing data"))?;
                         if turn_active && is_responses_interrupt_frame(text) {
                             upstream_sender.interrupt(&mut upstream_receiver, text).await?;
+                            interrupt_forwarded = true;
                             continue;
                         }
                         if turn_active {
@@ -2288,7 +2279,7 @@ pub(crate) async fn run_supplier_responses_duplex(
                         );
                         let outbound_text = crate::openrouter::request_body(Some(route.channel()), &outbound_text).into_owned();
                         let outbound_text = if subscription_config.is_some() {
-                            crate::supplier::prepare_codex_subscription_identity(
+                            crate::supplier::prepare_codex_subscription_body(
                                 &config.channel_id, &outbound_text,
                                 subscription_cache_identity.as_deref(),
                                 Some(&client_headers),
@@ -2308,6 +2299,7 @@ pub(crate) async fn run_supplier_responses_duplex(
                             .map(str::to_string);
                         active_turn_sequence = 0;
                         active_response_started = false;
+                        interrupt_forwarded = false;
                         let mut pending = match subscription_config.as_ref() {
                             Some(subscription) => Some(
                                 NativeSubscriptionWebsocketRequest::start_at(
@@ -2354,15 +2346,8 @@ pub(crate) async fn run_supplier_responses_duplex(
                                     channel.id,
                                 );
                                 let mut payload = supplier_responses_send_error_payload(&error);
-                                let status = payload.get("status")
-                                    .and_then(serde_json::Value::as_u64).unwrap_or(502) as u16;
-                                let scope = payload.get("failure_scope")
-                                    .and_then(serde_json::Value::as_str).unwrap_or("channel");
-                                if let Some(mut request) = pending {
-                                    if let Some(data) = payload.get("data").and_then(serde_json::Value::as_str) {
-                                        request.observe(data);
-                                    }
-                                    request.finalize(status, Some(scope), None, &channel);
+                                if let Some(request) = pending {
+                                    request.finalize(SubscriptionWebsocketEnd::Classified(&payload), None, &channel);
                                 }
                                 upstream_sender.attach(&mut payload);
                                 attach_supplier_duplex_turn(
@@ -2410,7 +2395,7 @@ pub(crate) async fn run_supplier_responses_duplex(
                     }
                     "duplex_close" => {
                         if let Some(request) = active_request.take() {
-                            request.finalize(499, Some("request"), None, &channel);
+                            request.finalize(SubscriptionWebsocketEnd::DownstreamCancelled, None, &channel);
                         }
                         if active_turn_id.is_some() {
                             let mut payload = supplier_duplex_terminal_error_payload(
@@ -2418,10 +2403,6 @@ pub(crate) async fn run_supplier_responses_duplex(
                                 499,
                             );
                             upstream_sender.attach(&mut payload);
-                            payload.insert(
-                                "failure_scope".to_string(),
-                                serde_json::Value::String("request".to_string()),
-                            );
                             attach_supplier_duplex_turn(
                                 &mut payload,
                                 active_turn_id.as_deref(),
@@ -2451,9 +2432,6 @@ pub(crate) async fn run_supplier_responses_duplex(
             }
             upstream = upstream_receiver.next() => {
                 let Some(upstream) = upstream else {
-                    if let Some(request) = active_request.take() {
-                        request.finalize(502, Some("channel"), None, &channel);
-                    }
                     if active_turn_id.is_some() {
                         let mut payload = supplier_duplex_terminal_error_payload(
                             "Responses WebSocket upstream closed unexpectedly",
@@ -2463,6 +2441,9 @@ pub(crate) async fn run_supplier_responses_duplex(
                         upstream_sender.attach(&mut payload);
                         payload.entry("upstream_close_reason".to_string()).or_insert("upstream_eof".into());
                         attach_responses_transport_failure(&mut payload, "upstream_read", "read_error");
+                        if let Some(request) = active_request.take() {
+                            request.finalize(SubscriptionWebsocketEnd::Classified(&payload), None, &channel);
+                        }
                         attach_supplier_duplex_turn(
                             &mut payload,
                             active_turn_id.as_deref(),
@@ -2490,9 +2471,6 @@ pub(crate) async fn run_supplier_responses_duplex(
                 let upstream = match upstream {
                     Ok(upstream) => upstream,
                     Err(error) if active_turn_id.is_some() => {
-                        if let Some(request) = active_request.take() {
-                            request.finalize(502, Some("channel"), None, &channel);
-                        }
                         let message = format!("{error:#}");
                         let mut payload = supplier_duplex_terminal_error_payload(&message, 502);
                         upstream_sender.set_close_reason("upstream_read_error");
@@ -2502,6 +2480,9 @@ pub(crate) async fn run_supplier_responses_duplex(
                             "backpressure"
                         } else { "read_error" };
                         attach_responses_transport_failure(&mut payload, "upstream_read", cause);
+                        if let Some(request) = active_request.take() {
+                            request.finalize(SubscriptionWebsocketEnd::Classified(&payload), None, &channel);
+                        }
                         attach_supplier_duplex_turn(
                             &mut payload,
                             active_turn_id.as_deref(),
@@ -2532,7 +2513,6 @@ pub(crate) async fn run_supplier_responses_duplex(
                     tokio_tungstenite::tungstenite::Message::Text(text) => {
                         let mut text = text.to_string();
                         let mut terminal_metadata = responses_websocket_terminal_metadata(&text);
-                        let mut replay_send_failure = None;
                         if let (Some(subscription), Some(request)) =
                             (subscription_config.as_ref(), active_request.as_ref())
                         {
@@ -2561,11 +2541,20 @@ pub(crate) async fn run_supplier_responses_duplex(
                                 Err(error) => {
                                     // Do not expose the earlier, recoverable rejection when
                                     // the actual final failure was sending its replacement.
-                                    let payload = supplier_responses_send_error_payload(&error);
-                                    text = payload.get("data").and_then(serde_json::Value::as_str)
-                                        .unwrap_or_default().to_string();
-                                    terminal_metadata = responses_websocket_terminal_metadata(&text);
-                                    replay_send_failure = Some(payload);
+                                    let mut payload = supplier_responses_send_error_payload(&error);
+                                    if let Some(request) = active_request.take() {
+                                        request.finalize(SubscriptionWebsocketEnd::Classified(&payload), None, &channel);
+                                    }
+                                    upstream_sender.attach(&mut payload);
+                                    attach_supplier_duplex_turn(&mut payload, active_turn_id.as_deref(), &mut active_turn_sequence);
+                                    send_supplier_message(outbound, SupplierMessage {
+                                        output_credit: None, id: open.id.clone(), kind: "duplex_server_frame".into(), payload,
+                                    }).await?;
+                                    upstream_sender.close(&mut upstream_receiver, "continuation_replay_send_failed").await;
+                                    send_supplier_message(outbound, SupplierMessage {
+                                        output_credit: None, id: open.id.clone(), kind: "duplex_close".into(), payload: serde_json::Map::new(),
+                                    }).await?;
+                                    return Ok(());
                                 }
                             }
                         }
@@ -2596,18 +2585,16 @@ pub(crate) async fn run_supplier_responses_duplex(
                         .as_object()
                         .cloned()
                         .unwrap_or_default();
-                        let close_after_terminal = replay_send_failure.is_some();
-                        if let Some(failure) = replay_send_failure {
-                            payload.extend(failure);
-                        }
                         if let Some(metadata) = terminal_metadata.as_ref() {
-                            attach_responses_websocket_terminal_metadata(&mut payload, metadata);
+                            attach_responses_websocket_terminal_metadata(&mut payload, metadata, interrupt_forwarded);
                             upstream_sender.log_terminal(metadata);
                         }
-                        if terminal_status.is_some() {
-                            attach_responses_websocket_failure_observation(
-                                &mut payload, &text, active_request.as_ref().map(|request| request.model.as_str()),
-                            );
+                        if let Some(status) = terminal_status {
+                            if status != 499 {
+                                attach_responses_websocket_failure_observation(
+                                    &mut payload, &text, active_request.as_ref().map(|request| request.model.as_str()),
+                                );
+                            }
                             upstream_sender.attach(&mut payload);
                         }
                         attach_upstream_usage(&mut payload, usage.as_ref());
@@ -2622,13 +2609,15 @@ pub(crate) async fn run_supplier_responses_duplex(
                             kind: "duplex_server_frame".to_string(),
                             payload,
                         }).await?;
+                        if let Some(request) = active_request.as_mut() {
+                            request.mark_delivered(text.len());
+                        }
                         active_response_started = active_response_started || !is_responses_metadata_frame(&text);
                         if let Some(status) = terminal_status {
                             active_continuation = None;
                             if let Some(request) = active_request.take() {
                                 request.finalize(
-                                    status,
-                                    (status == 499).then_some("request"),
+                                    SubscriptionWebsocketEnd::Provider { status, interrupt_forwarded },
                                     None,
                                     &channel,
                                 );
@@ -2637,19 +2626,11 @@ pub(crate) async fn run_supplier_responses_duplex(
                             turn_active = false;
                             active_turn_id = None;
                             drop(active_update_guard.take());
-                            if close_after_terminal {
-                                upstream_sender.close(&mut upstream_receiver, "continuation_replay_send_failed").await;
-                                send_supplier_message(outbound, SupplierMessage {
-                                    output_credit: None,
-                                    id: open.id.clone(), kind: "duplex_close".to_string(),
-                                    payload: serde_json::Map::new(),
-                                }).await?;
-                                return Ok(());
-                            }
                         }
                     }
                     tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
                         active_response_started = true;
+                        let size = bytes.len();
                         let mut payload = serde_json::json!({
                             "frame_type": "binary",
                             "encoding": "base64",
@@ -2670,15 +2651,16 @@ pub(crate) async fn run_supplier_responses_duplex(
                             kind: "duplex_server_frame".to_string(),
                             payload,
                         }).await?;
+                        if let Some(request) = active_request.as_mut() {
+                            request.upstream_bytes += size;
+                            request.mark_delivered(size);
+                        }
                     }
                     tokio_tungstenite::tungstenite::Message::Ping(bytes) => {
                         upstream_sender.send_pong(bytes).await?;
                     }
                     tokio_tungstenite::tungstenite::Message::Pong(_) => {}
                     tokio_tungstenite::tungstenite::Message::Close(frame) => {
-                        if let Some(request) = active_request.take() {
-                            request.finalize(502, Some("channel"), None, &channel);
-                        }
                         let (code, reason) = frame
                             .map(|frame| (u16::from(frame.code), frame.reason.to_string()))
                             .unwrap_or((1000, String::new()));
@@ -2693,6 +2675,9 @@ pub(crate) async fn run_supplier_responses_duplex(
                             upstream_sender.attach(&mut payload);
                             payload.insert("upstream_close_reason".into(), "upstream_close_frame".into());
                             attach_responses_transport_failure(&mut payload, "upstream_read", "peer_close");
+                            if let Some(request) = active_request.take() {
+                                request.finalize(SubscriptionWebsocketEnd::Classified(&payload), None, &channel);
+                            }
                             attach_supplier_duplex_turn(
                                 &mut payload,
                                 active_turn_id.as_deref(),
@@ -2792,6 +2777,11 @@ pub(crate) async fn proxy_websocket_request(
             "unauthorized",
         )
         .unwrap_or_else(|_| error_response(StatusCode::UNAUTHORIZED, "unauthorized")));
+    }
+    if config.development_request_route == DevRequestRoute::PlatformOnly
+        && !platform_responses_websocket_allowed(&shared, config.development_request_route, &headers)
+    {
+        return Ok(error_response(StatusCode::UNAUTHORIZED, "sign in to use the platform-only request route"));
     }
     let Some(activity_guard) = crate::update_activity::try_begin_proxy_request() else {
         let mut response = local_surface_error_response(
@@ -2980,11 +2970,21 @@ async fn run_responses_websocket_proxy(
         return;
     };
     let first_request_started_at = std::time::Instant::now();
+    let config = shared.config_snapshot();
+    if config.development_request_route == DevRequestRoute::PlatformOnly
+        && crate::surface::resolve_api_route("POST", "/v1/responses", false).is_some_and(|route| {
+            shared.local_resource_owners.owns_request_resource(&route, "/v1/responses", first_text.as_bytes())
+        })
+    {
+        let _ = send_responses_websocket_error(&mut client_sender, "resource_owner_unavailable",
+            "the referenced resource belongs to a local channel").await;
+        return;
+    }
     let mut active_activity_guard = Some(first_activity_guard);
-    let (native_route, platform_route) =
-        match select_responses_websocket_route(&shared, &client_headers, first_text.as_bytes()) {
-            ResponsesWebsocketRoute::Native(route) => (Some(route), false),
-            ResponsesWebsocketRoute::Platform => (None, true),
+    let (native_route, platform_mode) =
+        match select_responses_websocket_route(&shared, &config, &client_headers, first_text.as_bytes()) {
+            ResponsesWebsocketRoute::Native(route) => (Some(route), PlatformModelRouteMode::Configured),
+            ResponsesWebsocketRoute::Platform(mode) => (None, mode),
             ResponsesWebsocketRoute::HttpBridge(reason) => {
                 log::debug!(
                     "[const-api][websocket] using HTTP bridge request_source={} reason={}",
@@ -3003,6 +3003,7 @@ async fn run_responses_websocket_proxy(
                 return;
             }
         };
+    let mut platform_first_response_pending = native_route.is_none();
     let native_cache_identity = native_route.as_ref().and_then(|route| {
         let ResponsesWebsocketNativeRoute::OpenAiSubscription { channel } = route else {
             return None;
@@ -3116,9 +3117,8 @@ async fn run_responses_websocket_proxy(
                 false,
             )
         } else {
-            let (connection, endpoint, transport) = match connect_platform_responses_websocket(
-                &shared,
-                &client_headers,
+            let (connection, endpoint, transport) = match connect_platform_duplex_with_call(
+                &shared, &client_headers, None, None, platform_mode,
             )
             .await
             {
@@ -3240,7 +3240,7 @@ async fn run_responses_websocket_proxy(
         if let (Some(request), Some(channel)) =
             (active_subscription_request.take(), channel.as_ref())
         {
-            request.finalize(502, Some("channel"), Some(&shared), channel);
+            request.finalize(SubscriptionWebsocketEnd::Interrupted { stage: "upstream_send", cause: "write_error" }, Some(&shared), channel);
         }
         report_responses_relay_failure(
             &mut client_sender,
@@ -3266,7 +3266,7 @@ async fn run_responses_websocket_proxy(
         .unwrap_or_default()
         .to_string();
     let mut turn_active = true;
-    let mut platform_first_response_pending = platform_route;
+    let mut interrupt_forwarded = false;
     let mut bridge_handoff = None;
     loop {
         tokio::select! {
@@ -3300,7 +3300,7 @@ async fn run_responses_websocket_proxy(
                     if let (Some(request), Some(channel)) =
                         (active_subscription_request.take(), channel.as_ref())
                     {
-                        request.finalize(499, Some("request"), Some(&shared), channel);
+                        request.finalize(SubscriptionWebsocketEnd::DownstreamCancelled, Some(&shared), channel);
                     }
                     if let Some(diagnostics) = upstream_diagnostics.as_mut() {
                         diagnostics.set_close_reason("downstream_closed");
@@ -3314,7 +3314,7 @@ async fn run_responses_websocket_proxy(
                         if let (Some(request), Some(channel)) =
                             (active_subscription_request.take(), channel.as_ref())
                         {
-                            request.finalize(499, Some("request"), Some(&shared), channel);
+                            request.finalize(SubscriptionWebsocketEnd::DownstreamCancelled, Some(&shared), channel);
                         }
                         if let Some(diagnostics) = upstream_diagnostics.as_mut() {
                             diagnostics.set_close_reason("downstream_read_error");
@@ -3340,6 +3340,7 @@ async fn run_responses_websocket_proxy(
                         }
                         // Keep the active request and its usage until the
                         // upstream's terminal response, just like Codex itself.
+                        interrupt_forwarded = true;
                         continue;
                     }
                     if turn_active {
@@ -3520,7 +3521,7 @@ async fn run_responses_websocket_proxy(
                         if let (Some(request), Some(channel)) =
                             (pending_subscription_request, channel.as_ref())
                         {
-                            request.finalize(502, Some("channel"), Some(&shared), channel);
+                            request.finalize(SubscriptionWebsocketEnd::Interrupted { stage: "upstream_send", cause: "write_error" }, Some(&shared), channel);
                         }
                         if let Some(diagnostics) = upstream_diagnostics.as_mut() {
                             diagnostics.set_close_reason("upstream_send_failed");
@@ -3530,6 +3531,7 @@ async fn run_responses_websocket_proxy(
                         break;
                     }
                     active_activity_guard = Some(next_activity_guard);
+                    interrupt_forwarded = false;
                     if let Some(request) = pending_subscription_request.as_mut() {
                         request.mark_sent();
                     }
@@ -3573,7 +3575,7 @@ async fn run_responses_websocket_proxy(
                     if let (Some(request), Some(channel)) =
                         (active_subscription_request.take(), channel.as_ref())
                     {
-                        request.finalize(499, Some("request"), Some(&shared), channel);
+                        request.finalize(SubscriptionWebsocketEnd::DownstreamCancelled, Some(&shared), channel);
                     }
                     let upstream_close = client_message.close_frame().map(|frame| {
                         tokio_tungstenite::tungstenite::protocol::CloseFrame {
@@ -3602,7 +3604,7 @@ async fn run_responses_websocket_proxy(
                     if let (Some(request), Some(channel)) =
                         (active_subscription_request.take(), channel.as_ref())
                     {
-                        request.finalize(502, Some("channel"), Some(&shared), channel);
+                        request.finalize(SubscriptionWebsocketEnd::Interrupted { stage: "upstream_read", cause: "read_error" }, Some(&shared), channel);
                     }
                     if turn_active {
                         report_responses_relay_failure(&mut client_sender, "upstream_eof",
@@ -3620,7 +3622,7 @@ async fn run_responses_websocket_proxy(
                         if let (Some(request), Some(channel)) =
                             (active_subscription_request.take(), channel.as_ref())
                         {
-                            request.finalize(502, Some("channel"), Some(&shared), channel);
+                            request.finalize(SubscriptionWebsocketEnd::Interrupted { stage: "upstream_read", cause: "read_error" }, Some(&shared), channel);
                         }
                         if turn_active {
                             report_responses_relay_failure(&mut client_sender, "upstream_read_error",
@@ -3682,6 +3684,9 @@ async fn run_responses_websocket_proxy(
                     }
                     tokio_tungstenite::tungstenite::Message::Binary(bytes) => {
                         platform_first_response_pending = false;
+                        if let Some(request) = active_subscription_request.as_mut() {
+                            request.upstream_bytes += bytes.len();
+                        }
                         (warp::ws::Message::binary(bytes), None)
                     }
                     tokio_tungstenite::tungstenite::Message::Ping(bytes) => {
@@ -3694,7 +3699,7 @@ async fn run_responses_websocket_proxy(
                         if let (Some(request), Some(channel)) =
                             (active_subscription_request.take(), channel.as_ref())
                         {
-                            request.finalize(502, Some("channel"), Some(&shared), channel);
+                            request.finalize(SubscriptionWebsocketEnd::Interrupted { stage: "upstream_read", cause: "peer_close" }, Some(&shared), channel);
                         }
                         if turn_active {
                             let detail = frame.as_ref().map(|frame| anyhow!(
@@ -3719,16 +3724,20 @@ async fn run_responses_websocket_proxy(
                     }
                     tokio_tungstenite::tungstenite::Message::Frame(_) => continue,
                 };
+                let data_bytes = (client_message.is_text() || client_message.is_binary()).then(|| client_message.as_bytes().len());
                 if client_sender.send(client_message).await.is_err() {
                     if let (Some(request), Some(channel)) =
                         (active_subscription_request.take(), channel.as_ref())
                     {
-                        request.finalize(499, Some("request"), Some(&shared), channel);
+                        request.finalize(SubscriptionWebsocketEnd::DownstreamCancelled, Some(&shared), channel);
                     }
                     if let Some(diagnostics) = upstream_diagnostics.as_mut() {
                         diagnostics.set_close_reason("downstream_send_failed");
                     }
                     break;
+                }
+                if let (Some(request), Some(size)) = (active_subscription_request.as_mut(), data_bytes) {
+                    request.mark_delivered(size);
                 }
                 if let Some(status) = terminal_status {
                     if let Some(diagnostics) = upstream_diagnostics.as_mut() {
@@ -3750,8 +3759,7 @@ async fn run_responses_websocket_proxy(
                         (active_subscription_request.take(), channel.as_ref())
                     {
                         request.finalize(
-                            status,
-                            (status == 499).then_some("request"),
+                            SubscriptionWebsocketEnd::Provider { status, interrupt_forwarded },
                             Some(&shared),
                             channel,
                         );
@@ -3929,22 +3937,25 @@ async fn run_openai_live_websocket_proxy(
     } else {
         String::new()
     };
+    let config = shared.config_snapshot();
     let local = select_native_duplex_channel(
         &shared,
+        &config,
         kind,
         &path,
         &model,
         owner_channel_id.as_deref(),
     );
-    if standalone && should_use_platform_native(&shared, &client_headers, local.is_ok()) {
+    let allow_local_fallback = local.is_ok() && !config.development_request_route.skips_local(&client_headers);
+    if standalone && should_use_platform_native(&shared, &config, &client_headers, local.is_ok()) {
         match connect_platform_duplex(&shared, &client_headers, Some((&path, &raw_query))).await {
             Ok((session, _, _)) => {
                 if !relay_platform_native(&mut client_sender, &mut client_receiver, session,
-                    local.is_ok() && native_local_fallback_allowed(&client_headers)).await {
+                    allow_local_fallback).await {
                     return;
                 }
             }
-            Err(error) if local.is_ok() && native_local_fallback_allowed(&client_headers) && crate::supplier::platform_duplex_error_is_safe_to_replay(&error) => {}
+            Err(error) if allow_local_fallback && crate::supplier::platform_duplex_error_is_safe_to_replay(&error) => {}
             Err(_) => {
                 let _ = send_native_duplex_error(&mut client_sender, kind, "platform_realtime_unavailable", "the platform realtime session could not be opened").await;
                 return;
@@ -4090,24 +4101,27 @@ async fn run_openai_native_duplex_websocket_proxy(
         .await;
         return;
     }
+    let config = shared.config_snapshot();
     let local = select_native_duplex_channel(
         &shared,
+        &config,
         kind,
         kind.route_path(),
         &model,
         owner_channel_id.as_deref(),
     );
+    let allow_local_fallback = local.is_ok() && !config.development_request_route.skips_local(&client_headers);
     if matches!(kind, NativeDuplexKind::OpenAiRealtime) && call_id.is_none()
-        && should_use_platform_native(&shared, &client_headers, local.is_ok())
+        && should_use_platform_native(&shared, &config, &client_headers, local.is_ok())
     {
         match connect_platform_duplex(&shared, &client_headers, Some((kind.route_path(), &raw_query))).await {
             Ok((session, _, _)) => {
                 if !relay_platform_native(&mut client_sender, &mut client_receiver, session,
-                    local.is_ok() && native_local_fallback_allowed(&client_headers)).await {
+                    allow_local_fallback).await {
                     return;
                 }
             }
-            Err(error) if local.is_ok() && native_local_fallback_allowed(&client_headers) && crate::supplier::platform_duplex_error_is_safe_to_replay(&error) => {}
+            Err(error) if allow_local_fallback && crate::supplier::platform_duplex_error_is_safe_to_replay(&error) => {}
             Err(_) => {
                 let _ = send_native_duplex_error(&mut client_sender, kind, "platform_realtime_unavailable", "the platform realtime session could not be opened").await;
                 return;
@@ -4232,14 +4246,17 @@ async fn run_gemini_live_websocket_proxy(
         .await;
         return;
     }
+    let config = shared.config_snapshot();
     let local = select_native_duplex_channel(
         &shared,
+        &config,
         NativeDuplexKind::GeminiLive,
         NativeDuplexKind::GeminiLive.route_path(),
         &model,
         owner_channel_id.as_deref(),
     );
-    if resumption_handle.is_none() && should_use_platform_native(&shared, &client_headers, local.is_ok()) {
+    let allow_local_fallback = local.is_ok() && !config.development_request_route.skips_local(&client_headers);
+    if resumption_handle.is_none() && should_use_platform_native(&shared, &config, &client_headers, local.is_ok()) {
         let mut query_url = reqwest::Url::parse("http://localhost/").ok();
         if let Some(url) = query_url.as_mut() {
             let query = remove_websocket_query_parameter(&raw_query, "key");
@@ -4248,11 +4265,11 @@ async fn run_gemini_live_websocket_proxy(
             match connect_platform_duplex(&shared, &client_headers, Some((NativeDuplexKind::GeminiLive.route_path(), url.query().unwrap_or_default()))).await {
                 Ok((session, _, _)) => {
                     if !relay_platform_native_with_first(&mut client_sender, &mut client_receiver, session, Some(&first),
-                        local.is_ok() && native_local_fallback_allowed(&client_headers)).await {
+                        allow_local_fallback).await {
                         return;
                     }
                 }
-                Err(error) if local.is_ok() && native_local_fallback_allowed(&client_headers) && crate::supplier::platform_duplex_error_is_safe_to_replay(&error) => {}
+                Err(error) if allow_local_fallback && crate::supplier::platform_duplex_error_is_safe_to_replay(&error) => {}
                 Err(_) => {
                     let _ = send_native_duplex_error(&mut client_sender, NativeDuplexKind::GeminiLive, "platform_realtime_unavailable", "the platform Live session could not be opened").await;
                     return;
@@ -4394,12 +4411,15 @@ fn native_duplex_admission(
 
 fn select_native_duplex_channel(
     shared: &ProxyShared,
+    config: &ClientConfig,
     kind: NativeDuplexKind,
     route_path: &str,
     model: &str,
     owner_channel_id: Option<&str>,
 ) -> std::result::Result<ChannelConfig, (&'static str, &'static str)> {
-    let config = shared.config_snapshot();
+    if config.development_request_route == DevRequestRoute::PlatformOnly {
+        return Err(("local_route_excluded", "local channels are excluded by the selected request route"));
+    }
     let ready_channel_ids = shared.ready_local_channel_ids();
     let route = crate::surface::resolve_api_route(
         "GET",
@@ -4412,7 +4432,7 @@ fn select_native_duplex_channel(
     ))?;
 
     if let Some(owner_channel_id) = owner_channel_id {
-        let selected = local_channels(&config).find(|channel| {
+        let selected = local_channels(config).find(|channel| {
             if channel.id != owner_channel_id
                 || !ready_channel_ids.contains(&channel.id)
                 || (!model.is_empty() && !channel_supports_model(channel, model))
@@ -4451,7 +4471,7 @@ fn select_native_duplex_channel(
     if matches!(kind, NativeDuplexKind::OpenAiLiveConnect) {
         // GPT-Live entitlement is separate from the subscription's Responses
         // model list. Its absence from that list does not prove Voice is denied.
-        return select_openai_realtime_call_channel_where(&config, model, |channel| {
+        return select_openai_realtime_call_channel_where(config, model, |channel| {
             ready_channel_ids.contains(&channel.id)
         })
         .cloned()
@@ -4461,7 +4481,7 @@ fn select_native_duplex_channel(
         ));
     }
     match select_direct_http_surface_channel_where(
-        &config,
+        config,
         kind.surface(),
         route_path,
         &selection_body,
@@ -5027,7 +5047,7 @@ impl ResponsesWebsocketBridgeState {
         &mut self,
         mut frame: serde_json::Value,
     ) -> std::result::Result<ResponsesWebsocketBridgeRequest, (&'static str, &'static str)> {
-        let input = responses_websocket_input_items(frame.get("input"))?;
+        let input = responses_websocket_input_items(frame.get_mut("input").map(serde_json::Value::take))?;
         if frame.get("generate").and_then(serde_json::Value::as_bool) == Some(false) {
             let response_id = format!("resp_const_warmup_{:032x}", rand::random::<u128>());
             self.history = input;
@@ -5058,9 +5078,6 @@ impl ResponsesWebsocketBridgeState {
             && previous.is_some()
             && previous == self.last_response_id.as_deref();
         let self_contained = !has_conversation && (previous.is_none() || expands_previous);
-        let reusable_history = !has_conversation
-            && (previous.is_none()
-                || previous == self.last_response_id.as_deref().filter(|_| !self.history.is_empty()));
         let submitted_input = if expands_previous {
             object.remove("previous_response_id");
             let mut merged = self.history.clone();
@@ -5077,7 +5094,7 @@ impl ResponsesWebsocketBridgeState {
         }
         object.insert(
             "input".to_string(),
-            serde_json::Value::Array(submitted_input.clone()),
+            serde_json::Value::Array(submitted_input),
         );
         let body = serde_json::to_vec(&frame).map_err(|_| {
             (
@@ -5085,10 +5102,14 @@ impl ResponsesWebsocketBridgeState {
                 "response.create could not be encoded for the HTTP fallback",
             )
         })?;
+        if body.len() > RESPONSES_WEBSOCKET_MAX_MESSAGE_BYTES {
+            return Err(("payload_too_large", "The expanded Responses request exceeds the message limit."));
+        }
+        let serde_json::Value::Array(submitted_input) = frame["input"].take() else { unreachable!() };
         Ok(ResponsesWebsocketBridgeRequest::Http {
             body: bytes::Bytes::from(body),
             submitted_input,
-            reusable_history,
+            reusable_history: self_contained,
         })
     }
 
@@ -5098,7 +5119,11 @@ impl ResponsesWebsocketBridgeState {
         reusable_history: bool,
         capture: ResponsesWebsocketBridgeCapture,
     ) {
-        if !reusable_history || !capture.completed {
+        if !capture.completed {
+            // A failed follow-up did not replace the last completed turn.
+            return;
+        }
+        if !reusable_history || capture.stored {
             self.history.clear();
             self.last_response_id = None;
             return;
@@ -5166,11 +5191,11 @@ fn responses_websocket_has_orphaned_tool_output(input: &[serde_json::Value]) -> 
 }
 
 fn responses_websocket_input_items(
-    input: Option<&serde_json::Value>,
+    input: Option<serde_json::Value>,
 ) -> std::result::Result<Vec<serde_json::Value>, (&'static str, &'static str)> {
     match input {
         None | Some(serde_json::Value::Null) => Ok(Vec::new()),
-        Some(serde_json::Value::Array(items)) => Ok(items.clone()),
+        Some(serde_json::Value::Array(items)) => Ok(items),
         Some(serde_json::Value::String(text)) => Ok(vec![serde_json::json!({
             "role": "user",
             "content": text,
@@ -5215,6 +5240,7 @@ struct ResponsesWebsocketBridgeCapture {
     indexed_output: std::collections::BTreeMap<u64, serde_json::Value>,
     unindexed_output: Vec<serde_json::Value>,
     completed: bool,
+    stored: bool,
     terminal: bool,
 }
 
@@ -5253,6 +5279,7 @@ impl ResponsesWebsocketBridgeCapture {
             }
             Some("response.completed") => {
                 self.completed = true;
+                self.stored = event.pointer("/response/store").and_then(serde_json::Value::as_bool) == Some(true);
                 if let Some(response_id) = responses_websocket_bridge_response_id(event) {
                     self.response_id = Some(response_id.to_string());
                 }
@@ -5297,6 +5324,58 @@ fn responses_websocket_bridge_response_id(event: &serde_json::Value) -> Option<&
         .filter(|value| !value.is_empty())
 }
 
+fn responses_websocket_warmup_events(id: &str) -> [serde_json::Value; 2] {
+    [
+        serde_json::json!({"type":"response.created","response":{"id":id,"status":"in_progress","output":[]}}),
+        serde_json::json!({"type":"response.completed","response":{"id":id,"status":"completed","output":[]}}),
+    ]
+}
+
+struct ResponsesWebsocketBridgeEvent {
+    value: serde_json::Value,
+    text: String,
+}
+
+impl From<serde_json::Value> for ResponsesWebsocketBridgeEvent {
+    fn from(value: serde_json::Value) -> Self {
+        Self { text: value.to_string(), value }
+    }
+}
+
+impl ResponsesWebsocketBridgeEvent {
+    fn from_sse(frame: crate::protocol::stream::SseFrame) -> Result<Option<Self>> {
+        if matches!(frame.data.trim(), "" | "[DONE]") {
+            return Ok(None);
+        }
+        let mut value: serde_json::Value = serde_json::from_str(&frame.data)?;
+        if value.get("type").is_none()
+            && let Some(name) = frame.event.as_deref().map(str::trim).filter(|name| !name.is_empty())
+            && let Some(object) = value.as_object_mut()
+        {
+            // WebSocket clients only receive the JSON, not the SSE event line.
+            object.insert("type".into(), name.into());
+            return Ok(Some(value.into()));
+        }
+        anyhow::ensure!(value["type"].is_string(), "upstream Responses event has no type");
+        Ok(Some(Self { value, text: frame.data }))
+    }
+}
+
+fn responses_websocket_buffered_terminal(mut response: serde_json::Value) -> Result<serde_json::Value> {
+    let kind = match response["status"].as_str() {
+        Some("completed") => "response.completed",
+        Some("incomplete") => "response.incomplete",
+        Some("failed") => "response.failed",
+        Some("cancelled") => "response.cancelled",
+        None if response["output"].is_array() => "response.completed",
+        _ => anyhow::bail!("upstream returned an invalid buffered Responses result"),
+    };
+    if response["id"].as_str().is_none_or(str::is_empty) {
+        response["id"] = crate::protocol::new_response_id().into();
+    }
+    Ok(serde_json::json!({"type":kind,"response":response}))
+}
+
 async fn run_responses_websocket_http_bridge(
     mut client_sender: futures_util::stream::SplitSink<warp::ws::WebSocket, warp::ws::Message>,
     mut client_receiver: ResponsesClientInput,
@@ -5306,10 +5385,11 @@ async fn run_responses_websocket_http_bridge(
     first_activity_guard: Option<crate::update_activity::UpdateActivityGuard>,
 ) {
     let mut bridge = ResponsesWebsocketBridgeState::default();
+    let mut bound_model: Option<String> = None;
     let mut next_request = Some(first_value);
     let mut first_activity_guard = first_activity_guard;
     loop {
-        let value = if let Some(value) = next_request.take() {
+        let mut value = if let Some(value) = next_request.take() {
             value
         } else {
             let message = tokio::select! {
@@ -5390,6 +5470,29 @@ async fn run_responses_websocket_http_bridge(
             }
         };
 
+        // Each bridged turn becomes an independent request. Inherit the
+        // caller's selection, including when an upstream reports a model alias.
+        let explicit_model = value["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned);
+        if explicit_model.is_none() {
+            let Some(model) = bound_model.as_deref() else {
+                if send_responses_websocket_error(
+                    &mut client_sender,
+                    "model_required",
+                    "response.create requires a model",
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
+                continue;
+            };
+            value["model"] = model.into();
+        }
         let request = match bridge.prepare(value) {
             Ok(request) => request,
             Err((code, message)) => {
@@ -5408,18 +5511,9 @@ async fn run_responses_websocket_http_bridge(
                 continue;
             }
         };
-        match request {
+        let completed = match request {
             ResponsesWebsocketBridgeRequest::Warmup { response_id } => {
-                for event in [
-                    serde_json::json!({
-                        "type": "response.created",
-                        "response": {"id": response_id.clone(), "status": "in_progress", "output": []}
-                    }),
-                    serde_json::json!({
-                        "type": "response.completed",
-                        "response": {"id": response_id, "status": "completed", "output": []}
-                    }),
-                ] {
+                for event in responses_websocket_warmup_events(&response_id) {
                     if client_sender
                         .send(warp::ws::Message::text(event.to_string()))
                         .await
@@ -5428,6 +5522,7 @@ async fn run_responses_websocket_http_bridge(
                         return;
                     }
                 }
+                true
             }
             ResponsesWebsocketBridgeRequest::Http {
                 body,
@@ -5473,9 +5568,14 @@ async fn run_responses_websocket_http_bridge(
                 else {
                     return;
                 };
+                let completed = capture.completed;
                 bridge.commit(submitted_input, reusable_history, capture);
                 next_request = pending_request;
+                completed
             }
+        };
+        if completed && explicit_model.is_some() {
+            bound_model = explicit_model;
         }
     }
 }
@@ -5499,6 +5599,11 @@ fn responses_websocket_bridge_headers(
     headers.insert(
         reqwest::header::ACCEPT,
         reqwest::header::HeaderValue::from_static("text/event-stream"),
+    );
+    // The bridge consumes SSE itself before emitting WebSocket text frames.
+    headers.insert(
+        reqwest::header::ACCEPT_ENCODING,
+        reqwest::header::HeaderValue::from_static("identity"),
     );
     headers.insert(
         reqwest::header::CONTENT_TYPE,
@@ -5652,8 +5757,8 @@ async fn forward_responses_websocket_bridge_response(
             buffered.clear();
         }
         for frame in frames {
-            if !forward_responses_websocket_sse_frame(frame, client_sender, &mut capture).await {
-                return None;
+            if !forward_responses_websocket_sse_frame(frame, client_sender, &mut capture).await.ok()? {
+                return Some((ResponsesWebsocketBridgeCapture::default(), None));
             }
         }
     }
@@ -5674,25 +5779,23 @@ async fn forward_responses_websocket_bridge_response(
         saw_event = true;
     }
     for frame in tail {
-        if !forward_responses_websocket_sse_frame(frame, client_sender, &mut capture).await {
-            return None;
+        if !forward_responses_websocket_sse_frame(frame, client_sender, &mut capture).await.ok()? {
+            return Some((ResponsesWebsocketBridgeCapture::default(), None));
         }
     }
     if !saw_event && !buffered.is_empty() {
-        let mut value = serde_json::from_slice::<serde_json::Value>(&buffered).ok()?;
-        let response_id = value
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("resp_const_bridge_{:032x}", rand::random::<u128>()));
-        if let Some(object) = value.as_object_mut() {
-            object
-                .entry("id".to_string())
-                .or_insert_with(|| serde_json::Value::String(response_id.clone()));
-        }
+        let terminal = serde_json::from_slice(&buffered).map_err(anyhow::Error::from)
+            .and_then(responses_websocket_buffered_terminal);
+        let terminal = match terminal {
+            Ok(event) => event,
+            Err(error) => {
+                send_responses_websocket_status_error(client_sender, 502, "supplier_stream_error", &error.to_string()).await.ok()?;
+                return Some((ResponsesWebsocketBridgeCapture::default(), None));
+            }
+        };
         for event in [
-            serde_json::json!({"type":"response.created","response":{"id":response_id.clone()}}),
-            serde_json::json!({"type":"response.completed","response":value}),
+            serde_json::json!({"type":"response.created","response":{"id":terminal["response"]["id"]}}),
+            terminal,
         ] {
             capture.observe(&event);
             if client_sender
@@ -5704,6 +5807,10 @@ async fn forward_responses_websocket_bridge_response(
             }
         }
     }
+    if !capture.terminal {
+        send_responses_websocket_status_error(client_sender, 502, "supplier_stream_error",
+            "upstream stream ended without a terminal Responses event").await.ok()?;
+    }
     Some((capture, None))
 }
 
@@ -5711,28 +5818,22 @@ async fn forward_responses_websocket_sse_frame(
     frame: crate::protocol::stream::SseFrame,
     client_sender: &mut futures_util::stream::SplitSink<warp::ws::WebSocket, warp::ws::Message>,
     capture: &mut ResponsesWebsocketBridgeCapture,
-) -> bool {
-    if frame.data.trim().is_empty() || frame.data.trim() == "[DONE]" {
-        return true;
+) -> std::result::Result<bool, warp::Error> {
+    if capture.terminal {
+        return Ok(true);
     }
-    if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&frame.data) {
-        if value.get("type").is_none() {
-            if let (Some(object), Some(event_type)) = (
-                value.as_object_mut(),
-                frame.event.as_deref().map(str::trim).filter(|value| !value.is_empty()),
-            ) {
-                object.insert(
-                    "type".to_string(),
-                    serde_json::Value::String(event_type.to_string()),
-                );
-            }
+    match ResponsesWebsocketBridgeEvent::from_sse(frame) {
+        Ok(Some(event)) => {
+            capture.observe(&event.value);
+            client_sender.send(warp::ws::Message::text(event.text)).await?;
         }
-        capture.observe(&value);
+        Ok(None) => {}
+        Err(error) => {
+            send_responses_websocket_status_error(client_sender, 502, "supplier_stream_error", &error.to_string()).await?;
+            return Ok(false);
+        }
     }
-    client_sender
-        .send(warp::ws::Message::text(frame.data))
-        .await
-        .is_ok()
+    Ok(true)
 }
 
 async fn report_responses_websocket_read_error(
@@ -5761,7 +5862,11 @@ async fn send_responses_websocket_error(
     code: &str,
     message: &str,
 ) -> std::result::Result<(), warp::Error> {
-    send_responses_websocket_status_error(sender, 400, code, message).await
+    send_responses_websocket_status_error(sender, responses_websocket_validation_status(code), code, message).await
+}
+
+fn responses_websocket_validation_status(code: &str) -> u16 {
+    if code == "payload_too_large" { 413 } else { 400 }
 }
 
 async fn send_responses_websocket_status_error(
@@ -5814,7 +5919,7 @@ fn responses_websocket_wire_body<'a>(
     if channel.source_driver() != crate::source_driver::SourceDriverId::OpenAiSubscription {
         return Ok(rewritten);
     }
-    let scoped = crate::supplier::prepare_codex_subscription_identity(
+    let scoped = crate::supplier::prepare_codex_subscription_body(
         &channel.id, rewritten.as_ref(),
         cache_identity,
         Some(headers),
@@ -5928,6 +6033,7 @@ fn openai_subscription_websocket_request_with_options(
     let identity = options.profile.identity();
     let context_headers =
         codex_subscription_model_request_context_headers(Some(client_headers), &identity);
+    crate::codex_identity::copy_response_exclusions(client_headers, request.headers_mut());
     for (name, value) in context_headers {
         if let Some(name) = name {
             request.headers_mut().insert(name, value);
@@ -6163,6 +6269,24 @@ mod responses_websocket_tests {
     }
 
     #[test]
+    fn native_subscription_websocket_large_completed_frame_retains_reported_usage() {
+        let mut request = NativeSubscriptionWebsocketRequest::start_at(
+            &default_supplier_config(),
+            r#"{"type":"response.create","model":"gpt-test","input":[]}"#,
+            std::time::Instant::now(),
+        ).unwrap();
+        let terminal = serde_json::json!({"type":"response.completed","response":{
+            "output":[{"type":"message","content":[{"type":"output_text","text":"x".repeat(1 << 20)}]}],
+            "usage":{"input_tokens":408556,"output_tokens":224,"input_tokens_details":{"cached_tokens":123}}
+        }});
+        assert_eq!(request.observe(&terminal.to_string()), Some(200));
+        let report = serde_json::to_value(request.upstream_usage_snapshot().unwrap()).unwrap();
+        assert_eq!(report["input_tokens"], 408556);
+        assert_eq!(report["output_tokens"], 224);
+        assert_eq!(report["cache_read_tokens"], 123);
+    }
+
+    #[test]
     fn native_subscription_websocket_terminal_events_preserve_health_semantics() {
         let config = default_supplier_config();
         let request = || {
@@ -6219,7 +6343,7 @@ mod responses_websocket_tests {
         assert_eq!(terminal.retry_after_seconds, Some(3));
 
         let mut payload = serde_json::Map::new();
-        attach_responses_websocket_terminal_metadata(&mut payload, &terminal);
+        attach_responses_websocket_terminal_metadata(&mut payload, &terminal, false);
         assert_eq!(payload["error_kind"], "server_is_overloaded");
         assert_eq!(payload["failure_scope"], "request");
         assert_eq!(payload["provider_event_type"], "error");
@@ -6284,7 +6408,7 @@ mod responses_websocket_tests {
                 "message": "Invalid `previous_response_id`."
             }
         });
-        let terminal = responses_websocket_terminal_metadata_from_value(&rejection).unwrap();
+        let terminal = responses_websocket_terminal_metadata_from_value(&rejection, None).unwrap();
         assert!(responses_websocket_rejected_continuation(&terminal, &rejection.to_string()));
 
         for (path, value) in [
@@ -6297,13 +6421,13 @@ mod responses_websocket_tests {
         ] {
             let mut event = rejection.clone();
             *event.pointer_mut(path).unwrap() = value;
-            let terminal = responses_websocket_terminal_metadata_from_value(&event).unwrap();
+            let terminal = responses_websocket_terminal_metadata_from_value(&event, None).unwrap();
             assert!(!responses_websocket_rejected_continuation(&terminal, &event.to_string()), "{path}");
         }
 
         let mut no_status = rejection;
         no_status.as_object_mut().unwrap().remove("status");
-        let terminal = responses_websocket_terminal_metadata_from_value(&no_status).unwrap();
+        let terminal = responses_websocket_terminal_metadata_from_value(&no_status, None).unwrap();
         assert!(!responses_websocket_rejected_continuation(&terminal, &no_status.to_string()));
     }
 
@@ -6383,20 +6507,25 @@ mod responses_websocket_tests {
 
     #[test]
     fn websocket_responses_terminal_codes_preserve_status_and_retry_semantics() {
-        for (code, status, retry) in [
-            ("budget_reached", 400, false),
-            ("invalid_access_program", 400, false),
-            ("unsupported_access_program", 400, false),
-            ("inference_hook_denied", 403, false),
-            ("access_program_not_enabled", 403, false),
-            ("content_policy_violation", 400, false),
-            ("audio_too_large", 400, false),
-            ("audio_too_short", 400, false),
-            ("invalid_audio", 400, false),
-            ("invalid_audio_data", 400, false),
-            ("invalid_audio_format", 400, false),
-            ("missing_audio_sample_rate", 400, false),
-            ("policy_capacity_unavailable", 503, true),
+        for (code, status, retry, scope) in [
+            ("budget_reached", 400, false, "request"),
+            ("invalid_access_program", 400, false, "request"),
+            ("unsupported_access_program", 400, false, "request"),
+            ("inference_hook_denied", 403, false, "request"),
+            ("access_program_not_enabled", 403, false, "request"),
+            ("content_policy_violation", 400, false, "request"),
+            ("bio_policy", 403, false, "request"),
+            ("misalignment_policy_violation", 403, false, "request"),
+            ("api_key_spend_limit_exceeded", 429, true, "channel"),
+            ("project_spend_limit_exceeded", 429, true, "channel"),
+            ("organization_spend_limit_exceeded", 429, true, "channel"),
+            ("audio_too_large", 400, false, "request"),
+            ("audio_too_short", 400, false, "request"),
+            ("invalid_audio", 400, false, "request"),
+            ("invalid_audio_data", 400, false, "request"),
+            ("invalid_audio_format", 400, false, "request"),
+            ("missing_audio_sample_rate", 400, false, "request"),
+            ("policy_capacity_unavailable", 503, true, "request"),
         ] {
             for event in [
                 serde_json::json!({"type":"error", "error":{"code":code}}),
@@ -6407,12 +6536,12 @@ mod responses_websocket_tests {
                 let metadata = responses_websocket_terminal_metadata(&text).unwrap();
                 assert_eq!(metadata.status, status, "{code}");
                 let mut payload = serde_json::json!({"data":text}).as_object().unwrap().clone();
-                attach_responses_websocket_terminal_metadata(&mut payload, &metadata);
+                attach_responses_websocket_terminal_metadata(&mut payload, &metadata, false);
                 attach_responses_websocket_failure_observation(&mut payload, &text, Some("model-a"));
                 assert_eq!(payload["data"], text);
                 assert_eq!(payload["error_code"], code);
                 assert_eq!(payload["safe_to_retry_other_channel"], retry);
-                assert_eq!(payload["failure_scope"], "request");
+                assert_eq!(payload["failure_scope"], scope);
             }
         }
     }
@@ -6423,7 +6552,7 @@ mod responses_websocket_tests {
         let metadata = responses_websocket_terminal_metadata(text).unwrap();
         let mut payload = serde_json::json!({"status":metadata.status,"data":text})
             .as_object().unwrap().clone();
-        attach_responses_websocket_terminal_metadata(&mut payload, &metadata);
+        attach_responses_websocket_terminal_metadata(&mut payload, &metadata, false);
         attach_responses_websocket_failure_observation(&mut payload, text, Some("model-a"));
         assert_eq!(payload["data"], text);
         assert_eq!(payload["status"], 400);
@@ -6550,9 +6679,33 @@ mod responses_websocket_tests {
     }
 
     #[test]
+    fn websocket_http_bridge_preserves_native_event_text_and_buffered_terminal_status() {
+        let raw = r#"{ "type":"response.output_text.delta", "delta":"x", "vendor":{"price":1.2500} }"#;
+        let frame = crate::protocol::stream::SseFrame {
+            event: Some("message".into()),
+            data: raw.into(),
+        };
+        let event = ResponsesWebsocketBridgeEvent::from_sse(frame).unwrap().unwrap();
+        assert_eq!(event.text, raw);
+        for status in ["completed", "incomplete", "failed", "cancelled"] {
+            let response = serde_json::json!({"id":"resp-upstream","status":status,"error":{"code":"test"}});
+            let terminal = responses_websocket_buffered_terminal(response.clone()).unwrap();
+            assert_eq!(terminal["type"], format!("response.{status}"));
+            assert_eq!(terminal["response"], response);
+        }
+        let buffered = serde_json::json!({"output":[]});
+        let first = responses_websocket_buffered_terminal(buffered.clone()).unwrap();
+        let second = responses_websocket_buffered_terminal(buffered).unwrap();
+        assert_eq!(first["type"], "response.completed");
+        assert!(first["response"]["id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_ne!(first["response"]["id"], second["response"]["id"]);
+        assert!(responses_websocket_buffered_terminal(serde_json::json!({"status":"in_progress"})).is_err());
+    }
+
+    #[test]
     fn websocket_http_bridge_expands_warmup_and_follow_up_history() {
         assert_eq!(
-            responses_websocket_input_items(Some(&serde_json::json!("hello"))).unwrap(),
+            responses_websocket_input_items(Some(serde_json::json!("hello"))).unwrap(),
             vec![serde_json::json!({"role":"user","content":"hello"})]
         );
         let mut state = ResponsesWebsocketBridgeState::default();
@@ -6609,6 +6762,9 @@ mod responses_websocket_tests {
             "response": {"id": "resp-real-1", "output": []}
         }));
         state.commit(submitted, reusable, capture);
+        let mut failure = ResponsesWebsocketBridgeCapture::default();
+        failure.observe(&serde_json::json!({"type":"error","status":429}));
+        state.commit(Vec::new(), false, failure);
         let follow_up = state
             .prepare(serde_json::json!({
                 "type": "response.create",
@@ -6810,10 +6966,11 @@ mod responses_websocket_tests {
         assert!(matches!(
             select_responses_websocket_route(
                 &shared,
+                &shared.config_snapshot(),
                 &warp::http::HeaderMap::new(),
                 br#"{"model":"gpt-test","input":[]}"#,
             ),
-            ResponsesWebsocketRoute::Platform
+            ResponsesWebsocketRoute::Platform(PlatformModelRouteMode::Configured)
         ));
     }
 
@@ -6853,14 +7010,15 @@ mod responses_websocket_tests {
 
         match select_responses_websocket_route(
             &shared,
+            &shared.config_snapshot(),
             &warp::http::HeaderMap::new(),
             br#"{"model":"gpt-test","input":[]}"#,
         ) {
-            ResponsesWebsocketRoute::HttpBridge("local_route_requires_http") => {}
+            ResponsesWebsocketRoute::HttpBridge("local_subscription_adapter") => {}
             ResponsesWebsocketRoute::HttpBridge(reason) => {
                 panic!("unexpected HTTP bridge reason: {reason}")
             }
-            ResponsesWebsocketRoute::Platform => panic!("expected a local HTTP bridge route"),
+            ResponsesWebsocketRoute::Platform(_) => panic!("expected a local HTTP bridge route"),
             ResponsesWebsocketRoute::Native(_) => panic!("expected a converted local route"),
         }
     }
@@ -6890,6 +7048,7 @@ mod responses_websocket_tests {
 
         match select_responses_websocket_route(
             &shared,
+            &shared.config_snapshot(),
             &headers,
             br#"{"model":"gpt-test","input":[]}"#,
         ) {
@@ -6900,7 +7059,7 @@ mod responses_websocket_tests {
             ResponsesWebsocketRoute::HttpBridge(reason) => {
                 panic!("unexpected HTTP bridge route: {reason}")
             }
-            ResponsesWebsocketRoute::Platform => panic!("expected a native local route"),
+            ResponsesWebsocketRoute::Platform(_) => panic!("expected a native local route"),
         }
     }
 
@@ -6939,10 +7098,10 @@ mod responses_websocket_tests {
             shared.promote_local_model_route(
                 &promotion.affinity_key, &stable_key, promotion.context, now_unix(), promotion.selected_at,
             );
-            let select = || match select_responses_websocket_route(&shared, &headers, body) {
+            let select = || match select_responses_websocket_route(&shared, &shared.config_snapshot(), &headers, body) {
                 ResponsesWebsocketRoute::Native(route) => route.channel().id.clone(),
                 ResponsesWebsocketRoute::HttpBridge(reason) => panic!("unexpected bridge: {reason}"),
-                ResponsesWebsocketRoute::Platform => panic!("expected a native subscription route"),
+                ResponsesWebsocketRoute::Platform(_) => panic!("expected a native subscription route"),
             };
             assert_eq!(select(), "ws-sticky-127", "keep the stable route during cooldown");
             if recovering {
@@ -6985,10 +7144,10 @@ mod responses_websocket_tests {
             channel_id: "ws-sticky-0".into(), route_model: "gpt-test".into(), updated_at_unix: now_unix(),
         }]).await.unwrap();
         let owned_body = br#"{"model":"gpt-test","previous_response_id":"resp_ws_sticky_owner","input":[]}"#;
-        match select_responses_websocket_route(&shared, &headers, owned_body) {
+        match select_responses_websocket_route(&shared, &shared.config_snapshot(), &headers, owned_body) {
             ResponsesWebsocketRoute::Native(route) => assert_eq!(route.channel().id, "ws-sticky-0"),
             ResponsesWebsocketRoute::HttpBridge(reason) => panic!("unexpected owner bridge: {reason}"),
-            ResponsesWebsocketRoute::Platform => panic!("owner route should remain native"),
+            ResponsesWebsocketRoute::Platform(_) => panic!("owner route should remain native"),
         }
         assert!(local_responses_websocket_promotion(&shared, &headers, owned_body, std::time::Instant::now()).is_none());
         assert_eq!(shared.preferred_local_model_route(&promotion.affinity_key, promotion.context, now_unix()),
@@ -7017,6 +7176,7 @@ mod responses_websocket_tests {
 
         match select_responses_websocket_route(
             &shared,
+            &shared.config_snapshot(),
             &warp::http::HeaderMap::new(),
             br#"{"model":"gpt-test","input":[]}"#,
         ) {
@@ -7025,12 +7185,12 @@ mod responses_websocket_tests {
                 panic!("unexpected HTTP bridge reason: {reason}")
             }
             ResponsesWebsocketRoute::Native(_) => panic!("unverified route must not use native WebSocket"),
-            ResponsesWebsocketRoute::Platform => panic!("expected a local HTTP bridge route"),
+            ResponsesWebsocketRoute::Platform(_) => panic!("expected a local HTTP bridge route"),
         }
     }
 
     #[test]
-    fn websocket_route_uses_platform_when_platform_priority_has_a_local_route() {
+    fn dev_request_route_and_normal_priority_select_the_responses_websocket_source() {
         let mut channel =
             channel_from_supplier("local-openai".to_string(), &default_supplier_config());
         channel.set_source_driver(crate::source_driver::SourceDriverId::OpenAiSubscription);
@@ -7052,13 +7212,21 @@ mod responses_websocket_tests {
         headers.insert("originator", "codex_vscode".parse().unwrap());
         headers.insert("user-agent", "codex_vscode/1.2.3".parse().unwrap());
 
+        let body = br#"{"model":"gpt-test","input":[]}"#;
+        assert!(matches!(select_responses_websocket_route(&shared, &shared.config_snapshot(), &headers, body), ResponsesWebsocketRoute::Platform(PlatformModelRouteMode::Configured)));
+        shared.live_config.lock().unwrap().development_request_route = DevRequestRoute::LocalOnly;
+        headers.insert(SKIP_LOCAL_SHORT_CIRCUIT_HEADER, "1".parse().unwrap());
+        assert!(matches!(select_responses_websocket_route(&shared, &shared.config_snapshot(), &headers, body), ResponsesWebsocketRoute::Native(_)));
+        shared.live_config.lock().unwrap().development_request_route = DevRequestRoute::PlatformOnly;
+        headers.remove(SKIP_LOCAL_SHORT_CIRCUIT_HEADER);
+        headers.insert(USE_LOCAL_SHORT_CIRCUIT_HEADER, "1".parse().unwrap());
+        assert!(matches!(select_responses_websocket_route(&shared, &shared.config_snapshot(), &headers, body), ResponsesWebsocketRoute::Platform(PlatformModelRouteMode::Configured)));
+        let config = shared.config_snapshot();
+        assert!(should_use_platform_native(&shared, &config, &headers, true));
         assert!(matches!(
-            select_responses_websocket_route(
-                &shared,
-                &headers,
-                br#"{"model":"gpt-test","input":[]}"#,
-            ),
-            ResponsesWebsocketRoute::Platform
+            select_native_duplex_channel(&shared, &config, NativeDuplexKind::GeminiLive,
+                NativeDuplexKind::GeminiLive.route_path(), "gpt-test", Some("local-openai")),
+            Err(("local_route_excluded", _))
         ));
     }
 
@@ -7087,10 +7255,11 @@ mod responses_websocket_tests {
         assert!(matches!(
             select_responses_websocket_route(
                 &shared,
+                &shared.config_snapshot(),
                 &headers,
                 br#"{"model":"gpt-test","input":[]}"#,
             ),
-            ResponsesWebsocketRoute::Platform
+            ResponsesWebsocketRoute::Platform(PlatformModelRouteMode::Configured)
         ));
     }
 
@@ -7122,10 +7291,11 @@ mod responses_websocket_tests {
         assert!(matches!(
             select_responses_websocket_route(
                 &shared,
+                &shared.config_snapshot(),
                 &warp::http::HeaderMap::new(),
                 br#"{"model":"gpt-test","input":[]}"#,
             ),
-            ResponsesWebsocketRoute::Platform
+            ResponsesWebsocketRoute::Platform(PlatformModelRouteMode::Configured)
         ));
     }
 
@@ -7140,6 +7310,7 @@ mod responses_websocket_tests {
         assert!(matches!(
             select_responses_websocket_route(
                 &shared,
+                &shared.config_snapshot(),
                 &warp::http::HeaderMap::new(),
                 br#"{"model":"gpt-test","input":[]}"#,
             ),
@@ -7159,6 +7330,7 @@ mod responses_websocket_tests {
         assert!(matches!(
             select_responses_websocket_route(
                 &shared,
+                &shared.config_snapshot(),
                 &headers,
                 br#"{"model":"gpt-test","input":[]}"#,
             ),
@@ -7241,6 +7413,7 @@ mod responses_websocket_tests {
         inbound.insert("user-agent", "codex_vscode/9.9.9".parse().unwrap());
         inbound.insert("session-id", "fixture-session".parse().unwrap());
         inbound.insert("x-codex-turn-state", "fixture-state".parse().unwrap());
+        inbound.insert("x-codex-exclude", "tools".parse().unwrap());
         inbound.insert("authorization", "Bearer must-not-forward".parse().unwrap());
         let request = openai_subscription_websocket_request(&format!("http://{address}/responses"),
             "fixture-token", &serde_json::json!({"account_id":"fixture-account"}), &inbound).unwrap();
@@ -7255,6 +7428,7 @@ mod responses_websocket_tests {
         assert_eq!(received["version"], identity.version);
         assert_eq!(received["session-id"], "fixture-session");
         assert_eq!(received["x-codex-turn-state"], "fixture-state");
+        assert_eq!(received["x-codex-exclude"], "tools");
         assert_eq!(received["authorization"], "Bearer fixture-token");
         server.await.unwrap();
     }
@@ -7430,6 +7604,7 @@ mod responses_websocket_tests {
 
         let selected = select_native_duplex_channel(
             &shared,
+            &shared.config_snapshot(),
             NativeDuplexKind::OpenAiLive,
             "/v1/live/rtc_owned",
             "",

@@ -6,7 +6,7 @@ mod weak_network_tests {
     use serde_json::{Value, json};
     use std::sync::atomic::AtomicUsize;
 
-    const MODEL: &str = "gpt-4.1-mini";
+    const MODEL: &str = "gpt-6.2-sol";
     const WAIT: Duration = Duration::from_secs(90);
 
     struct TestHome(Option<PathBuf>);
@@ -151,6 +151,13 @@ mod weak_network_tests {
                                     if !frame.is_text() { continue; }
                                     let body: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
                                     let turn = executions.fetch_add(1, Ordering::SeqCst);
+                                    if body["generate"] == false {
+                                        let event = json!({"type":"response.completed","response":{
+                                            "id":format!("resp-warmup-{turn}"),"model":body["model"],
+                                            "status":"completed","output":[]}});
+                                        if ws.send(WsMessage::Text(event.to_string().into())).await.is_err() { break; }
+                                        continue;
+                                    }
                                     let (start, started) = oneshot::channel();
                                     let (rest, continued) = oneshot::channel();
                                     if tx.send(UpstreamCall { body, start, rest }).await.is_err() { break; }
@@ -193,7 +200,7 @@ mod weak_network_tests {
             self.task.abort();
         }
     }
-    fn agent(urls: &Value, transport: &str, upstream: SocketAddr) -> Agent {
+    fn native_supplier(upstream: SocketAddr) -> SupplierConfig {
         let mut supplier = default_supplier_config();
         supplier.channel_id = uuid::Uuid::new_v4().to_string();
         supplier.node_id = supplier.channel_id.clone();
@@ -211,6 +218,10 @@ mod weak_network_tests {
             }
         }
         supplier.api_format = "openai_responses".into();
+        supplier.detection_checks.push(ChannelDetectionCheck {
+            name: "responses_operation".into(), capability: "openai.responses_websocket".into(),
+            status: "verified".into(), ..Default::default()
+        });
         supplier.models = vec![MODEL.into()];
         supplier.public_model = MODEL.into();
         supplier.upstream_model = MODEL.into();
@@ -227,6 +238,10 @@ mod weak_network_tests {
             verification_state: "verified".into(),
             ..Default::default()
         }];
+        supplier
+    }
+
+    fn agent(urls: &Value, transport: &str, supplier: SupplierConfig) -> Agent {
         let config = SupplierAgentConfig {
             client_id: uuid::Uuid::new_v4().to_string(),
             session_id: uuid::Uuid::new_v4().to_string(),
@@ -332,16 +347,12 @@ mod weak_network_tests {
         }
     }
 
-    async fn run_case(client: &Client, base: &str, case: Case) {
-        let started = Instant::now();
-        let urls = control(client, base, "reset", Value::Null).await;
-        let mut upstream = Upstream::new().await;
-        let mut agent = agent(&urls["supply"], case.supply, upstream.address);
+    async fn wait_for_registration(client: &Client, base: &str, suppliers: usize) {
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if state(client, base).await["nodes"]
                     .as_array()
-                    .is_some_and(|v| !v.is_empty())
+                    .is_some_and(|nodes| nodes.len() == suppliers)
                 {
                     break;
                 }
@@ -350,6 +361,31 @@ mod weak_network_tests {
         })
         .await
         .expect("supplier registration failed");
+    }
+
+    fn consumer_headers() -> reqwest::header::HeaderMap {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::AUTHORIZATION, "Bearer weak-consumer".parse().unwrap());
+        headers
+    }
+
+    fn usage_endpoint(urls: &Value, transport: &str) -> Endpoint {
+        Endpoint {
+            server_id: String::new(), name: "weak-network-fixture".into(), enabled: true,
+            base_url: urls["usage"]["base_url"].as_str().unwrap().into(),
+            supplier_ws_url: urls["usage"]["websocket"].as_str().unwrap().into(),
+            supplier_quic_url: if transport == "quic" {
+                urls["usage"]["quic"].as_str().unwrap().into()
+            } else { String::new() },
+        }
+    }
+
+    async fn run_case(client: &Client, base: &str, case: Case) {
+        let started = Instant::now();
+        let urls = control(client, base, "reset", Value::Null).await;
+        let mut upstream = Upstream::new().await;
+        let mut agent = agent(&urls["supply"], case.supply, native_supplier(upstream.address));
+        wait_for_registration(client, base, 1).await;
         assert!(
             agent
                 .state
@@ -360,24 +396,9 @@ mod weak_network_tests {
                 .any(|node| node.connected_transport == case.supply),
             "supplier did not use the requested transport"
         );
-        let endpoint = Endpoint {
-            server_id: String::new(),
-            name: "weak-network-fixture".into(),
-            enabled: true,
-            base_url: urls["usage"]["base_url"].as_str().unwrap().into(),
-            supplier_ws_url: urls["usage"]["websocket"].as_str().unwrap().into(),
-            supplier_quic_url: if case.usage == "quic" {
-                urls["usage"]["quic"].as_str().unwrap().into()
-            } else {
-                String::new()
-            },
-        };
+        let endpoint = usage_endpoint(&urls, case.usage);
         let pool = PlatformDuplexPool::default();
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            "Bearer weak-consumer".parse().unwrap(),
-        );
+        let headers = consumer_headers();
         let open = || {
             open_platform_responses_duplex(
                 &pool,
@@ -625,6 +646,396 @@ mod weak_network_tests {
         );
     }
 
+    async fn adapter_turn(sender: &mut PlatformDuplexSender, receiver: &mut PlatformDuplexReceiver, frame: Value) -> Value {
+        sender.send(PlatformDuplexFrame::Text(frame.to_string())).await.unwrap();
+        loop {
+            let event = next_event(receiver).await;
+            if matches!(event["type"].as_str(), Some("response.completed" | "response.failed" | "response.incomplete" | "response.cancelled" | "error")) {
+                return event;
+            }
+        }
+    }
+
+    async fn run_http_responses(client: &Client, base: &str) {
+        use warp::Filter;
+
+        let urls = control(client, base, "reset", Value::Null).await;
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let route = warp::post().and(warp::path!("v1" / "responses")).and(warp::body::json())
+            .map(move |body: Value| {
+                let mut calls = recorded.lock().unwrap();
+                calls.push(body);
+                let number = calls.len();
+                if number == 4 {
+                    let event = json!({"type":"error","x_fixture_event":number,
+                        "error":{"code":429,"message":"rate limit exceeded"}});
+                    return warp::reply::with_header(format!("data: {event}\n\n"), "content-type", "text/event-stream");
+                }
+                let output = if number == 1 {
+                    json!([{"type":"function_call","call_id":"call-weather","name":"weather","arguments":"{}"}])
+                } else { json!([]) };
+                let mut event = json!({"x_fixture_event":number,
+                    "response":{"id":format!("resp-http-{number}"),"object":"response","status":"completed",
+                    "store":calls.last().unwrap()["store"],"model":MODEL,"output":output,
+                    "usage":{"input_tokens":11,"output_tokens":2,"total_tokens":13}}});
+                if number > 1 { event["type"] = "response.completed".into(); }
+                warp::reply::with_header(format!("event: response.completed\ndata: {event}\n\n"), "content-type", "text/event-stream")
+            });
+        let (address, server) = crate::bind_ephemeral!(route, ([127, 0, 0, 1], 0));
+        let task = tokio::spawn(server);
+        let mut supplier = native_supplier(address);
+        supplier.detection_checks.clear();
+        let _agent = agent(&urls["supply"], "websocket", supplier);
+        wait_for_registration(client, base, 1).await;
+        let pool = PlatformDuplexPool::default();
+        let (session, _) = open_platform_responses_duplex(&pool, &usage_endpoint(&urls, "websocket"),
+            Arc::new(StdMutex::new("weak-consumer".into())), Arc::new(Notify::new()), consumer_headers()).await.unwrap();
+        let (mut sender, mut receiver) = session.split();
+        let tools = json!([{"type":"function","name":"weather","parameters":{"type":"object","properties":{}}}]);
+        let input = json!([{"role":"user","content":"weather"}]);
+        let first = adapter_turn(&mut sender, &mut receiver, json!({"type":"response.create","model":MODEL,
+            "store":false,"input":input,"tools":tools,"x_fixture_request":"keep"})).await;
+        assert_eq!(first["x_fixture_event"], 1, "{first}");
+        let tool_output = json!({"type":"function_call_output","call_id":"call-weather","output":"sunny"});
+        let second = adapter_turn(&mut sender, &mut receiver, json!({"type":"response.create","model":MODEL,
+            "previous_response_id":first["response"]["id"],"input":[tool_output],"tools":tools,"store":true})).await;
+        assert_eq!(second["x_fixture_event"], 2, "{second}");
+        let delta = json!([{"role":"user","content":"next"}]);
+        let third = adapter_turn(&mut sender, &mut receiver, json!({"type":"response.create","model":MODEL,
+            "previous_response_id":second["response"]["id"],"input":delta})).await;
+        assert_eq!(third["x_fixture_event"], 3, "{third}");
+        let limited = adapter_turn(&mut sender, &mut receiver, json!({"type":"response.create",
+            "model":MODEL,"input":"rate limit fixture"})).await;
+        assert_eq!(limited["type"], "error", "{limited}");
+        assert_eq!(limited["status"], 429, "{limited}");
+        assert_eq!(limited["error"]["code"], 429);
+        assert_eq!(limited["x_fixture_event"], 4);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0]["input"], input);
+        assert_eq!(calls[0]["tools"], tools);
+        assert_eq!(calls[0]["x_fixture_request"], "keep");
+        assert_eq!(calls[1]["input"], json!([input[0], first["response"]["output"][0], tool_output]));
+        assert!(calls[1].get("previous_response_id").is_none());
+        assert_eq!(calls[2]["previous_response_id"], second["response"]["id"]);
+        assert_eq!(calls[2]["input"], delta);
+        assert_eq!(second["response"]["usage"]["input_tokens"], 11);
+        task.abort();
+        println!("PASS Responses WS through Go to HTTP/SSE: native fields, tool call/result, stored parent, usage and in-stream 429");
+    }
+
+    async fn run_gemini_api(client: &Client, base: &str) {
+        use crate::source_driver::SourceDriverId;
+        use warp::Filter;
+
+        const NEON: &str = "gemini-4-neon";
+        let urls = control(client, base, "reset", Value::Null).await;
+        let calls = Arc::new(StdMutex::new(Vec::new()));
+        let recorded = calls.clone();
+        let route = warp::post().and(warp::path::full()).and(warp::body::json())
+            .map(move |path: warp::path::FullPath, body: Value| {
+                recorded.lock().unwrap().push((path.as_str().to_owned(), body));
+                // Gemini can omit responseId. Both turns must still have distinct Responses IDs.
+                let event = json!({"modelVersion":NEON,"candidates":[{"content":{"role":"model",
+                    "parts":[{"text":"Gemini answer"}]},"finishReason":"STOP"}],
+                    "usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":2,"totalTokenCount":14}});
+                warp::reply::with_header(format!("data: {event}\n\n"), "content-type", "text/event-stream")
+            });
+        let (address, server) = crate::bind_ephemeral!(route, ([127, 0, 0, 1], 0));
+        let task = tokio::spawn(server);
+        let mut supplier = native_supplier(address);
+        supplier.source_driver = SourceDriverId::GeminiApi;
+        supplier.default_target = crate::source_driver::source_driver(supplier.source_driver).unwrap().default_target.clone();
+        supplier.api_format = "gemini_native".into();
+        supplier.upstream_base_url = format!("http://{address}");
+        supplier.surface_bindings = crate::source_driver_surface_bindings(supplier.source_driver, &supplier.upstream_base_url);
+        supplier.detection_checks.clear();
+        supplier.capability_profiles[0].protocol = supplier.api_format.clone();
+        supplier.capability_profiles[0].model_pattern = NEON.into();
+        supplier.models = vec![NEON.into()];
+        supplier.public_model = NEON.into();
+        supplier.upstream_model = NEON.into();
+        let _agent = agent(&urls["supply"], "websocket", supplier);
+        wait_for_registration(client, base, 1).await;
+        let pool = PlatformDuplexPool::default();
+        let (session, _) = open_platform_responses_duplex(&pool, &usage_endpoint(&urls, "websocket"),
+            Arc::new(StdMutex::new("weak-consumer".into())), Arc::new(Notify::new()), consumer_headers()).await.unwrap();
+        let (mut sender, mut receiver) = session.split();
+        let mut frame = json!({"type":"response.create","model":NEON,"input":"first turn"});
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let event = adapter_turn(&mut sender, &mut receiver, frame).await;
+            assert_eq!(event["type"], "response.completed", "{event}");
+            let response = &event["response"];
+            assert_eq!(response["usage"]["input_tokens"], 12);
+            ids.push(response["id"].as_str().unwrap().to_owned());
+            frame = json!({"type":"response.create","model":NEON,"previous_response_id":response["id"],"input":"second turn"});
+        }
+        assert_ne!(ids[0], ids[1]);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|(path, _)| path.ends_with("/models/gemini-4-neon:streamGenerateContent")));
+        let contents = calls[1].1["contents"].as_array().unwrap();
+        assert_eq!(contents.len(), 3);
+        assert_eq!(contents[0]["parts"][0]["text"], "first turn");
+        assert_eq!(contents[1]["parts"][0]["text"], "Gemini answer");
+        assert_eq!(contents[2]["parts"][0]["text"], "second turn");
+        task.abort();
+        println!("PASS Responses WS through Go to Gemini API: two turns, distinct IDs, exact model and history");
+    }
+
+    async fn run_acp(client: &Client, base: &str, home: &std::path::Path) {
+        const NEON: &str = "gemini-4-neon";
+        let urls = control(client, base, "reset", Value::Null).await;
+        let mut sol = Upstream::new().await;
+        let _sol_agent = agent(&urls["supply"], "websocket", native_supplier(sol.address));
+        wait_for_registration(client, base, 1).await;
+        let endpoint = usage_endpoint(&urls, "websocket");
+        let pool = PlatformDuplexPool::default();
+        let open = |id: &'static str| {
+            let mut headers = consumer_headers();
+            headers.insert("session_id", reqwest::header::HeaderValue::from_static(id));
+            headers.insert("x-const-api-allow-model-substitution", "1".parse().unwrap());
+            open_platform_responses_duplex(&pool, &endpoint, Arc::new(StdMutex::new("weak-consumer".into())),
+                Arc::new(Notify::new()), headers)
+        };
+        let prompt = |marker: &str| json!({"type":"response.create",
+            "instructions":"caller-only fixture system", "reasoning":{"effort":"low"},
+            "input":[
+                {"role":"developer","content":"caller-only fixture first developer"},
+                {"role":"developer","content":"caller-only fixture second developer"},
+                {"role":"user","content":format!("{marker} verify-depth={NEON}:low")}
+            ]});
+        let switched = json!({"type":"response.create", "model":NEON, "reasoning":{"effort":"low"},
+            "input":[{"role":"user","content":"original visible question"},
+                {"type":"reasoning","summary":[],"encrypted_content":"opaque-fixture-reasoning"},
+                {"role":"assistant","content":"original visible answer"},
+                {"role":"user","content":format!("verify-switched-history verify-depth={NEON}:low")}]});
+        {
+            let (session, _) = open("fixture-substitution-control").await.unwrap();
+            let (mut sender, mut receiver) = session.split();
+            let (event, ()) = tokio::join!(adapter_turn(&mut sender, &mut receiver, switched.clone()), async {
+                let call = tokio::time::timeout(WAIT, sol.calls.recv()).await
+                    .expect("Sol should receive the generation").expect("Sol upstream closed");
+                assert_eq!(call.body["model"], MODEL);
+                assert_eq!(call.body["input"], switched["input"]);
+                call.start.send(()).unwrap();
+                call.rest.send(()).unwrap();
+            });
+            assert_eq!(event["response"]["model"], MODEL, "Sol must be an eligible substitute: {event}");
+            assert_eq!(sol.count.load(Ordering::SeqCst), 1);
+        }
+        let mut channel = crate::antigravity_cli::platform_fixture_channel(home);
+        channel.models = vec![NEON.into()];
+        let mut supplier = crate::supplier_from_channel(&channel);
+        supplier.enabled = true;
+        supplier.public_model = NEON.into();
+        supplier.upstream_model = NEON.into();
+        let _agent = agent(&urls["supply"], "websocket", supplier);
+        wait_for_registration(client, base, 2).await;
+        let (session, transport) = open("fixture-neon-conversation").await.unwrap();
+        assert_eq!(transport, "websocket");
+        let (mut sender, mut receiver) = session.split();
+        let warmup = adapter_turn(&mut sender, &mut receiver, json!({"type":"response.create",
+            "model":NEON, "generate":false})).await;
+        assert_eq!(warmup["type"], "response.completed", "{warmup}");
+        let trace = home.join("fixture-methods");
+        let methods = || std::fs::read_to_string(&trace).unwrap_or_default();
+        assert!(!methods().contains("session/prompt"));
+        let mut parent = warmup["response"]["id"].clone();
+        for (index, input) in ["first-user-marker", "verify-delta"].into_iter().enumerate() {
+            let mut frame = prompt(input);
+            frame["previous_response_id"] = parent.clone();
+            if index == 0 { frame["model"] = NEON.into(); }
+            let event = adapter_turn(&mut sender, &mut receiver, frame).await;
+            assert_eq!(event["type"], "response.completed", "{event}");
+            let response = &event["response"];
+            assert!(response["id"].is_string());
+            assert_ne!(response["id"], parent);
+            assert!(response["output"].to_string().contains("hello world"), "{response}");
+            assert_eq!(response["usage"]["input_tokens"], 23);
+            assert_eq!(response["usage"]["input_tokens_details"]["cached_tokens"], 3);
+            parent = response["id"].clone();
+        }
+        let trace = methods();
+        for (method, expected) in [("session/new",1), ("session/resume",1), ("session/prompt",2)] {
+            assert_eq!(trace.lines().filter(|line| *line == method).count(), expected, "{trace}");
+        }
+        let records = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = state(client, base).await;
+                if s["usage"].as_array().is_some_and(|rows| rows.len() >= 3) { break s; }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("the Sol control and both ACP turns must settle");
+        let rows = records["usage"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "warmup was billed or a turn settled twice");
+        let control = rows.iter().find(|row| row["upstream_model"] == MODEL).expect("Sol usage");
+        assert_eq!(control["model"], NEON);
+        assert_eq!(control["route_reason"], "model_substitution");
+        let neon: Vec<_> = rows.iter().filter(|row| row["upstream_model"] == NEON).collect();
+        assert_eq!(neon.len(), 2);
+        for row in neon {
+            assert_eq!(row["http_status"], 200);
+            assert_eq!(row["model"], NEON);
+            assert_eq!(row["input_tokens"], 23);
+            assert_eq!(row["cache_read_tokens"], 3);
+        }
+        let unknown = adapter_turn(&mut sender, &mut receiver, json!({"type":"response.create","model":NEON,
+            "previous_response_id":"resp-outside-this-connection","input":"unreachable"})).await;
+        assert_eq!(unknown["error"]["code"], "previous_response_not_found", "{unknown}");
+        assert_eq!(methods(), trace);
+
+        // A Responses caller sends only the tool result and the parent response
+        // ID on its next turn. The original call must survive both the catalog
+        // handoff and the platform's reconstruction of that conversation.
+        let tool_help = "synthetic tool option ".repeat(1200);
+        let mut tools: Vec<_> = (0..115).map(|i| json!({"type":"function",
+            "name":format!("extension_{i}"),"description":tool_help,"parameters":{"type":"object"}})).collect();
+        for (name, key) in [("Read", "file_path"), ("Bash", "command")] {
+            tools.push(json!({"type":"function","name":name,"description":format!("Instructions for {name}"),
+                "parameters":{"type":"object","properties":{(key):{"type":"string"}},"required":[key]}}));
+        }
+        let mut request = prompt("fixture-catalog Read");
+        request["model"] = NEON.into();
+        // Exceeds Neon's window on the incoming wire. agy omits the caller
+        // instructions and exposes the large catalog through one MCP function.
+        request["instructions"] = "caller-only fixture system ".repeat(80_000).into();
+        request["tools"] = tools.into();
+        let event = adapter_turn(&mut sender, &mut receiver, request.clone()).await;
+        assert_eq!(event["type"], "response.completed", "{event}");
+        let response = &event["response"];
+        let call = response["output"].as_array().unwrap().iter()
+            .find(|item| item["type"] == "function_call").expect("caller tool missing");
+        assert_eq!(call["name"], "Read");
+        assert_eq!(serde_json::from_str::<Value>(call["arguments"].as_str().unwrap()).unwrap(),
+            json!({"file_path":"caller/file.txt"}));
+        let call_id = call["call_id"].as_str().filter(|id| !id.is_empty()).unwrap();
+        request["previous_response_id"] = response["id"].clone();
+        request["input"] = json!([{"type":"function_call_output","call_id":call_id,
+            "output":format!("client-result-fixture verify-original-Read verify-depth={NEON}:low")}]);
+        let result = adapter_turn(&mut sender, &mut receiver, request).await;
+        assert_eq!(result["type"], "response.completed", "{result}");
+        assert!(result["response"]["output"].to_string().contains("hello world"), "{result}");
+        println!("PASS oversized caller instructions and 117 tools through Responses WS, Go and ACP: original Read call and result ID");
+
+        {
+            let (session, _) = open("fixture-model-switch-with-history").await.unwrap();
+            let (mut sender, mut receiver) = session.split();
+            let event = adapter_turn(&mut sender, &mut receiver, switched).await;
+            assert_eq!(event["type"], "response.completed", "{event}");
+            assert_eq!(event["response"]["model"], NEON);
+            assert_eq!(methods().lines().filter(|line| *line == "session/prompt").count(), 5);
+        }
+        // Change the supplier's local policy after the platform socket opened.
+        // The next turn observes the saved choice even with the original channel snapshot.
+        {
+            let mut cfg = crate::default_config();
+            cfg.channels = vec![channel];
+            let path = home.join("acp-channel-config.json");
+            crate::write_config_to_path(&path, &cfg).unwrap();
+            let state = crate::runtime::load_or_create_runtime_state(path).unwrap();
+            for (forward, marker) in [(true, "verify-system-prefix"), (false, "fixture-disabled-system")] {
+                crate::config::commit_config_update(&state.config_path, &state.proxy_config, |cfg| {
+                    cfg.channels[0].subscription.agy_forward_system = Some(forward);
+                    Ok(())
+                }).unwrap();
+                let event = adapter_turn(&mut sender, &mut receiver, json!({
+                    "type":"response.create", "model":NEON, "reasoning":{"effort":"low"},
+                    "instructions":"fixture instruction A", "input":[
+                        {"role":"developer","content":"fixture instruction B"},
+                        {"role":"user","content":format!("{marker} verify-depth={NEON}:low")}
+                    ]
+                })).await;
+                assert_eq!(event["type"], "response.completed", "channel opt-in={forward}: {event}");
+            }
+            println!("PASS Antigravity channel prompt settings on the same platform WebSocket");
+        }
+        // Codex can retry an initial HTTP 503 even with no supplier attempts.
+        // Exercise the HTTP entry and its own preflight with the switch off.
+        let http = client.post(format!("{}/v1/responses", endpoint.base_url))
+            .bearer_auth("weak-consumer")
+            .header("x-const-api-model-route-mode", "exact-only")
+            .header("x-const-stream-id", "fixture-neon-large-off-http")
+            .json(&json!({"model":NEON, "stream":true, "reasoning":{"effort":"low"},
+                "instructions":"caller-only fixture system ".repeat(70_000),
+                "input":[
+                    {"role":"user","content":format!("seed-start {} seed-middle {} seed-end","a".repeat(1_064_000),"b".repeat(1_064_000))},
+                    {"type":"reasoning","summary":[],"encrypted_content":"x".repeat(1_450_000)},
+                    {"type":"custom_tool_call","call_id":"call_old","name":"old_tool","input":"earlier input"},
+                    {"type":"custom_tool_call_output","call_id":"call_old","output":"earlier result"},
+                    {"role":"user","content":format!("verify-whole-history HTTP fixture verify-depth={NEON}:low")}
+                ]}))
+            .send().await.unwrap();
+        assert_eq!(http.status(), reqwest::StatusCode::OK);
+        let sse = http.text().await.unwrap();
+        assert!(sse.contains("response.completed") && sse.contains("hello world"), "incomplete Neon HTTP response");
+        println!("PASS long Responses HTTP history through Go to Neon ACP: cold history survived, caller instructions omitted");
+        let prompts_after_success = methods();
+        let excess = json!({"model":NEON,"stream":true,"input":"x".repeat(4_250_000)});
+        let preview = client.post(format!("{}/api/supplier/route/plan",endpoint.base_url))
+            .bearer_auth("weak-consumer").header("x-const-api-model-route-mode","exact-only")
+            .json(&json!({"model":NEON,"path":"/v1/responses","stream":true,"body":excess})).send().await.unwrap()
+            .error_for_status().unwrap().json::<Value>().await.unwrap();
+        assert_eq!(preview["data"]["selected"],false);
+        assert!(preview["data"]["candidates"].as_array().unwrap().iter().any(|c| c["filter_reason"]=="context_capacity_exceeded"));
+        let rejected = client.post(format!("{}/v1/responses",endpoint.base_url)).bearer_auth("weak-consumer")
+            .header("x-const-api-model-route-mode","exact-only").json(&excess).send().await.unwrap();
+        assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(rejected.headers()["x-const-error-code"],"context_length_exceeded");
+        assert_eq!(rejected.headers()["x-const-api-upstream-attempts-used"],"0");
+        assert_eq!(methods(),prompts_after_success);
+        // Use the Desktop profile's actual URL and headers. Go must receive the
+        // mapped target, including when cross-model fallback is disabled.
+        {
+            use warp::Filter;
+            let mut cfg = crate::default_config();
+            cfg.api_key = "desktop-fixture".into();
+            cfg.account_device_api_key = "weak-consumer".into();
+            cfg.channels.clear();
+            cfg.endpoints = vec![endpoint.clone()];
+            cfg.allow_model_equivalence = false;
+            let shared = Arc::new(crate::proxy::ProxyShared::from_config(cfg, client.clone()));
+            let proxy = warp::method().and(warp::path::full()).and(crate::proxy::optional_raw_query())
+                .and(warp::header::headers_cloned()).and(warp::body::bytes())
+                .and(crate::proxy::with_shared(shared)).and_then(crate::proxy::proxy_request);
+            let map = crate::tool_model_mapping::ModelMap::from([("sonnet".into(), NEON.into())]);
+            let header = crate::tool_model_mapping::encode(&map).unwrap();
+            for stream in [false, true] {
+                let mapped = warp::test::request().method("POST").path("/tools/claude-desktop/anthropic/v1/messages")
+                    .header("x-api-key","desktop-fixture").header(crate::tool_model_mapping::HEADER, &header)
+                    .json(&json!({"model":"const-claude-sonnet","max_tokens":64,"stream":stream,"output_config":{"effort":"low"},
+                        "messages":[{"role":"user","content":format!("verify-depth={NEON}:low")}]}))
+                    .reply(&proxy).await;
+                assert_eq!(mapped.status(), 200, "{}", String::from_utf8_lossy(mapped.body()));
+                if stream {
+                    let events: Vec<Value> = std::str::from_utf8(mapped.body()).unwrap().lines()
+                        .filter_map(|line| serde_json::from_str(line.strip_prefix("data:")?.trim()).ok()).collect();
+                    assert!(events.iter().any(|e| e["type"] == "message_start" && e["message"]["model"] == NEON));
+                    assert!(events.iter().any(|e| e["type"] == "message_stop"));
+                } else {
+                    let reply: Value = serde_json::from_slice(mapped.body()).unwrap();
+                    assert_eq!(reply["model"], NEON);
+                    let text: String = reply["content"].as_array().unwrap().iter().filter_map(|b| b["text"].as_str()).collect();
+                    // The existing Messages adapter can also render an unsigned
+                    // thought as a preceding text block. Verify the final answer.
+                    assert!(text.ends_with("hello world"));
+                    assert!(reply["usage"]["input_tokens"].as_u64().is_some_and(|n| n > 0));
+                }
+            }
+            println!("PASS buffered and streaming Claude Desktop Sonnet mapping through the consumer proxy, real Go platform and Neon ACP supplier");
+        }
+        let before_failure = methods().lines().filter(|line| *line == "session/prompt").count();
+        let failed = adapter_turn(&mut sender, &mut receiver, json!({"type":"response.create","model":NEON,
+            "reasoning":{"effort":"low"},"input":format!("fixture-terminal-429 fixture-after-output verify-depth={NEON}:low")})).await;
+        assert_eq!(failed["type"], "error", "{failed}");
+        assert_eq!(failed["status"], 429, "{failed}");
+        assert_eq!(methods().lines().filter(|line| *line == "session/prompt").count(), before_failure + 1);
+        assert_eq!(sol.count.load(Ordering::SeqCst), 1, "only the substitution control should reach Sol");
+        println!("PASS Responses WS through Go: Sol substitution when Neon is absent, exact Neon ACP when both are available, two turns, cached usage and upstream 429");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires the real Go platform fixture: node scripts/test-transport-weak-network.mjs"]
     async fn real_platform_weak_network_matrix() {
@@ -642,8 +1053,13 @@ mod weak_network_tests {
             .build()
             .unwrap();
         let mut cases = Vec::new();
+        if mode == "adapters" || mode == "all" {
+            run_acp(&client, &base, home.path()).await;
+            run_http_responses(&client, &base).await;
+            run_gemini_api(&client, &base).await;
+        }
         for transport in ["quic", "websocket"] {
-            if mode != "all" && mode != "large" && mode != transport {
+            if mode != "all" && mode != "large" && mode != "adapters" && mode != transport {
                 continue;
             }
             let baseline = Case {
@@ -654,7 +1070,7 @@ mod weak_network_tests {
                 fault: Fault::None,
             };
             cases.push(baseline);
-            if mode == "large" {
+            if mode == "large" || mode == "adapters" {
                 continue;
             }
             cases.push(Case {

@@ -72,7 +72,11 @@ fn quota_cache(channel: &ChannelConfig) -> Result<Arc<QuotaCache>> {
     };
     let key = format!(
         "{}\0{}\0{}",
-        channel.subscription.platform,
+        if channel.subscription.platform == "antigravity" && channel.subscription.antigravity_agy {
+            "antigravity_agy"
+        } else {
+            &channel.subscription.platform
+        },
         channel.id.trim(),
         path.to_string_lossy()
     );

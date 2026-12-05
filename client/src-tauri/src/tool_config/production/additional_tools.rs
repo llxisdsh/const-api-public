@@ -257,8 +257,16 @@ fn deepseek_harness_config_paths() -> (PathBuf, PathBuf) {
 }
 
 fn goose_config_root() -> PathBuf {
-    if test_home_active() {
-        return home_dir().join(".config").join("goose");
+    if let Some(home) = const_api_test_home() {
+        return home.join(".config").join("goose");
+    }
+    goose_native_config_root(nonempty_env_path("GOOSE_PATH_ROOT"))
+}
+
+fn goose_native_config_root(path_root: Option<PathBuf>) -> PathBuf {
+    // Goose accepts an absolute GOOSE_PATH_ROOT and keeps provider files under config/.
+    if let Some(root) = path_root.filter(|path| path.is_absolute()) {
+        return root.join("config");
     }
     #[cfg(target_os = "windows")]
     if let Some(app_data) = std::env::var_os("APPDATA").map(PathBuf::from) {
@@ -711,9 +719,12 @@ fn upsert_kimicode_toml(
         entry["display_name"] = toml_value(display_name);
         if let Some(output) = model.output_tokens.filter(|value| *value > 0) {
             entry["max_output_size"] = toml_value(i64::try_from(output).unwrap_or(i64::MAX));
-            if let Some(input) = model.maximum_input_tokens() {
-                entry["max_input_size"] = toml_value(i64::try_from(input).unwrap_or(i64::MAX));
-            }
+        }
+        // Kimi accepts an independent prompt cap even with no output metadata.
+        if (model.input_tokens.is_some() || model.output_tokens.is_some())
+            && let Some(input) = model.maximum_input_tokens()
+        {
+            entry["max_input_size"] = toml_value(i64::try_from(input).unwrap_or(i64::MAX));
         }
         if model.reasoning && !model.reasoning_efforts.is_empty() {
             let mut efforts = toml_edit::Array::new();
@@ -947,7 +958,7 @@ fn qwen_model_entries(models: &[ToolModelInfo], base_url: &str) -> Vec<serde_jso
                 "baseUrl": tool_surface_url(base_url, "v1"),
                 "capabilities": {"vision": model.input_modalities.iter().any(|modality| modality == "image")}
             });
-            if let Some(context) = model.maximum_context_tokens().filter(|value| *value > 0) {
+            if let Some(context) = model.history_window_tokens().filter(|value| *value > 0) {
                 value["generationConfig"] = serde_json::json!({
                     "contextWindowSize": context
                 });
@@ -1419,7 +1430,7 @@ fn upsert_pi_config(
                         "api": pi_sdk_api_mode(selected),
                         "baseUrl": pi_sdk_base_url(base_url, selected),
                         "name": if model.display_name.trim().is_empty() { id } else { model.display_name.trim() },
-                        "contextWindow": model.maximum_context_tokens().unwrap_or(128_000),
+                        "contextWindow": model.history_window_tokens().unwrap_or(128_000),
                         "maxTokens": model.output_tokens.unwrap_or(16_384),
                         "reasoning": model.reasoning,
                         "input": if model.input_modalities.iter().any(|value| value == "image") {
@@ -1673,6 +1684,9 @@ fn upsert_cline_configs(
                 "maxTokens": model.output_tokens.unwrap_or(16_384),
                 "capabilities": capabilities,
             });
+            if let Some(input) = model.declared_input_tokens() {
+                entry["maxInputTokens"] = input.into();
+            }
             if !efforts.is_empty() {
                 entry["reasoningOptions"] =
                     serde_json::json!([{"type":"effort", "values":efforts}]);
@@ -1798,7 +1812,7 @@ fn upsert_named_toml_provider(
                 None => Table::new(),
             };
             for (field, value) in [
-                ("context_window", model.maximum_context_tokens()),
+                ("context_window", model.history_window_tokens()),
                 ("max_output_tokens", model.output_tokens),
             ] {
                 if let Some(value) = value.filter(|value| *value > 0) {
@@ -1983,7 +1997,7 @@ fn deepseek_harness_model_entry(model: &ToolModelInfo) -> serde_yaml::Value {
     if !model.display_name.trim().is_empty() {
         entry.insert(yaml_key("name"), yaml_string(model.display_name.trim()));
     }
-    if let Some(context) = model.maximum_context_tokens().filter(|value| *value > 0) {
+    if let Some(context) = model.history_window_tokens().filter(|value| *value > 0) {
         if let Ok(value) = serde_yaml::to_value(context) {
             entry.insert(yaml_key("contextWindow"), value);
         }
@@ -2353,7 +2367,7 @@ fn upsert_goose_provider_config(
             .map(|model| {
                 serde_json::json!({
                     "name": model.id.trim(),
-                    "context_limit": model.maximum_context_tokens().unwrap_or(128_000),
+                    "context_limit": model.history_window_tokens().unwrap_or(128_000),
                     "reasoning": model.reasoning,
                 })
             })

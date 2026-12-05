@@ -402,6 +402,24 @@ fn normalized_cache_role(value: Option<&serde_json::Value>) -> String {
 }
 
 #[cfg(test)]
+fn require_manual_cache_probe() -> anyhow::Result<()> {
+    anyhow::ensure!(
+        [
+            "CI",
+            "GITHUB_ACTIONS",
+            "GITLAB_CI",
+            "TF_BUILD",
+            "BUILDKITE",
+            "JENKINS_URL",
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none()),
+        "manual dev cache probe is disabled in CI"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
 mod cache_identity_tests {
     use super::*;
 
@@ -447,6 +465,7 @@ mod cache_identity_tests {
         use crate::channel_executor::{ChannelRequest, execute_channel_request};
         use crate::source_driver::SourceDriverId;
 
+        require_manual_cache_probe()?;
         anyhow::ensure!(
             crate::config::development_profile_active(),
             "dev profile required"

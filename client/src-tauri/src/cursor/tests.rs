@@ -460,6 +460,9 @@ async fn mock(
                                     )
                                     .await
                                     .unwrap();
+                                    if mode == "metered" {
+                                        assert_interaction_replies(&tx, &mut input).await;
+                                    }
                                     let usage = match mode {
                                         "metered" => vec![
                                             w::int(1, 200),
@@ -478,6 +481,31 @@ async fn mock(
                                     )
                                     .await
                                     .unwrap();
+                                    return;
+                                }
+                                if matches!(
+                                    mode,
+                                    "unknown_interaction" | "late_vm" | "unknown_exec"
+                                ) {
+                                    let query = match mode {
+                                        "late_vm" => {
+                                            tx.send(
+                                                w::frame(&w::bytes(
+                                                    1,
+                                                    w::bytes(1, w::bytes(1, "partial")),
+                                                ))
+                                                .unwrap(),
+                                            )
+                                            .await
+                                            .unwrap();
+                                            w::bytes(7, w::bytes(8, []))
+                                        }
+                                        "unknown_exec" => {
+                                            w::bytes(2, w::bytes(99, w::bytes(1, [0xff])))
+                                        }
+                                        _ => w::bytes(7, w::bytes(99, [])),
+                                    };
+                                    tx.send(w::frame(&query).unwrap()).await.unwrap();
                                     return;
                                 }
                                 if mode == "connect_denied" || mode == "late_error" {
@@ -661,6 +689,46 @@ async fn read_reply(input: &mut hyper::body::Incoming, top: u32, member: u32) ->
                 }
             }
         }
+    }
+}
+
+async fn assert_interaction_replies(tx: &mpsc::Sender<Vec<u8>>, input: &mut hyper::body::Incoming) {
+    // Negative oneof paths in agent.v1.InteractionResponse. Success/approval
+    // variants must never be present alongside the rejection.
+    let cases: &[(u32, &[u32])] = &[
+        (2, &[2]),
+        (3, &[1, 3]),
+        (4, &[2]),
+        (7, &[1, 2]),
+        (9, &[2]),
+        (10, &[3]),
+        (11, &[2]),
+        (12, &[2]),
+        (13, &[2]),
+        (14, &[2]),
+    ];
+    for (index, &(kind, path)) in cases.iter().enumerate() {
+        let id = index as u64;
+        let mut query = Vec::new();
+        if id != 0 {
+            query.extend(w::int(1, id));
+        }
+        query.extend(w::bytes(kind, w::bytes(1, "private query argument")));
+        tx.send(w::frame(&w::bytes(7, query)).unwrap())
+            .await
+            .unwrap();
+        let reply = read_reply(input, 6, kind).await;
+        let response = w::fields(w::data(&w::fields(&reply).unwrap(), 6).unwrap()).unwrap();
+        assert_eq!(w::integer(&response, 1).unwrap_or(0), id);
+        let mut value = w::data(&response, kind).unwrap();
+        for &field in path {
+            let fields = w::fields(value).unwrap();
+            assert_eq!(fields.len(), 1, "interaction {kind}");
+            value = w::data(&fields, field).unwrap();
+        }
+        let reason = w::string(&w::fields(value).unwrap(), 1).unwrap();
+        assert!(reason.contains("unavailable"), "interaction {kind}");
+        assert!(!reason.contains("private query argument"));
     }
 }
 
@@ -1228,10 +1296,68 @@ fn cursor_projects_executable_platform_operations_without_claiming_native_fideli
 }
 
 #[tokio::test]
+async fn buffered_messages_with_thinking_disabled_execute_or_report_a_pre_dispatch_mismatch() {
+    crate::tool_config::with_temp_home_async(|directory| async move {
+        let (origin, runs, _, server) = mock("metered").await;
+        let mut supplier = test_supplier(&directory);
+        supplier.public_model = "claude-sonnet-5".into();
+        supplier.upstream_model = supplier.public_model.clone();
+        let body = json!({"model": "claude-sonnet-5", "max_tokens": 32,
+            "thinking": {"type": "disabled"}, "messages": [{"role": "user", "content": "hello"}]});
+        let body = body.to_string();
+        // Discovery evidence, not the public name alone, determines which private SKU is executable.
+        for (ids, expected_status) in [
+            (vec!["claude-sonnet-5-thinking-low"], 422),
+            (
+                vec!["claude-sonnet-5-thinking-low", "claude-sonnet-5-low"],
+                200,
+            ),
+        ] {
+            supplier.models = ids.into_iter().map(str::to_owned).collect();
+            let payload = crate::supplier::forward_subscription_supplier_request(
+                &h2_client(),
+                &supplier,
+                "/anthropic/v1/messages?beta=true",
+                &body,
+                false,
+                Some(&origin),
+            )
+            .await;
+            let wire = crate::surface_wire::SurfaceEnvelope::from_payload(&payload).unwrap();
+            assert_eq!(wire.status, Some(expected_status));
+            if expected_status == 422 {
+                assert_eq!(payload["error_kind"], "capability_mismatch");
+                assert_eq!(payload["safe_to_retry_other_channel"], true);
+                assert_eq!(payload["safe_to_retry_same_channel"], false);
+                assert_eq!(runs.load(Ordering::SeqCst), 0);
+                assert_eq!(
+                    crate::supplier::subscription_daily_used(&supplier).unwrap(),
+                    0
+                );
+                assert_eq!(
+                    crate::supplier::subscription_safety_state_for_channel(&supplier)
+                        .unwrap()
+                        .state,
+                    "active"
+                );
+            } else {
+                assert!(wire.body.utf8().unwrap().contains("hello world"));
+                assert_eq!(runs.load(Ordering::SeqCst), 1);
+            }
+        }
+        server.abort();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn cursor_serves_all_four_protocols_in_buffered_and_platform_stream_envelopes() {
-    for mode in ["canonical", "metered", "zero_usage", "partial_usage"] {
-        check_cursor_usage_envelopes(mode).await;
-    }
+    crate::tool_config::with_temp_home_async(|_| async {
+        for mode in ["canonical", "metered", "zero_usage", "partial_usage"] {
+            check_cursor_usage_envelopes(mode).await;
+        }
+    })
+    .await;
 }
 
 async fn check_cursor_usage_envelopes(mode: &'static str) {
@@ -1421,8 +1547,11 @@ fn assert_cursor_reported_usage(payload: &serde_json::Map<String, Value>, mode: 
 
 #[tokio::test]
 async fn connect_rejection_keeps_403_and_late_failure_never_becomes_success() {
-    let directory = tempfile::tempdir().unwrap();
-    let supplier = test_supplier(directory.path());
+    crate::tool_config::with_temp_home_async(check_cursor_rejections).await;
+}
+
+async fn check_cursor_rejections(directory: std::path::PathBuf) {
+    let supplier = test_supplier(&directory);
     for mode in ["connect_denied", "late_error"] {
         let (origin, runs, _, server) = mock(mode).await;
         let (tx, mut rx) = mpsc::channel(128);
@@ -1453,6 +1582,77 @@ async fn connect_rejection_keeps_403_and_late_failure_never_becomes_success() {
             assert!(failed);
         }
         assert_eq!(runs.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn unsupported_cursor_operations_are_request_scoped_before_and_after_stream_output() {
+    crate::tool_config::with_temp_home_async(check_unsupported_cursor_operations).await;
+}
+
+async fn check_unsupported_cursor_operations(directory: std::path::PathBuf) {
+    let mut supplier = test_supplier(&directory);
+    supplier.public_model = "gemini-4-hydrogen".into();
+    supplier.upstream_model = supplier.public_model.clone();
+    supplier.models = vec![supplier.public_model.clone()];
+    for mode in ["unknown_interaction", "late_vm", "unknown_exec"] {
+        let (origin, runs, _, server) = mock(mode).await;
+        for stream in [false, true] {
+            let (tx, mut rx) = mpsc::channel(32);
+            let body = json!({"model":supplier.public_model,"stream":stream,"messages":[{"role":"user","content":"hello"}]}).to_string();
+            let mut failure = crate::supplier::forward_cursor_subscription_request(
+                &supplier,
+                "/v1/chat/completions",
+                &body,
+                stream.then_some((&tx, "operation")),
+                Some(&origin),
+                None,
+                Some("caller"),
+            )
+            .await
+            .unwrap();
+            drop(tx);
+            if stream && mode == "late_vm" {
+                assert!(failure.is_none());
+                let mut chunks = Vec::new();
+                while let Some(message) = rx.recv().await {
+                    match message.kind.as_str() {
+                        "stream_start" => {}
+                        "stream_chunk" => chunks.extend(
+                            crate::surface_wire::SurfaceEnvelope::from_payload(&message.payload)
+                                .unwrap()
+                                .body
+                                .decode()
+                                .unwrap(),
+                        ),
+                        "error" => {
+                            assert!(failure.replace(message.payload).is_none());
+                        }
+                        other => panic!("unexpected message: {other}"),
+                    }
+                }
+                let sse = String::from_utf8(chunks).unwrap();
+                assert!(sse.contains("partial"));
+                assert!(sse.contains("capability_mismatch"));
+            } else {
+                assert!(rx.recv().await.is_none());
+            }
+            let failure = failure.unwrap();
+            assert_eq!(failure["wire"]["status"], 422);
+            assert_eq!(failure["error_kind"], "capability_mismatch");
+            assert_eq!(failure["failure_scope"], "request");
+            assert_eq!(failure["safe_to_retry_other_channel"], false);
+            assert_eq!(failure["safe_to_retry_same_channel"], false);
+            assert!(!failure.contains_key("failure_observation_v1"));
+            let body = failure["wire"]["body"]["data"].as_str().unwrap();
+            assert!(body.contains(if mode == "late_vm" {
+                "field 8"
+            } else {
+                "field 99"
+            }));
+        }
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
         server.abort();
     }
 }

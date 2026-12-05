@@ -46,16 +46,26 @@ pub(crate) fn subscription_http_response_payload_with_headers(
     if !windows.is_empty() {
         insert_official_quota_windows(&mut payload, &windows);
     }
-    let (error_kind, body_retry_after) = classify_subscription_failure(status, &body);
     if !payload.contains_key("quota_source") {
         if let Some(signal) = parse_subscription_error_quota_signal(&body) {
             windows.push(signal.to_quota_window());
             insert_official_quota_windows(&mut payload, &windows);
         }
     }
-    insert_subscription_policy_metadata(&mut payload, &error_kind, headers);
+    insert_subscription_failure_metadata(&mut payload, status, &body, headers);
+    payload
+}
+
+pub(crate) fn insert_subscription_failure_metadata(
+    payload: &mut serde_json::Map<String, serde_json::Value>,
+    status: u16,
+    body: &str,
+    headers: &[(&str, &str)],
+) {
+    let (error_kind, body_retry_after) = classify_subscription_failure(status, body);
+    insert_subscription_policy_metadata(payload, &error_kind, headers);
     if (200..300).contains(&status) {
-        return payload;
+        return;
     }
     let header_retry_after = parse_subscription_retry_after(headers);
     let retry_after = header_retry_after.unwrap_or(body_retry_after);
@@ -78,13 +88,18 @@ pub(crate) fn subscription_http_response_payload_with_headers(
             "retry_after_seconds".to_string(),
             serde_json::json!(retry_after),
         );
-        payload.insert("retry_hint_source".into(), if header_retry_after.is_some() { "header" }
-            else if crate::upstream_failure::observe(status, &body, &[], None)
-                .is_some_and(|f| f.retry_source == "structured_body") { "structured_body" }
-            else { "heuristic" }.into());
+        let source = if header_retry_after.is_some() {
+            "header"
+        } else if crate::upstream_failure::observe(status, body, &[], None)
+            .is_some_and(|f| f.retry_source == "structured_body")
+        {
+            "structured_body"
+        } else {
+            "heuristic"
+        };
+        payload.insert("retry_hint_source".into(), source.into());
     }
-    insert_subscription_model_failure_evidence(&mut payload, status, &body);
-    payload
+    insert_subscription_model_failure_evidence(payload, status, body);
 }
 
 fn insert_subscription_policy_metadata(
@@ -478,12 +493,7 @@ pub(crate) fn merge_official_quota_windows(
         // Antigravity's catalog and usage RPC describe the same per-model quota
         // with different bucket names. Do not keep the older source alongside
         // a newer one (the stale lower balance would keep winning the summary).
-        let antigravity = |value: &QuotaWindow| {
-            matches!(
-                value.source.as_str(),
-                "antigravity_fetch_available_models" | "antigravity_retrieve_user_quota"
-            )
-        };
+        let antigravity = |value: &QuotaWindow| is_antigravity_quota_source(&value.source);
         if antigravity(window) && window.model.is_some() {
             if current.iter().any(|old| {
                 antigravity(old)
@@ -750,6 +760,7 @@ pub(crate) fn summary_quota_source(source: &str) -> String {
         | "opendesign_billing"
         | "gemini_retrieve_user_quota"
         | "antigravity_retrieve_user_quota"
+        | "antigravity_agy_usage"
         | "antigravity_fetch_available_models" => "official_header".to_string(),
         other => other.to_string(),
     }
@@ -760,10 +771,12 @@ pub(crate) struct ScopedQuotaSummary {
     pub(crate) remaining_ratio: f64,
     pub(crate) status: String,
     pub(crate) representative: QuotaWindow,
+    // A passive recovery report must refresh every applicable window in the scope.
+    pub(crate) oldest_checked_at_unix: i64,
 }
 
 fn is_antigravity_quota_source(source: &str) -> bool {
-    matches!(source, "antigravity_retrieve_user_quota" | "antigravity_fetch_available_models")
+    matches!(source, "antigravity_retrieve_user_quota" | "antigravity_fetch_available_models" | "antigravity_agy_usage")
 }
 
 pub(crate) fn quota_window_period_seconds(window: &str) -> Option<u64> {
@@ -783,11 +796,12 @@ pub(crate) fn quota_window_period_seconds(window: &str) -> Option<u64> {
     amount.checked_mul(factor)
 }
 
-// Only primary account windows gate supply; model/feature/overage buckets do not.
-// Unknown-period account windows can still gate supply even though
-// supplierQuota.tsx displays them in its collapsed section.
-// Antigravity intentionally retains its existing per-model quota semantics.
+// Primary windows inform quota summaries, recovery, and owner-configured reserves.
+// Antigravity can report the balance for a single model.
 pub(crate) fn quota_window_limits_supply(window: &QuotaWindow) -> bool {
+    if window.source == "antigravity_agy_usage" {
+        return window.model.as_deref().is_some_and(|id| !id.trim().is_empty());
+    }
     if is_antigravity_quota_source(&window.source) {
         return true;
     }
@@ -819,12 +833,7 @@ pub(crate) fn quota_window_limits_supply(window: &QuotaWindow) -> bool {
 }
 
 fn quota_window_is_exhausted(window: &QuotaWindow) -> bool {
-    let remaining = quota_window_effective_ratio(window);
-    if is_antigravity_quota_source(&window.source) {
-        quota_remaining_is_exhausted(remaining)
-    } else {
-        remaining <= 0.0
-    }
+    quota_window_effective_ratio(window) <= 0.0
 }
 
 fn quota_window_effective_ratio(window: &QuotaWindow) -> f64 {
@@ -847,15 +856,19 @@ fn lower_quota_window(current: Option<QuotaWindow>, candidate: &QuotaWindow) -> 
     }
 }
 
-pub(crate) fn scoped_quota_summary(windows: &[QuotaWindow]) -> Option<ScopedQuotaSummary> {
+pub(crate) fn scoped_quota_summary<'a>(
+    windows: impl IntoIterator<Item = &'a QuotaWindow>,
+) -> Option<ScopedQuotaSummary> {
     let mut global: Option<QuotaWindow> = None;
     let mut models = std::collections::HashMap::<String, QuotaWindow>::new();
+    let mut oldest_checked_at_unix = i64::MAX;
     for window in windows
-        .iter()
+        .into_iter()
         .filter(|window| !window.source.trim().is_empty() && !window.window.trim().is_empty()
             && window.remaining_ratio.is_finite() && window.used_percent.is_finite()
             && quota_window_limits_supply(window))
     {
+        oldest_checked_at_unix = oldest_checked_at_unix.min(window.checked_at_unix);
         let model = window
             .model
             .as_deref()
@@ -898,15 +911,11 @@ pub(crate) fn scoped_quota_summary(windows: &[QuotaWindow]) -> Option<ScopedQuot
         remaining_ratio,
         status: status.to_string(),
         representative,
+        oldest_checked_at_unix,
     })
 }
 
-pub(crate) fn quota_remaining_is_exhausted(remaining_ratio: f64) -> bool {
-    remaining_ratio <= 0.050_000_001
-}
-
-// Model windows may be only a subset of the channel's models. Preserve them
-// for exact-model admission, but never infer a global outage from that subset.
+// A partial set of model windows cannot establish the account balance.
 pub(crate) fn channel_quota_summary(windows: &[QuotaWindow]) -> Option<ScopedQuotaSummary> {
     let global: Vec<_> = windows
         .iter()
@@ -916,10 +925,9 @@ pub(crate) fn channel_quota_summary(windows: &[QuotaWindow]) -> Option<ScopedQuo
                 .as_deref()
                 .is_none_or(|model| model.trim().is_empty())
         })
-        .cloned()
         .collect();
     if !global.is_empty() {
-        return scoped_quota_summary(&global);
+        return scoped_quota_summary(global);
     }
     let mut summary = scoped_quota_summary(windows)?;
     if summary.status == "exhausted" {
@@ -945,11 +953,7 @@ pub(crate) fn local_model_failure_generation() -> u64 {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct LocalModelQuotaRouteState {
-    // Official quota observations and runtime execution health are kept
-    // separately. A fresh quota snapshot proves that quota exists; it does not
-    // prove that the provider can currently execute this particular model.
-    pub(crate) cooldown_until_unix: i64,
-    pub(crate) failed_at_unix: i64,
+    // Only observed execution failures start a cooldown.
     pub(crate) runtime_cooldown_until_unix: i64,
     pub(crate) runtime_failed_at_unix: i64,
     pub(crate) runtime_failure_count: u32,
@@ -965,9 +969,7 @@ pub(crate) struct LocalModelQuotaRouteState {
 
 impl LocalModelQuotaRouteState {
     pub(crate) fn available_at(self, now: i64) -> bool {
-        (self.cooldown_until_unix <= 0 || self.cooldown_until_unix <= now)
-            && (self.runtime_cooldown_until_unix <= 0
-                || self.runtime_cooldown_until_unix <= now)
+        self.runtime_cooldown_until_unix <= now
             && (self.runtime_probe_until_unix <= 0 || self.runtime_probe_until_unix <= now)
     }
 
@@ -988,7 +990,6 @@ impl LocalModelQuotaRouteState {
 
     pub(crate) fn available_as_last_resort(self, now: i64) -> bool {
         self.runtime_soft_failure
-            && self.cooldown_until_unix <= now
             && self.runtime_probe_until_unix <= now
     }
 

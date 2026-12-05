@@ -12,10 +12,19 @@ use reqwest::{
     header::{HeaderMap, HeaderValue},
 };
 use serde_json::{Value, json};
-use std::{sync::OnceLock, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::OnceLock,
+    time::Duration,
+};
 
 const API_ORIGIN: &str = "https://amr-api.open-design.ai";
 const LINK_ORIGIN: &str = "https://amr-link.open-design.ai";
+pub(crate) const USER_AGENT: &str = concat!(
+    "const-api/",
+    env!("CARGO_PKG_VERSION"),
+    " (OpenDesign/Vela standalone adapter)"
+);
 static DIRECT: OnceLock<crate::http_client::HttpClient> = OnceLock::new();
 static PROXY: OnceLock<crate::http_client::HttpClient> = OnceLock::new();
 
@@ -154,7 +163,7 @@ async fn control_json(client: &Client, url: &str, key: &str) -> Result<Value> {
         .get(url)
         .bearer_auth(key)
         .header("accept", "application/json")
-        .header("user-agent", "Go-http-client/1.1")
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
         .send_upstream()
         .await?;
     crate::http_client::observe_response(&response);
@@ -231,6 +240,7 @@ pub(crate) async fn catalog(
     channel: &ChannelConfig,
 ) -> Result<Vec<ModelObservation>> {
     let mut headers = HeaderMap::new();
+    crate::channel_user_agent::apply_to_headers(channel, &mut headers);
     let authenticated = prepare_auth(channel, &mut headers)?;
     headers.insert(
         "authorization",
@@ -246,6 +256,86 @@ pub(crate) async fn catalog(
         ModelCatalogKind::OpenDesign,
     )
     .await
+}
+
+type WorkspaceMediaCatalog = BTreeMap<&'static str, BTreeSet<String>>;
+
+#[tauri::command]
+pub(crate) async fn opendesign_workspace_media_models(
+    state: tauri::State<'_, crate::AppState>,
+    channel_id: String,
+) -> Result<WorkspaceMediaCatalog, String> {
+    async {
+        let config = crate::load_config_from_path(&state.config_path)?;
+        let channel = config
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .context("OpenDesign channel no longer exists")?;
+        ensure!(
+            channel.source_driver() == SourceDriverId::OpenDesignApi,
+            "The media catalog requires an OpenDesign Cloud API channel"
+        );
+        let key = channel.upstream_api_key.trim();
+        ensure!(!key.is_empty(), "Save the OpenDesign Cloud API key first");
+        workspace_media_models(&client(channel.v2.use_system_proxy)?, API_ORIGIN, key).await
+    }
+    .await
+    .map_err(|error: anyhow::Error| error.to_string())
+}
+
+async fn workspace_media_models(
+    client: &Client,
+    origin: &str,
+    key: &str,
+) -> Result<WorkspaceMediaCatalog> {
+    let response = client
+        .get(format!("{origin}/api/v1/media/models?include_audio=true"))
+        .bearer_auth(key)
+        .header("accept", "application/json")
+        .send_upstream()
+        .await?;
+    crate::http_client::observe_response(&response);
+    ensure!(
+        response.status().is_success(),
+        "OpenDesign workspace media catalog returned HTTP {}",
+        response.status().as_u16()
+    );
+    let bytes = crate::media_request::read_response_with_limit(
+        response,
+        crate::model_catalog::MAX_CATALOG_BYTES,
+    )
+    .await?;
+    let body: Value = serde_json::from_slice(&bytes)
+        .context("OpenDesign workspace media catalog returned invalid JSON")?;
+    let rows = body["models"]
+        .as_array()
+        .context("OpenDesign workspace media catalog is missing models")?;
+    let mut catalog = WorkspaceMediaCatalog::new();
+    for row in rows {
+        if row["enabled"] == false {
+            continue;
+        }
+        let kind = match row["kind"].as_str() {
+            Some("image") => "image",
+            Some("video") => "video",
+            Some("audio" | "audio_speech") => "speech",
+            Some("audio_music") => "music",
+            _ => continue,
+        };
+        let Some(id) = row["model"].as_str() else {
+            continue;
+        };
+        if id.len() <= 180
+            && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'/' | b'-'))
+        {
+            catalog.entry(kind).or_default().insert(id.to_owned());
+        }
+    }
+    Ok(catalog)
 }
 
 pub(crate) async fn quota(channel: &ChannelConfig) -> Result<Vec<QuotaWindow>> {
@@ -467,22 +557,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn opendesign_catalog_preserves_entitlements_and_cli_context_semantics() {
+    fn opendesign_catalog_preserves_entitlements_and_api_limits() {
         let models = crate::model_catalog::model_observations_from_value(
             ModelCatalogKind::OpenDesign,
             &json!({"data":[{"id":"allowed","enabled":true,
                 "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
-                "metadata":{"context_limit":1000000,"context_budget":232000,"output_budget":32000}},
+                "max_output_tokens":64000,"metadata":{"context_limit":1000000,"context_budget":232000,"output_budget":32000}},
+                {"id":"budget-only","metadata":{"context_budget":16000,"output_budget":4096}},
                 {"id":"requires-upgrade","enabled":false}]}),
             "opendesign",
         );
-        assert_eq!(models.len(), 1);
+        assert_eq!(models.len(), 2);
         assert_eq!(models[0].id, "allowed");
-        assert_eq!(models[0].context_tokens, Some(232000));
+        assert_eq!(models[0].context_tokens, Some(1000000));
         assert_eq!(models[0].max_context_tokens, Some(1000000));
-        assert_eq!(models[0].output_tokens, Some(32000));
+        assert_eq!(models[0].output_tokens, Some(64000));
         assert_eq!(models[0].input_tokens, None);
         assert!(models[0].input_modalities.contains(&"image".to_string()));
+        assert_eq!(models[1].context_tokens, None);
+        assert_eq!(models[1].max_context_tokens, None);
+        assert_eq!(models[1].output_tokens, None);
     }
 
     #[tokio::test]
@@ -501,6 +595,7 @@ pub(crate) mod tests {
             .and(warp::body::json())
             .map(move |headers: warp::http::HeaderMap, body: Value| {
                 seen.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(headers["user-agent"], USER_AGENT);
                 assert_eq!(headers["authorization"], "Bearer runtime-test");
                 assert_eq!(headers["x-vela-workspace-id"], "workspace-a");
                 assert_eq!(headers["x-amr-client-source"], "standalone");
@@ -516,6 +611,7 @@ pub(crate) mod tests {
             });
         let models = warp::get()
             .and(warp::path!("v1" / "models"))
+            .and(warp::header::exact("user-agent", USER_AGENT))
             .and(warp::header::exact("authorization", "Bearer runtime-test"))
             .and(warp::header::exact("x-vela-workspace-id", "workspace-a"))
             .map(|| {
@@ -666,14 +762,61 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn opendesign_media_catalog_reads_only_enabled_workspace_models() {
+        use warp::Filter;
+        let routes = warp::get()
+            .and(warp::path!("api" / "v1" / "media" / "models"))
+            .and(warp::query::raw())
+            .and(warp::header::<String>("authorization"))
+            .map(|query: String, auth: String| {
+                assert_eq!(query, "include_audio=true");
+                let (body, status) = if auth == "Bearer synthetic-workspace-key" {
+                    (json!({"models": [
+                        {"kind":"image","model":"vendor/Image.v1"},
+                        {"kind":"image","model":"vendor/Image.v1"},
+                        {"kind":"video","model":"v-1","enabled":true},
+                        {"kind":"audio","model":"s1"}, {"kind":"audio_speech","model":"s2"},
+                        {"kind":"audio_music","model":"song"},
+                        {"kind":"image","model":"disabled","enabled":false},
+                        {"kind":"image","model":"invalid id"}, {"kind":"unrecognized","model":"x"}
+                    ]}), warp::http::StatusCode::OK)
+                } else {
+                    (json!({"detail":"private upstream information"}), warp::http::StatusCode::FORBIDDEN)
+                };
+                warp::reply::with_status(warp::reply::json(&body), status)
+            });
+        let (addr, server) = crate::bind_ephemeral!(routes, ([127, 0, 0, 1], 0));
+        let task = tokio::spawn(server);
+        let http = Client::builder().no_proxy().build().unwrap();
+        let origin = format!("http://{addr}");
+        let catalog = workspace_media_models(&http, &origin, "synthetic-workspace-key")
+            .await
+            .unwrap();
+        assert_eq!(
+            json!(catalog),
+            json!({"image":["vendor/Image.v1"],"video":["v-1"],"speech":["s1","s2"],"music":["song"]})
+        );
+        let error = workspace_media_models(&http, &origin, "different-key")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "OpenDesign workspace media catalog returned HTTP 403"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn opendesign_control_errors_do_not_disclose_response_bodies() {
         use warp::Filter;
-        let routes = warp::path("account").map(|| {
-            warp::reply::with_status(
-                "secret-in-upstream-error",
-                warp::http::StatusCode::FORBIDDEN,
-            )
-        });
+        let routes = warp::path("account")
+            .and(warp::header::exact("user-agent", USER_AGENT))
+            .map(|| {
+                warp::reply::with_status(
+                    "secret-in-upstream-error",
+                    warp::http::StatusCode::FORBIDDEN,
+                )
+            });
         let (addr, server) = crate::bind_ephemeral!(routes, ([127, 0, 0, 1], 0));
         let task = tokio::spawn(server);
         let error = control_json(

@@ -98,7 +98,7 @@ fn desired_models(models: &[ToolModelInfo], fallback: ToolProtocol) -> Result<Ve
                     model.display_name.clone()
                 },
                 context: model
-                    .context_tokens
+                    .maximum_input_tokens()
                     .filter(|v| *v > 0)
                     .and_then(|v| v.try_into().ok()),
                 output: model

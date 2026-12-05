@@ -31,7 +31,8 @@
     #[test]
     fn child_launch_environment_sets_gateway_values_and_removes_provider_conflicts() {
         assert_eq!(
-            claude_code_child_environment("http://localhost/anthropic", "claude-key"),
+            claude_code_child_environment("http://localhost/anthropic", "claude-key", &serde_json::Value::Null)
+                .unwrap(),
             [
                 ("ANTHROPIC_BASE_URL", "http://localhost/anthropic"),
                 ("ANTHROPIC_AUTH_TOKEN", "claude-key"),
@@ -61,6 +62,91 @@
         assert!(GEMINI_CLI_CONFLICTING_ENV_NAMES
             .iter()
             .all(|name| GEMINI_CLI_EXTERNAL_ENVIRONMENT_NAMES.contains(name)));
+    }
+
+    #[test]
+    fn claude_host_launch_forwards_configured_models_over_an_old_native_default() {
+        with_temp_home(|home| {
+            let path = home.join(".claude/settings.json");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, r#"{"model":"claude-haiku-5-5","env":{"ANTHROPIC_DEFAULT_FABLE_MODEL":"user-fable","UNRELATED":"user-value"}}"#).unwrap();
+            let settings = ClaudeModelSettings {
+                main: "gemini-4-neon".into(),
+                opus: "gemini-4-carbon".into(),
+                fable: "gemini-4-argon".into(),
+                sonnet: "claude-sonnet-4-6[1m]".into(),
+                haiku: "gemini-4-hydrogen".into(),
+            };
+            apply_claude_config_with_model_settings(TOOL_CONFIG_ROOT_URL, "mock-key", &settings)
+                .unwrap();
+            let applied = read_json_or_default(&path, serde_json::Value::Null).unwrap();
+            assert_eq!(applied["model"], "claude-haiku-5-5");
+            assert_eq!(
+                claude_code_child_environment(TOOL_CONFIG_ANTHROPIC_BASE_URL, "mock-key", &applied)
+                    .unwrap(),
+                [
+                    ("ANTHROPIC_BASE_URL", TOOL_CONFIG_ANTHROPIC_BASE_URL),
+                    ("ANTHROPIC_AUTH_TOKEN", "mock-key"),
+                    ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"),
+                    ("ANTHROPIC_MODEL", "gemini-4-neon"),
+                    ("ANTHROPIC_DEFAULT_OPUS_MODEL", "gemini-4-carbon"),
+                    ("ANTHROPIC_DEFAULT_FABLE_MODEL", "gemini-4-argon"),
+                    ("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet-4-6[1m]"),
+                    ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "gemini-4-hydrogen"),
+                ]
+            );
+            remove_claude_config_with_mode(
+                TOOL_CONFIG_ROOT_URL, "mock-key", ToolConfigRemoveMode::NativeRoute,
+            ).unwrap();
+            let restored = read_json_or_default(&path, serde_json::Value::Null).unwrap();
+            assert_eq!(restored["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], "user-fable");
+        });
+    }
+
+    #[test]
+    fn claude_main_only_releases_managed_roles_and_preserves_existing_choices() {
+        with_temp_home(|home| {
+            let path = home.join(".claude/settings.json");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, r#"{"env":{"ANTHROPIC_DEFAULT_OPUS_MODEL":"user-opus"}}"#).unwrap();
+            let overrides = ClaudeModelSettings {
+                main: "gemini-4-neon".into(),
+                opus: "gemini-4-carbon".into(),
+                fable: "claude-fable-5-2".into(),
+                sonnet: "gemini-4-argon".into(),
+                haiku: "gemini-4-hydrogen".into(),
+            };
+            apply_claude_config_with_model_settings(TOOL_CONFIG_ROOT_URL, "mock-key", &overrides)
+                .unwrap();
+
+            // Older IPC callers may omit role fields or send the retired follow-main marker.
+            let main_only: ClaudeModelSettings = serde_json::from_value(serde_json::json!({
+                "main": "gemini-4-neon", "haiku": "__const_follow_main__"
+            }))
+            .unwrap();
+            assert_eq!(
+                resolved_claude_model_settings(&main_only).unwrap(),
+                [Some("gemini-4-neon"), None, None, None, None]
+            );
+            apply_claude_config_with_model_settings(TOOL_CONFIG_ROOT_URL, "mock-key", &main_only)
+                .unwrap();
+            let applied = read_json_or_default(&path, serde_json::Value::Null).unwrap();
+            assert_eq!(applied["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "user-opus");
+            assert!(applied["env"].get("ANTHROPIC_DEFAULT_FABLE_MODEL").is_none());
+            assert!(applied["env"].get("ANTHROPIC_DEFAULT_SONNET_MODEL").is_none());
+            assert!(applied["env"].get("ANTHROPIC_DEFAULT_HAIKU_MODEL").is_none());
+            assert_eq!(
+                claude_code_child_environment(TOOL_CONFIG_ANTHROPIC_BASE_URL, "mock-key", &applied)
+                    .unwrap(),
+                [
+                    ("ANTHROPIC_BASE_URL", TOOL_CONFIG_ANTHROPIC_BASE_URL),
+                    ("ANTHROPIC_AUTH_TOKEN", "mock-key"),
+                    ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"),
+                    ("ANTHROPIC_MODEL", "gemini-4-neon"),
+                    ("ANTHROPIC_DEFAULT_OPUS_MODEL", "user-opus"),
+                ]
+            );
+        });
     }
 
     #[test]
@@ -122,6 +208,17 @@
             .and_then(|(_, value)| value)
             .and_then(OsStr::to_str);
         assert_eq!(value, Some("http://localhost/anthropic"));
+    }
+
+    #[test]
+    fn goose_uses_the_native_config_directory_for_an_absolute_path_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Goose profile");
+        assert_eq!(goose_native_config_root(Some(root.clone())), root.join("config"));
+        assert_eq!(
+            goose_native_config_root(Some(PathBuf::from("relative-profile"))),
+            goose_native_config_root(None),
+        );
     }
 
     #[test]
@@ -340,6 +437,48 @@
         assert!(script.contains("C:\\Temp\\opencode.started"));
         assert!(script.contains("C:\\Temp\\opencode.exited"));
         assert!(script.contains("$constCommandSucceeded"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_powershell_launches_unicode_paths_with_the_child_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("工具 'A' & B");
+        fs::create_dir(&folder).unwrap();
+        let program = folder.join("测试.ps1");
+        fs::write(
+            &program,
+            "param($expected)\nif ($env:CONST_LAUNCH_TEST -ceq $expected) { Write-Output 'received' }\n",
+        )
+        .unwrap();
+        let value = "本机 O'Brien & $test";
+        let handshake = CommandLaunchHandshake {
+            id: "unicode".into(),
+            started: folder.join("started"),
+            exited: folder.join("exited"),
+        };
+        let launcher = folder.join("launch.ps1");
+        let script = windows_terminal_launch_script_with_handshake(
+            &program,
+            "测试",
+            &[value],
+            Some(&handshake),
+        );
+        fs::write(&launcher, script.as_bytes()).unwrap();
+        let mut command = helper_command("powershell.exe");
+        command
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&launcher);
+        apply_windows_command_environment(
+            &mut command,
+            &[("CONST_LAUNCH_TEST", value)],
+            &["CONST_LAUNCH_TEST"],
+        );
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).lines().any(|line| line == "received"));
+        assert_eq!(fs::read_to_string(handshake.started).unwrap(), "started");
+        assert_eq!(fs::read_to_string(handshake.exited).unwrap(), "exit=0");
     }
 
     #[cfg(target_os = "windows")]

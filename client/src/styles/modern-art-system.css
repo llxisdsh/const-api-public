@@ -467,9 +467,17 @@ pre {
   padding: 0;
 }
 
-.channel-value-chip.good,
-.channel-value-chip.enabled {
+.channel-value-chip.muted,
+.channel-value-chip.neutral {
+  color: var(--muted);
+}
+
+.channel-value-chip.good {
   color: var(--success-text);
+}
+
+.channel-value-chip.pending {
+  color: var(--status-warning-text);
 }
 
 .channel-value-chip.bad {
@@ -834,7 +842,9 @@ button.modal-close-button {
 }
 
 .supplier-choice-card .brand-badge,
-:root[data-theme="dark"] .supplier-choice-card .brand-badge {
+:root[data-theme="dark"] .supplier-choice-card .brand-badge,
+.channel-identity .brand-badge,
+:root[data-theme="dark"] .channel-identity .brand-badge {
   border-color: transparent;
   background: transparent;
   box-shadow: none;

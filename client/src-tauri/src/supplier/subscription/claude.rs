@@ -249,6 +249,9 @@ fn codex_response_identity_headers(
 ) -> reqwest::header::HeaderMap {
     // Like current Codex, HTTP /responses sends no Responses beta header.
     let mut headers = codex_subscription_model_request_context_headers(request_headers, identity);
+    if let Some(inbound) = request_headers {
+        crate::codex_identity::copy_response_exclusions(inbound, &mut headers);
+    }
     let Ok(body) = serde_json::from_str::<serde_json::Value>(body) else {
         return headers;
     };
@@ -317,9 +320,9 @@ pub(crate) async fn send_openai_subscription_response_request(
     client: &Client,
     channel: &ChannelConfig,
     url: &str,
-    token: String,
-    credential: serde_json::Value,
-    body: String,
+    token: &str,
+    credential: &serde_json::Value,
+    body: &str,
     token_url: &str,
     provider: &str,
     request_headers: Option<&reqwest::header::HeaderMap>,
@@ -328,17 +331,17 @@ pub(crate) async fn send_openai_subscription_response_request(
     let encoded_openai_body = if grok {
         None
     } else {
-        Some(encode_openai_subscription_request_body(&body)?)
+        Some(encode_openai_subscription_request_body(body)?)
     };
     let request = if grok {
-        grok_subscription_response_request(client, url, &token, body.clone())?
+        grok_subscription_response_request(client, url, token, body.to_owned())?
     } else if let Some(encoded_body) = encoded_openai_body.as_ref() {
         openai_subscription_response_request_with_encoded_body(
             client,
             url,
-            &token,
-            &credential,
-            &body,
+            token,
+            credential,
+            body,
             encoded_body.clone(),
             request_headers,
             crate::openai_transport::TransportOptions::for_channel(channel),
@@ -357,18 +360,18 @@ pub(crate) async fn send_openai_subscription_response_request(
     let (fresh_token, fresh_credential, _) = if grok {
         ensure_grok_subscription_access_token_with_options(client, channel, true, token_url).await?
     } else {
-        ensure_openai_subscription_access_token_with_options(client, channel, Some(&token), token_url)
+        ensure_openai_subscription_access_token_with_options(client, channel, Some(token), token_url)
             .await?
     };
     let request = if grok {
-        grok_subscription_response_request(client, url, &fresh_token, body)?
+        grok_subscription_response_request(client, url, &fresh_token, body.to_owned())?
     } else if let Some(encoded_body) = encoded_openai_body {
         openai_subscription_response_request_with_encoded_body(
             client,
             url,
             &fresh_token,
             &fresh_credential,
-            &body,
+            body,
             encoded_body,
             request_headers,
             crate::openai_transport::TransportOptions::for_channel(channel),
@@ -396,79 +399,6 @@ struct BufferedUpstreamFailure {
     raw: String,
 }
 
-struct OpenAiCompatResponse {
-    response: Option<reqwest::Response>,
-    buffered_failure: Option<BufferedUpstreamFailure>,
-    request_body: String,
-    faults: Vec<ImprovementFault>,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn send_openai_with_failure_capture(
-    client: &Client,
-    channel: &ChannelConfig,
-    url: &str,
-    token: String,
-    credential: serde_json::Value,
-    body: String,
-    token_url: &str,
-    source_protocol: &str,
-    target_protocol: &str,
-    model: &str,
-    provider: &str,
-    request_headers: Option<&reqwest::header::HeaderMap>,
-) -> Result<OpenAiCompatResponse> {
-    let response = send_openai_subscription_response_request(
-        client,
-        channel,
-        url,
-        token,
-        credential,
-        body.clone(),
-        token_url,
-        provider,
-        request_headers,
-    )
-    .await?;
-    if response.status() != reqwest::StatusCode::BAD_REQUEST {
-        return Ok(OpenAiCompatResponse {
-            response: Some(response),
-            buffered_failure: None,
-            request_body: body,
-            faults: Vec::new(),
-        });
-    }
-
-    // A provider 400 is diagnostic evidence, not permission to rewrite and
-    // resend a request. Known subscription incompatibilities must be handled
-    // before the first send by the endpoint-specific adapter.
-    crate::upstream_failure::log_reasoning_rejection(
-        &channel.id, target_protocol, 400, body.as_bytes(),
-    );
-    let failure = BufferedUpstreamFailure {
-        status: response.status().as_u16(),
-        content_type: response_content_type(&response),
-        headers: response.headers().clone(),
-        raw: response.text().await?,
-    };
-    let faults = ImprovementFault::unrecovered_provider_rejection(
-        provider,
-        url,
-        source_protocol,
-        target_protocol,
-        model,
-        failure.status,
-        &failure.raw,
-    )
-    .into_iter()
-    .collect();
-    Ok(OpenAiCompatResponse {
-        response: None,
-        buffered_failure: Some(failure),
-        request_body: body,
-        faults,
-    })
-}
 
 #[cfg(test)]
 pub(crate) async fn send_claude_subscription_body(
@@ -753,10 +683,12 @@ pub(crate) async fn forward_claude_subscription_stream_request_with_capacity(
     let mut converter = inbound_sse_stream_converter(&inbound_protocol, &target_protocol, &model)?.with_tool_mapping(tool_mapping);
     let mut upstream_utf8 = crate::protocol::stream::Utf8ChunkDecoder::new();
     let mut converted_utf8 = crate::protocol::stream::Utf8ChunkDecoder::new();
-    let mut terminal_raw = String::new();
-    let mut converted_raw = SubscriptionOutputCapture::new(raw_debug_logs_enabled());
+    let capture_raw = raw_debug_logs_enabled();
+    let mut terminal_raw = SubscriptionOutputCapture::new(capture_raw);
+    let mut converted_raw = SubscriptionOutputCapture::new(capture_raw);
     let mut timed_out = false;
-    let mut usable_output_produced = false;
+    let mut output = crate::protocol::stream::DeliveredStreamOutput::new(&inbound_protocol);
+    let mut read_error = None;
     let mut upstream_usage = SupplierUpstreamUsageAccumulator::new("anthropic_messages");
     let body_read_started = std::time::Instant::now();
     let mut stream_debug = SubscriptionStreamDebug {
@@ -765,10 +697,14 @@ pub(crate) async fn forward_claude_subscription_stream_request_with_capacity(
     };
     let mut timing_sse_decoder = Some(crate::protocol::stream::SseDecoder::default());
     loop {
-        let batch = match stream.next().await? {
-            SupplierStreamRead::Chunk(batch) => batch,
-            SupplierStreamRead::End => break,
-            SupplierStreamRead::InactivityTimeout => {
+        let batch = match stream.next().await {
+            Ok(SupplierStreamRead::Chunk(batch)) => batch,
+            Ok(SupplierStreamRead::End) => break,
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+            Ok(SupplierStreamRead::InactivityTimeout) => {
                 timed_out = true;
                 let failed = converter.fail(
                     "stream_inactivity_timeout",
@@ -787,6 +723,7 @@ pub(crate) async fn forward_claude_subscription_stream_request_with_capacity(
                         text.as_bytes(),
                     )
                     .await?;
+                    output.observe(text.as_bytes());
                 }
                 break;
             }
@@ -823,9 +760,6 @@ pub(crate) async fn forward_claude_subscription_stream_request_with_capacity(
         if text.is_empty() {
             continue;
         }
-        if !conversion_failed {
-            usable_output_produced = true;
-        }
         converted_raw.push_str(&text);
         send_subscription_stream_chunk(
             outbound,
@@ -837,48 +771,46 @@ pub(crate) async fn forward_claude_subscription_stream_request_with_capacity(
             text.as_bytes(),
         )
         .await?;
+        output.observe(text.as_bytes());
         if conversion_failed {
             break;
         }
     }
     stream_debug.body_read_ms = elapsed_millis_u64(body_read_started);
-    terminal_raw.push_str(&upstream_utf8.finish()?);
-    let tail_bytes = converter.finish();
-    let conversion_failed = converter.failure().is_some();
-    let mut tail = String::new();
-    if !conversion_failed || started {
-        tail = converted_utf8.push(&tail_bytes)?;
-        tail.push_str(&converted_utf8.finish()?);
-    }
-    if !tail.is_empty() {
-        if !conversion_failed {
-            usable_output_produced = true;
+    if read_error.is_none() {
+        terminal_raw.push_str(&upstream_utf8.finish()?);
+        let tail_bytes = converter.finish();
+        let conversion_failed = converter.failure().is_some();
+        let mut tail = String::new();
+        if !conversion_failed || started {
+            tail = converted_utf8.push(&tail_bytes)?;
+            tail.push_str(&converted_utf8.finish()?);
         }
-        converted_raw.push_str(&tail);
-        send_subscription_stream_chunk(
-            outbound,
-            msg_id,
-            status,
-            &stream_headers,
-            &mut started,
-            &improvement_faults,
-            tail.as_bytes(),
-        )
-        .await?;
+        if !tail.is_empty() {
+            converted_raw.push_str(&tail);
+            send_subscription_stream_chunk(
+                outbound,
+                msg_id,
+                status,
+                &stream_headers,
+                &mut started,
+                &improvement_faults,
+                tail.as_bytes(),
+            )
+            .await?;
+            output.observe(tail.as_bytes());
+        }
     }
-    let execution_error =
-        subscription_stream_execution_error(&converter, timed_out, started, usable_output_produced);
     improvement_faults.extend(improvement_faults_from_stream_notices(
         converter.take_notices(),
         &target_protocol,
         &inbound_protocol,
         &model,
     ));
-    let upstream_usage = upstream_usage.finish();
-    let mut terminal_error = execution_error
-        .as_ref()
-        .map(supplier_execution_error_payload)
-        .or_else(|| subscription_terminal_wire_error_payload(&terminal_raw));
+    let (upstream_usage, observed_error, _) = upstream_usage.finish_subscription();
+    let mut terminal_error = subscription_stream_terminal_payload(
+        observed_error, &converter, read_error.as_ref(), timed_out, started, output.produced,
+    );
     if !started {
         if let Some(payload) = terminal_error.as_mut() {
             attach_improvement_faults(payload, &improvement_faults);
@@ -889,11 +821,13 @@ pub(crate) async fn forward_claude_subscription_stream_request_with_capacity(
     });
     attach_improvement_faults(&mut payload, &improvement_faults);
     attach_upstream_usage(&mut payload, upstream_usage.as_ref());
+    let error_body = terminal_error.as_ref().map(subscription_wire_body_text).unwrap_or_default();
     insert_subscription_exchange_metrics_with_returned_bytes(
         &mut payload,
         body,
         &upstream_body,
-        &terminal_raw,
+        &error_body,
+        stream_debug.upstream_response_bytes,
         converted_raw.len(),
     );
     insert_subscription_stream_debug_metrics(&mut payload, &stream_debug);
@@ -906,7 +840,7 @@ pub(crate) async fn forward_claude_subscription_stream_request_with_capacity(
         &upstream_body,
         status,
         &content_type,
-        &terminal_raw,
+        terminal_raw.as_str(),
         "text/event-stream",
         converted_raw.as_str(),
         Some(&stream_debug),

@@ -320,6 +320,7 @@ pub(crate) fn catalog_page(value: &Value) -> Result<Vec<ModelObservation>> {
                     }
                 }
             };
+            let input_tokens = limit("maxInputTokens")?;
             Ok(ModelObservation {
                 id: id.into(),
                 source: "kiro_account_catalog".into(),
@@ -340,7 +341,8 @@ pub(crate) fn catalog_page(value: &Value) -> Result<Vec<ModelObservation>> {
                         Some(schema)
                     }
                 },
-                context_tokens: limit("maxInputTokens")?,
+                context_tokens: input_tokens,
+                input_tokens,
                 output_tokens: limit("maxOutputTokens")?,
                 input_modalities: vec!["text".into()],
                 output_modalities: vec!["text".into()],

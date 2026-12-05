@@ -1,0 +1,7 @@
+{
+  "generate": ["openai.images_generations", "gemini.generate_content.image"],
+  "edit": ["openai.images_edits", "gemini.generate_content.image_edit"],
+  "video": ["openai.videos_create"],
+  "speech": ["openai.audio_speech"],
+  "music": ["openai.chat_completions.music"]
+}

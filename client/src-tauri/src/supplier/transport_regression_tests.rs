@@ -534,6 +534,10 @@ mod transport_regression_tests {
                 }
             }
             supplier.api_format = "openai_responses".into();
+            supplier.detection_checks.push(ChannelDetectionCheck {
+                name: "responses_operation".into(), capability: "openai.responses_websocket".into(),
+                status: "verified".into(), ..Default::default()
+            });
             supplier.models = vec!["lifecycle-model".into()];
             supplier.public_model = "lifecycle-model".into();
             supplier.upstream_model = "lifecycle-model".into();

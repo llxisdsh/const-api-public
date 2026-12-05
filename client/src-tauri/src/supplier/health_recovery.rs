@@ -75,6 +75,27 @@ async fn check_channel_inner<T>(
     } else {
         None
     };
+    if let Some(previous) = previous_safety.as_ref().filter(|previous| {
+        previous.state == "auth_error"
+            && channel.subscription.antigravity_agy
+            && channel.source_driver() == crate::source_driver::SourceDriverId::GeminiSubscription
+    }) {
+        // A manual model test normally enters the same auth gate as live traffic.
+        // Let the official CLI verify/refresh the account first, without inference.
+        crate::antigravity_cli::quota_windows(channel, &serde_json::json!({}))
+            .await
+            .map_err(|error| error.to_string())?;
+        let config = state
+            .proxy_config
+            .lock()
+            .map_err(|error| error.to_string())?;
+        if config.channels.iter().any(|saved| {
+            saved.id == channel.id && crate::config::channel_detection_inputs_match(saved, channel)
+        }) {
+            apply_subscription_check(previous, false, &[], true)
+                .map_err(|error| error.to_string())?;
+        }
+    }
     let token = {
         let runtime = state.supplier.lock().await;
         let snapshot = runtime.transport_state.lock().map_err(|e| e.to_string())?;
@@ -86,6 +107,11 @@ async fn check_channel_inner<T>(
             .map(|route| route.recovery_token.clone())
             .unwrap_or_default()
     };
+    let config = state
+        .proxy_config
+        .snapshot()
+        .map_err(|error| error.to_string())?;
+    let order = availability::ProbeModelOrder::from_config(Some(&config));
     let (result, observation) = CHECK
         .scope(
             RefCell::new(HealthObservation {
@@ -93,7 +119,7 @@ async fn check_channel_inner<T>(
                 ..Default::default()
             }),
             async {
-                let result = check.await;
+                let result = order.scope(check).await;
                 (result, CHECK.with(|check| check.borrow().clone()))
             },
         )
@@ -202,29 +228,17 @@ fn recover_local_models(
             .models
             .iter()
             .any(|tested| normalize_model_name(tested) == model);
-        let windows = observation
-            .quota_windows
-            .iter()
-            .filter(|window| {
-                window
-                    .model
-                    .as_deref()
-                    .is_some_and(|name| normalize_model_name(name) == model)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+        let windows = observation.quota_windows.iter().filter(|window| {
+            window
+                .model
+                .as_deref()
+                .is_some_and(|name| normalize_model_name(name) == model)
+        });
         let quota_recovered = route.runtime_quota_failure
-            && scoped_quota_summary(&windows)
+            && scoped_quota_summary(windows)
                 .is_some_and(|summary| matches!(summary.status.as_str(), "available" | "low"));
-        if tested || quota_recovered {
+        if tested || quota_recovered || (observation.reachable && route.runtime_network_failure) {
             route.record_success();
-        } else if observation.reachable && route.runtime_network_failure {
-            // Connectivity cannot erase a separately observed official quota gate.
-            *route = LocalModelQuotaRouteState {
-                cooldown_until_unix: route.cooldown_until_unix,
-                failed_at_unix: route.failed_at_unix,
-                ..Default::default()
-            };
         }
     }
 }
@@ -238,7 +252,9 @@ mod tests {
         let mut network = LocalModelQuotaRouteState::default();
         network.record_runtime_failure(100, 60, true);
         network.runtime_network_failure = true;
-        network.cooldown_until_unix = 500;
+        let mut quota = LocalModelQuotaRouteState::default();
+        quota.record_runtime_failure(100, 400, false);
+        quota.runtime_quota_failure = true;
         let mut overload = LocalModelQuotaRouteState::default();
         overload.record_runtime_overload(100, 0, true);
         let generation = local_model_failure_generation();
@@ -247,6 +263,7 @@ mod tests {
         newer.runtime_network_failure = true;
         let mut routes = HashMap::from([
             (model_quota_route_key("a", "network"), network),
+            (model_quota_route_key("a", "quota"), quota),
             (model_quota_route_key("a", "overload"), overload),
             (model_quota_route_key("a", "newer"), newer),
             (model_quota_route_key("b", "network"), network),
@@ -262,10 +279,7 @@ mod tests {
         );
         let recovered = routes[&model_quota_route_key("a", "network")];
         assert!(!recovered.has_runtime_failure());
-        assert_eq!(
-            recovered.cooldown_until_unix, 500,
-            "network success is not quota evidence"
-        );
+        assert_eq!(routes[&model_quota_route_key("a", "quota")], quota);
         assert_eq!(routes[&model_quota_route_key("a", "overload")], overload);
         assert_eq!(routes[&model_quota_route_key("a", "newer")], newer);
         assert_eq!(routes[&model_quota_route_key("b", "network")], network);
@@ -275,7 +289,6 @@ mod tests {
     fn explicit_model_success_restores_only_tested_routes() {
         let mut failed = LocalModelQuotaRouteState::default();
         failed.record_runtime_overload(100, 0, true);
-        failed.cooldown_until_unix = 500;
         let generation = local_model_failure_generation();
         let mut routes = HashMap::from([
             (model_quota_route_key("a", "model-a"), failed),

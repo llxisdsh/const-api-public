@@ -58,6 +58,21 @@ describe("AvailabilityGroupChecks", () => {
     expect(details).not.toBeVisible();
   });
 
+  it.each([
+    ["available", 0, "通过", "请求次数未记录"],
+    ["deferred", 0, "等待复核", "请求 0 次"],
+    ["available", 2, "通过", "请求 2 次"],
+    ["inconclusive", 1, "尚未确认", "请求 1 次"],
+  ] as const)("shows %s with its recorded request count %i", (status, attempts, label, count) => {
+    render(<AvailabilityGroupChecks checks={[]} groups={[{
+      ...runtimeGroup("google_closed", status), representative: "gemini-4-hydrogen", attempts,
+    }]} />);
+    fireEvent.click(screen.getByRole("button", { name: /^每组测试一个模型/ }));
+    expect(screen.getByText(label)).toBeVisible();
+    expect(screen.getByText(count)).toBeVisible();
+    if (status === "available") expect(screen.queryByText("请求 0 次")).not.toBeInTheDocument();
+  });
+
   it("does not resurrect stale config results when the runtime snapshot was invalidated", () => {
     render(<AvailabilityGroupChecks groups={[]} checks={[
       { name: "availability_group", capability: "other", status: "suspended" },

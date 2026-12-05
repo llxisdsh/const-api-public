@@ -191,11 +191,11 @@ fn is_authoritative_profile_snapshot(profile: &LocalModelCompatibilityProfile) -
         || profile.base_release_id.starts_with("catalog-")
 }
 
-fn client_default_model_compatibility_profile() -> LocalModelCompatibilityProfile {
+fn default_model_compatibility_groups() -> Vec<ModelCompatibilityGroupConfig> {
     // The generated resource is built from the server catalog. This keeps the
     // offline baseline, group order, aliases, and match-only routes on the same
     // release without maintaining a second handwritten list.
-    let groups = crate::tool_model_metadata::active_tool_compatibility_groups()
+    crate::tool_model_metadata::active_tool_compatibility_groups()
         .into_iter()
         .map(|group| ModelCompatibilityGroupConfig {
             id: group.id,
@@ -206,7 +206,29 @@ fn client_default_model_compatibility_profile() -> LocalModelCompatibilityProfil
             match_models: group.match_models,
             disabled: false,
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+/// Probes only need group membership and order. Use the same effective groups
+/// as routing without materializing the entire model inventory for each check.
+pub(crate) fn probe_compatibility_groups(
+    config: Option<&ClientConfig>,
+) -> Vec<ModelCompatibilityGroupConfig> {
+    let saved = config.and_then(cached_local_model_compatibility_profile);
+    if let Some(profile) = saved
+        && !is_authoritative_profile_snapshot(profile)
+    {
+        return profile.model_groups.clone();
+    }
+    let mut groups = default_model_compatibility_groups();
+    if let Some(profile) = saved.filter(|profile| profile.customized) {
+        apply_user_group_additions(&mut groups, profile);
+    }
+    groups
+}
+
+fn client_default_model_compatibility_profile() -> LocalModelCompatibilityProfile {
+    let groups = default_model_compatibility_groups();
     let mut catalog_models = crate::tool_model_metadata::active_tool_catalog_models()
         .into_iter()
         .map(|model| ModelCompatibilityCatalogModel {
@@ -279,6 +301,35 @@ fn rebase_profile_onto_active_defaults(
         return current;
     }
 
+    apply_user_group_additions(&mut current.model_groups, &profile);
+    let mut catalog_models = current.catalog_models;
+    let mut catalog_ids = catalog_models
+        .iter()
+        .map(|model| normalize_model_name(&model.id))
+        .collect::<HashSet<_>>();
+    for model in profile.catalog_models {
+        let key = normalize_model_name(&model.id);
+        if key.is_empty() || !catalog_ids.insert(key) {
+            continue;
+        }
+        catalog_models.push(model);
+    }
+
+    current.platform_id = profile.platform_id;
+    current.user_id = profile.user_id;
+    current.revision = profile.revision;
+    current.catalog_models = catalog_models;
+    current.sync_status = profile.sync_status;
+    current.customized = true;
+    current.pending_reset = profile.pending_reset;
+    current.updated_at_unix_ms = profile.updated_at_unix_ms;
+    current
+}
+
+fn apply_user_group_additions(
+    current_groups: &mut [ModelCompatibilityGroupConfig],
+    profile: &LocalModelCompatibilityProfile,
+) {
     // A local profile used to persist a complete snapshot. Treat every model
     // from its saved template (and every current default) as system-owned, then
     // carry forward only the remaining user additions. This gives old profiles
@@ -286,7 +337,7 @@ fn rebase_profile_onto_active_defaults(
     let system_models = profile
         .template_model_groups
         .iter()
-        .chain(current.template_model_groups.iter())
+        .chain(current_groups.iter())
         .flat_map(|group| group.models.iter().chain(group.match_models.iter()))
         .map(|model| normalize_model_name(model))
         .filter(|model| !model.is_empty())
@@ -310,35 +361,12 @@ fn rebase_profile_onto_active_defaults(
                 .push(model.to_string());
         }
     }
-    for group in &mut current.model_groups {
+    for group in current_groups {
         if let Some(additions) = additions_by_group.remove(&normalize_model_name(&group.id)) {
             group.models.extend(additions);
         }
         group.disabled = false;
     }
-
-    let mut catalog_models = current.catalog_models;
-    let mut catalog_ids = catalog_models
-        .iter()
-        .map(|model| normalize_model_name(&model.id))
-        .collect::<HashSet<_>>();
-    for model in profile.catalog_models {
-        let key = normalize_model_name(&model.id);
-        if key.is_empty() || !catalog_ids.insert(key) {
-            continue;
-        }
-        catalog_models.push(model);
-    }
-
-    current.platform_id = profile.platform_id;
-    current.user_id = profile.user_id;
-    current.revision = profile.revision;
-    current.catalog_models = catalog_models;
-    current.sync_status = profile.sync_status;
-    current.customized = true;
-    current.pending_reset = profile.pending_reset;
-    current.updated_at_unix_ms = profile.updated_at_unix_ms;
-    current
 }
 
 pub(crate) fn model_compatibility_candidates(
@@ -438,8 +466,9 @@ pub(crate) fn anthropic_model_routes(
             if group.disabled {
                 continue;
             }
-            // Claude-facing tools can only select Anthropic model names. A
-            // route is therefore publishable when its own group or any higher
+            // Anthropic discovery lists Claude-family routes. A Claude Code
+            // session can also request an explicitly configured external ID.
+            // A discovery route is publishable when its own group or any higher
             // compatible group has live supply, even if that supply is backed
             // by a non-Anthropic model. Keep this projection confined to the
             // Anthropic surface; the ordinary OpenAI model catalog must remain
@@ -1382,11 +1411,9 @@ fn payload_from_profile(
         "sync_status".to_string(),
         Value::String(profile.sync_status.clone()),
     );
-    object.insert(
-        "local_available_models".to_string(),
-        serde_json::to_value(local_available_model_ids(state))
-            .unwrap_or_else(|_| Value::Array(Vec::new())),
-    );
+    let (local_models, pending) = local_model_availability(state);
+    object.insert("local_model_readiness_pending".into(), Value::Bool(pending));
+    object.insert("local_available_models".to_string(), json!(local_models));
     object
         .entry("platform_available_models".to_string())
         .or_insert_with(|| Value::Array(Vec::new()));
@@ -1658,28 +1685,29 @@ fn aliases_for_groups(groups: &[ModelCompatibilityGroupConfig]) -> HashMap<Strin
     aliases
 }
 
-fn local_available_model_ids(state: &AppState) -> Vec<String> {
+fn local_model_availability(state: &AppState) -> (Vec<String>, bool) {
     let config = state
         .proxy_config
-        .lock()
-        .map(|config| config.clone())
-        .unwrap_or_else(|_| {
-            load_config_from_path(&state.config_path).unwrap_or_else(|_| crate::default_config())
-        });
-    let ready = state
+        .snapshot()
+        .unwrap_or_else(|err| err.into_inner());
+    let (ready, pending) = state
         .local_channel_readiness
         .lock()
         .map(|readiness| {
-            readiness
+            let pending = crate::proxy::local_channels(&config)
+                .any(|channel| !readiness.contains_key(&channel.id));
+            let ready = readiness
                 .iter()
                 .filter_map(|(channel_id, ready)| ready.then_some(channel_id.clone()))
-                .collect::<HashSet<_>>()
+                .collect::<HashSet<_>>();
+            (ready, pending)
         })
-        .unwrap_or_default();
-    crate::proxy::local_model_entries(&config, &ready)
+        .unwrap_or_else(|_| (HashSet::new(), true));
+    let models = crate::proxy::local_model_entries(&config, &ready)
         .into_iter()
         .filter_map(|model| model.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect()
+        .collect();
+    (models, pending)
 }
 
 fn configured_local_model_ids(state: &AppState) -> Vec<String> {
@@ -1878,18 +1906,16 @@ mod tests {
                     model.id
                 );
             }
-            if model.id == "gemini-4-argon" {
-                // The refreshed provider metadata now declares the verified
-                // 1M context window; keep the generated capability visible.
-                assert_eq!(model.context_tokens, Some(1_048_576));
-            } else {
-                assert!(
-                    model.context_tokens.is_some_and(|tokens| tokens >= 128_000),
-                    "{} must expose at least 128K context",
-                    model.id
-                );
-            }
+            assert!(
+                model.context_tokens.is_some_and(|tokens| tokens >= 128_000),
+                "{} must expose at least 128K context",
+                model.id
+            );
         }
+        // Retirement from default suggestions does not remove verified metadata.
+        let argon =
+            crate::tool_model_metadata::tool_models_from_ids(&["gemini-4-argon".to_string()]);
+        assert_eq!(argon[0].context_tokens, Some(1_048_576));
         // The current 1017 deployment uses one stable compatibility identity;
         // generic/dated API names remain callable aliases, not duplicate choices.
         assert!(
@@ -1969,7 +1995,13 @@ mod tests {
                 .any(|model| model.id == "glm-5v-turbo")
         );
         assert!(profile.catalog_models.iter().any(|model| model.id == "hy3"));
-        assert!(!ids.iter().any(|model| model.starts_with("glm-")));
+        assert_eq!(
+            ids.iter()
+                .filter(|model| model.starts_with("glm-"))
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["glm-5.4"]
+        );
     }
 
     #[test]
@@ -1987,6 +2019,10 @@ mod tests {
             ("deepseek-v4.1-flash", "expert"),
             ("muse-spark-1.3", "elite"),
             ("gemini-3.8-flash", "advanced"),
+            ("minimax-m4", "elite"),
+            ("glm-5.4", "elite"),
+            ("qwen4-max", "elite"),
+            ("minimax-m3.1-flash", "expert"),
         ] {
             let actual = profile
                 .model_groups
@@ -2008,11 +2044,9 @@ mod tests {
             ("gemini-3-flash-preview", "standard"),
             ("gpt-5.3-codex-spark", "standard"),
             ("gpt-5.4-nano", "standard"),
-            ("gemini-2.5-pro", "basic"),
             ("gemini-3.5-flash-lite", "basic"),
             ("gemma-4-31b-it", "basic"),
             ("gemma-4-26b-a4b-it", "basic"),
-            ("gemini-2.5-flash", "basic"),
             ("gemini-3.1-flash-lite", "basic"),
             ("gemini-2.5-flash-lite", "basic"),
         ] {
@@ -2035,8 +2069,11 @@ mod tests {
         }
         for (model, expected_group) in [
             ("claude-fable-5-1", "apex"),
+            ("gemini-4-argon", "frontier"),
             ("gemini-3.7-flash", "advanced"),
             ("gemini-3.5-flash", "capable"),
+            ("gemini-2.5-pro", "basic"),
+            ("gemini-2.5-flash", "basic"),
         ] {
             assert_eq!(
                 profile
@@ -2091,13 +2128,13 @@ mod tests {
             ("gemini-3-flash", "gpt-5.3-codex-spark"),
             ("gemini-3-flash-preview", "gpt-5.3-codex-spark"),
             ("gemini-2.5-pro", "gemini-3.5-flash-lite"),
-            ("gemini-2.5-flash", "gemini-2.5-pro"),
-            ("gemini-3.5-flash-lite", "gemini-2.5-pro"),
-            ("gemini-3.1-flash-lite", "gemini-2.5-pro"),
-            ("gemini-2.5-flash-lite", "gemini-2.5-pro"),
+            ("gemini-2.5-flash", "gemini-3.5-flash-lite"),
+            ("gemini-3.5-flash-lite", "gemma-4-31b-it"),
+            ("gemini-3.1-flash-lite", "gemini-3.5-flash-lite"),
+            ("gemini-2.5-flash-lite", "gemini-3.5-flash-lite"),
             ("gemini-3.8-flash", "gemini-3.1-pro-preview"),
-            ("gemma-4-31b-it", "gemini-2.5-pro"),
-            ("gemma-4-26b-a4b-it", "gemini-2.5-pro"),
+            ("gemma-4-31b-it", "gemini-3.5-flash-lite"),
+            ("gemma-4-26b-a4b-it", "gemini-3.5-flash-lite"),
         ] {
             let candidates = model_compatibility_candidates(&config, model);
             assert_eq!(
@@ -2221,7 +2258,7 @@ mod tests {
         }
         for (model, first) in [
             ("gpt-5.4-mini", "gpt-6.1-sol"),
-            ("gemini-3-pro-preview", "gemini-2.5-pro"),
+            ("gemini-3-pro-preview", "gemini-3.5-flash-lite"),
         ] {
             let candidates = model_compatibility_candidates(&config, model);
             assert_eq!(candidates.first().map(String::as_str), Some(first));
@@ -2324,6 +2361,10 @@ mod tests {
         );
 
         let effective = effective_local_model_compatibility_profile(&config);
+        assert_eq!(
+            probe_compatibility_groups(Some(&config)),
+            effective.model_groups
+        );
         assert_eq!(
             effective.base_release_id,
             crate::tool_model_metadata::active_tool_compatibility_release_id()
@@ -2478,10 +2519,24 @@ mod tests {
                 .iter()
                 .any(|model| model.id == "custom/local-gpt-6" && model.vendor == "local")
         );
+        let (available, pending) = local_model_availability(&state);
+        assert!(!available.iter().any(|model| model == "custom/local-gpt-6"));
+        assert!(!pending, "disabled channels have no pending check");
+        let channel_id = {
+            let mut config = state.proxy_config.lock().unwrap();
+            let channel = &mut config.channels[0];
+            channel.enabled = true;
+            channel.id.clone()
+        };
+        assert!(local_model_availability(&state).1);
+        state
+            .local_channel_readiness
+            .lock()
+            .unwrap()
+            .insert(channel_id, false);
         assert!(
-            !local_available_model_ids(&state)
-                .iter()
-                .any(|model| model == "custom/local-gpt-6")
+            !local_model_availability(&state).1,
+            "a completed unavailable check is definitive"
         );
     }
 
@@ -2558,9 +2613,16 @@ mod tests {
                     || model == "gemini-3.8-flash"
                     || model == "gpt-5.3-codex-spark")
         );
-        for model in ["gemini-4-argon", "gemini-4-carbon"] {
-            assert!(review_candidates.iter().any(|candidate| candidate == model));
-        }
+        assert!(
+            review_candidates
+                .iter()
+                .any(|model| model == "gemini-4-carbon")
+        );
+        assert!(
+            !review_candidates
+                .iter()
+                .any(|model| model == "gemini-4-argon")
+        );
         assert!(profile.model_groups.iter().all(|group| {
             !group
                 .models

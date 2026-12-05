@@ -322,9 +322,16 @@ fn normalize_claude_desktop_native_route(
     }
 
     if paths.profile_path.exists() {
-        let profile = read_json_or_default(&paths.profile_path, serde_json::json!({}))?;
+        let mut profile = read_json_or_default(&paths.profile_path, serde_json::json!({}))?;
+        // Only the dedicated profile ever received CONST's mapping header.
+        // The legacy profile ID can also belong to CC Switch.
+        let removed_mapping = crate::tool_model_mapping::remove_saved_mapping(&mut profile);
         if claude_desktop_profile_matches_const_api(&profile, root_url, api_key) {
             record_native_route_update(result, &paths.profile_path, None, "claude-desktop")?;
+        } else if removed_mapping {
+            let mut bytes = serde_json::to_vec_pretty(&profile)?;
+            bytes.push(b'\n');
+            record_native_route_update(result, &paths.profile_path, Some(bytes), "claude-desktop")?;
         }
     }
 
@@ -1198,9 +1205,16 @@ fn tool_process_snapshot(tool: &str) -> Result<ToolProcessSnapshot> {
 
     #[cfg(test)]
     if let Some(match_names) = test_process_match_names(tool) {
-        return Ok(ToolProcessSnapshot::new(platform_process_snapshot(
-            &match_names,
-        )?));
+        // A real-process fixture uses a tool's normal filename. Only its saved
+        // executable belongs to this test, including when two suites overlap.
+        let selected = load_tool_program_locations()?.remove(tool)
+            .context("test process fixture has no selected executable")?;
+        let selected = fs::canonicalize(selected)?;
+        let mut processes = platform_process_snapshot(&match_names)?;
+        processes.retain(|process| {
+            fs::canonicalize(&process.executable_path).is_ok_and(|path| path == selected)
+        });
+        return Ok(ToolProcessSnapshot::new(processes));
     }
 
     if test_home_active() {
@@ -2896,8 +2910,9 @@ fn windows_terminal_launch_script_with_handshake(
     } else {
         format!(" {argument_line}")
     };
+    // Windows PowerShell 5.1 reads a BOM-less script using the system ANSI code page.
     format!(
-        "$ErrorActionPreference = 'Continue'\r\n$Host.UI.RawUI.WindowTitle = {}\r\n{}& {}{}\r\n{}if ($constExitCode -ne $null -and $constExitCode -ne 0) {{ Write-Host ({} + $constExitCode) }}\r\n",
+        "\u{feff}$ErrorActionPreference = 'Continue'\r\n$Host.UI.RawUI.WindowTitle = {}\r\n{}& {}{}\r\n{}if ($constExitCode -ne $null -and $constExitCode -ne 0) {{ Write-Host ({} + $constExitCode) }}\r\n",
         ps_single_quote(&format!("CONST API - {title}")),
         started,
         ps_single_quote(&path.display().to_string()),

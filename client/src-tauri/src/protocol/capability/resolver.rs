@@ -126,7 +126,10 @@ pub(crate) fn protocol_wire_supports(protocol: ProtocolKind, feature: Feature) -
         ResponseStorage => matches!(protocol, OpenAiResponses | OpenAiChat),
         UserIdentity => matches!(protocol, OpenAiResponses | OpenAiChat | AnthropicMessages),
         VideoInput => matches!(protocol, GeminiNative),
-        FileInput => matches!(protocol, OpenAiResponses | AnthropicMessages | GeminiNative),
+        FileInput => matches!(
+            protocol,
+            OpenAiChat | OpenAiResponses | AnthropicMessages | GeminiNative
+        ),
         HostedWebSearch | HostedFileSearch | HostedCodeExecution | HostedComputerUse
         | HostedMcp | HostedUrlContext | HostedProviderTool => {
             matches!(protocol, OpenAiResponses | GeminiNative)

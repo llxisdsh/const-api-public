@@ -289,6 +289,9 @@ pub(crate) fn plan_conversion(
         });
     }
 
+    // Flattening checks collisions across the whole tool list.
+    let namespace_check =
+        std::cell::LazyCell::new(|| super::flatten_namespace_tools(&request.tools).map(drop));
     for usage in extract_required_features(request) {
         if usage.feature == Feature::DeveloperInstruction
             && !protocol_wire_supports(target, Feature::DeveloperInstruction)
@@ -315,8 +318,8 @@ pub(crate) fn plan_conversion(
             && !protocol_wire_supports(target, Feature::NamespaceTools)
             && protocol_wire_supports(target, Feature::Tools)
         {
-            match super::flatten_namespace_tools(&request.tools) {
-                Ok(_) => {
+            match &*namespace_check {
+                Ok(()) => {
                     compatible = true;
                     feature_actions.push(FeatureAction {
                         feature: usage.feature,
@@ -408,6 +411,26 @@ pub(crate) fn plan_conversion(
                 feature: usage.feature,
                 path: usage.path,
                 action: FeatureDisposition::Encode,
+            });
+            continue;
+        }
+        if usage.feature == Feature::ToolDeferLoading {
+            // The function is already declared. Wires without lazy loading expose
+            // that same declaration up front; caller restrictions are separate.
+            compatible = true;
+            feature_actions.push(FeatureAction {
+                feature: usage.feature,
+                path: usage.path.clone(),
+                action: FeatureDisposition::OmitUnsupportedFeature,
+            });
+            issues.push(ConversionIssue {
+                code: "deferred_tool_loaded_eagerly".to_string(),
+                severity: IssueSeverity::Info,
+                path: usage.path,
+                feature: Some(usage.feature),
+                target_limitation: format!("{target} cannot defer function declarations"),
+                action: IssueAction::Rewrite,
+                summary: "The function and its parameter schema are sent up front.".to_string(),
             });
             continue;
         }
@@ -786,11 +809,17 @@ fn evaluate_provider_extensions(
         }
         // Production may approximate optional provider behavior, but cannot
         // omit referenced context or override an explicit storage policy.
-        let requires_exact_semantics = extension.namespace == "gemini_native"
-            && matches!(
-                extension.name.as_str(),
-                "cachedContent" | "continuationToken" | "store"
-            );
+        let requires_exact_semantics = matches!(
+            (extension.namespace.as_str(), extension.name.as_str()),
+            (
+                "gemini_native",
+                "cachedContent"
+                    | "cached_content"
+                    | "continuationToken"
+                    | "continuation_token"
+                    | "store"
+            ) | ("openai_responses", "previous_response_id")
+        );
         if extension.criticality == ExtensionCriticality::Critical
             && (policy == ConversionPolicy::Diagnostic || requires_exact_semantics)
         {

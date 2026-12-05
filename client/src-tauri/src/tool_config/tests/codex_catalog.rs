@@ -135,6 +135,7 @@ fn codex_catalog_filters_deduplicates_and_preserves_exact_native_metadata() {
     native["base_instructions"] = serde_json::json!("native instruction template");
     native["apply_patch_tool_type"] = serde_json::json!("freeform");
     native["context_window"] = serde_json::json!(32_768);
+    native["auto_compact_token_limit"] = serde_json::json!(24_000);
     let cached = serde_json::json!({"models": [native, {"slug": "bad-cache"}]});
     let models = vec![
         catalog_test_model("vendor/Z-model"),
@@ -169,11 +170,13 @@ fn codex_catalog_filters_deduplicates_and_preserves_exact_native_metadata() {
     );
     assert_eq!(entries[1]["apply_patch_tool_type"], "freeform");
     assert_eq!(entries[1]["context_window"], 32_768);
+    assert_eq!(entries[1]["max_context_window"], 65_536);
     assert_eq!(entries[2]["context_window"], 65_536);
     assert_eq!(entries[2]["priority"], 2);
     assert!(entries[2]["apply_patch_tool_type"].is_null());
     assert_eq!(entries[2]["supports_reasoning_summary_parameter"], false);
-    assert_eq!(entries[2]["auto_compact_token_limit"], 57_344);
+    assert_eq!(entries[1]["auto_compact_token_limit"], 24_000);
+    assert!(entries[2].get("auto_compact_token_limit").is_none());
 }
 
 #[test]
@@ -181,7 +184,8 @@ fn codex_catalog_context_and_reasoning_are_bounded_without_guessing_capabilities
     let mut model = catalog_test_model("custom-model");
     model.context_tokens = None;
     model.reasoning_efforts = vec!["medium".into(), "future-level".into()];
-    let entry = generic_codex_catalog_model(&model);
+    let catalog = build_codex_model_catalog(std::slice::from_ref(&model), &serde_json::Value::Null).unwrap();
+    let entry = &catalog["models"][0];
     assert_eq!(entry["context_window"], 32_768);
     assert_eq!(entry["default_reasoning_level"], "medium");
     assert_eq!(
@@ -192,13 +196,87 @@ fn codex_catalog_context_and_reasoning_are_bounded_without_guessing_capabilities
         1
     );
     model.context_tokens = Some(u64::MAX);
-    assert!(
-        generic_codex_catalog_model(&model)["auto_compact_token_limit"]
-            .as_u64()
-            .unwrap()
-            <= i64::MAX as u64
-    );
+    assert_eq!(codex_catalog_windows(&model, None), (CODEX_MAX_CATALOG_CONTEXT, CODEX_MAX_CATALOG_CONTEXT));
     assert!(build_codex_model_catalog(&[], &serde_json::Value::Null).is_err());
+}
+
+#[test]
+fn codex_context_limits_use_model_defaults_or_real_api_limits_after_loading_old_channels() {
+    use crate::source_driver::SourceDriverId;
+
+    for (driver, joint, budget) in [
+        (SourceDriverId::OpenAiSubscription, 1_050_000, 922_000),
+        (SourceDriverId::OpenAiApi, 872_000, 872_000),
+    ] {
+        let mut channel = crate::channel_from_supplier("test".into(), &crate::default_supplier_config());
+        channel.set_source_driver(driver);
+        let id = "gpt-6.2-astra";
+        channel.capability_profiles = vec![crate::model::ChannelCapabilityProfile {
+            protocol: "openai_responses".into(),
+            model_pattern: id.into(),
+            catalog_metadata: true,
+            context_tokens: Some(272_000),
+            max_context_tokens: Some(872_000),
+            ..Default::default()
+        }];
+        let channel = crate::config::normalize_channel(channel, 0, None, None);
+        let limits = crate::tool_model_metadata::channel_model_token_limits(&channel, id);
+        let model = ToolModelInfo {
+            context_tokens: limits.context_tokens,
+            max_context_tokens: limits.max_context_tokens,
+            input_tokens: limits.input_tokens,
+            ..catalog_test_model(id)
+        };
+        assert_eq!(model.maximum_context_tokens(), Some(joint));
+        let mut native = generic_codex_catalog_model(&model);
+        native["context_window"] = serde_json::json!(272_000);
+        native["max_context_window"] = serde_json::json!(872_000);
+        native["auto_compact_token_limit"] = serde_json::json!(24_000);
+        let catalog = build_codex_model_catalog(&[model], &serde_json::json!({"models":[native]})).unwrap();
+        let entry = &catalog["models"][0];
+        assert_eq!(entry["context_window"], 272_000);
+        assert_eq!(entry["max_context_window"], budget);
+        assert_eq!(entry["auto_compact_token_limit"], 24_000);
+    }
+}
+
+#[test]
+fn codex_windows_respect_a_smaller_input_only_route_and_leave_compaction_to_codex() {
+    let mut model = crate::tool_model_metadata::tool_models_from_ids(&["gpt-6.2-astra".into()]).remove(0);
+    assert_eq!(model.catalog_vendor, "openai");
+    let mut native = generic_codex_catalog_model(&model);
+    native["context_window"] = 272_000.into();
+    native["max_context_window"] = 872_000.into();
+    model.max_context_tokens = Some(1_050_000);
+    model.context_tokens = Some(32_000); // another supplier's default
+    for (input, default) in [(922_000, 272_000), (120_000, 120_000)] {
+        model.input_tokens = Some(input);
+        let catalog = build_codex_model_catalog(std::slice::from_ref(&model), &serde_json::json!({"models":[native]})).unwrap();
+        let entry = &catalog["models"][0];
+        assert_eq!(entry["context_window"], default);
+        assert_eq!(entry["max_context_window"], input);
+        assert!(entry.get("auto_compact_token_limit").is_none());
+        let generic = build_codex_model_catalog(std::slice::from_ref(&model), &serde_json::Value::Null).unwrap();
+        assert_eq!(generic["models"][0]["context_window"], default);
+        assert_eq!(generic["models"][0]["max_context_window"], input);
+        let partial = serde_json::json!({"models":[{
+            "slug":model.id, "context_window":272_000, "max_context_window":872_000
+        }]});
+        let catalog = build_codex_model_catalog(std::slice::from_ref(&model), &partial).unwrap();
+        assert_eq!(catalog["models"][0]["context_window"], default);
+        assert_eq!(catalog["models"][0]["max_context_window"], input);
+    }
+    // With no route or catalog limits, even an incomplete exact native
+    // entry can supply the defaults. Never borrow another model's window.
+    model.input_tokens = None;
+    model.max_context_tokens = None;
+    model.context_tokens = None;
+    let cached = serde_json::json!({"models":[{"slug":model.id,"context_window":272000,"max_context_window":872000}]});
+    let catalog = build_codex_model_catalog(std::slice::from_ref(&model), &cached).unwrap();
+    assert_eq!(catalog["models"][0]["context_window"], 272000);
+    assert_eq!(catalog["models"][0]["max_context_window"], 872000);
+    model.id = "unrelated".into();
+    assert_eq!(build_codex_model_catalog(&[model], &cached).unwrap()["models"][0]["context_window"], 32768);
 }
 
 #[test]
@@ -220,7 +298,7 @@ fn codex_catalog_switch_restores_custom_directory_and_does_not_change_selected_m
         fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         fs::write(
             &config_path,
-            "model = 'my-chosen-model'\nmodel_catalog_json = 'C:/custom/models.json'\nweb_search = 'live'\n",
+            "model = 'my-chosen-model'\nmodel_context_window = 500000\nmodel_auto_compact_token_limit = 17000\nmodel_catalog_json = 'C:/custom/models.json'\nweb_search = 'live'\n",
         )
         .unwrap();
         let catalog = build_codex_model_catalog(
@@ -255,6 +333,8 @@ fn codex_catalog_switch_restores_custom_directory_and_does_not_change_selected_m
             .parse::<DocumentMut>()
             .unwrap();
         assert_eq!(config["model"].as_str(), Some("my-chosen-model"));
+        assert_eq!(config["model_context_window"].as_integer(), Some(500000));
+        assert_eq!(config["model_auto_compact_token_limit"].as_integer(), Some(17000));
         assert_eq!(config["web_search"].as_str(), Some("live"));
         assert_eq!(
             config["model_catalog_json"].as_str(),

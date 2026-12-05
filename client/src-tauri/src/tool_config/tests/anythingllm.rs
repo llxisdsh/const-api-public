@@ -52,15 +52,16 @@ fn anythingllm_config_preserves_knowledge_base_and_restores_user_settings() {
 fn anythingllm_preserves_upstream_default_output_budget() {
     let model = ToolModelInfo {
         id: "model-a".into(),
+        max_context_tokens: Some(200_000),
+        input_tokens: Some(160_000),
         output_tokens: Some(16_384),
         ..Default::default()
     };
     let configured =
         upsert_anythingllm_env("", TOOL_CONFIG_ROOT_URL, "key", &model).expect("configure");
-    assert_eq!(
-        env_text_to_status_json(&configured)["GENERIC_OPEN_AI_MAX_TOKENS"],
-        "1024"
-    );
+    let env = env_text_to_status_json(&configured);
+    assert_eq!(env["GENERIC_OPEN_AI_MODEL_TOKEN_LIMIT"], "160000");
+    assert_eq!(env["GENERIC_OPEN_AI_MAX_TOKENS"], "1024");
 }
 
 #[test]

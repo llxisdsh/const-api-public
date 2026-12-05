@@ -93,33 +93,16 @@ pub(crate) enum ToolProtocol {
     GeminiNative,
 }
 
-pub(crate) const CLAUDE_MODEL_FOLLOW_MAIN: &str = "__const_follow_main__";
+const LEGACY_CLAUDE_MODEL_FOLLOW_MAIN: &str = "__const_follow_main__";
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(default)]
 pub(crate) struct ClaudeModelSettings {
-    #[serde(default)]
     pub(crate) main: String,
-    #[serde(default = "default_claude_role_model")]
     pub(crate) opus: String,
-    #[serde(default = "default_claude_role_model")]
+    pub(crate) fable: String,
     pub(crate) sonnet: String,
-    #[serde(default = "default_claude_role_model")]
     pub(crate) haiku: String,
-}
-
-fn default_claude_role_model() -> String {
-    CLAUDE_MODEL_FOLLOW_MAIN.to_string()
-}
-
-impl Default for ClaudeModelSettings {
-    fn default() -> Self {
-        Self {
-            main: String::new(),
-            opus: default_claude_role_model(),
-            sonnet: default_claude_role_model(),
-            haiku: default_claude_role_model(),
-        }
-    }
 }
 
 #[derive(Debug)]
@@ -970,12 +953,17 @@ fn run_helper_command_with_timeout_inner(
 }
 
 #[cfg(target_os = "windows")]
-struct WindowsHelperJob(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct WindowsHelperJob(std::os::windows::io::OwnedHandle);
 
 #[cfg(target_os = "windows")]
 impl WindowsHelperJob {
     fn assign(child: &Child) -> Result<Self> {
         use std::os::windows::io::AsRawHandle;
+        Self::for_process(child.as_raw_handle())
+    }
+
+    pub(crate) fn for_process(process: std::os::windows::io::RawHandle) -> Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::{
             Foundation::GetLastError,
             System::JobObjects::{
@@ -992,14 +980,15 @@ impl WindowsHelperJob {
                 unsafe { GetLastError() }
             ));
         }
-        let job = Self(handle);
+        // CreateJobObjectW transferred ownership of this valid kernel handle.
+        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         let limits_size = u32::try_from(std::mem::size_of_val(&limits))
             .context("TOOL_CONFIG_HELPER_JOB_SIZE_INVALID")?;
         let configured = unsafe {
             SetInformationJobObject(
-                job.0,
+                job.0.as_raw_handle(),
                 JobObjectExtendedLimitInformation,
                 std::ptr::from_ref(&limits).cast(),
                 limits_size,
@@ -1013,8 +1002,8 @@ impl WindowsHelperJob {
         }
         let assigned = unsafe {
             AssignProcessToJobObject(
-                job.0,
-                child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+                job.0.as_raw_handle(),
+                process,
             )
         };
         if assigned == 0 {
@@ -1028,18 +1017,10 @@ impl WindowsHelperJob {
 }
 
 #[cfg(target_os = "windows")]
-impl Drop for WindowsHelperJob {
-    fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
 fn terminate_helper_job(job: &WindowsHelperJob, child: &mut Child, purpose: &str) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
     let terminated =
-        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job.0, 1) };
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job.0.as_raw_handle(), 1) };
     if terminated == 0 {
         return Err(anyhow!(
             "TOOL_CONFIG_HELPER_JOB_TERMINATE_FAILED: Windows error {}",
@@ -1227,6 +1208,29 @@ fn run_close_helper_command_with_timeout(
 pub(crate) fn test_home_lock() -> &'static std::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+#[cfg(test)]
+#[allow(clippy::await_holding_lock)] // Protects the process-wide test HOME for the full future.
+pub(crate) async fn with_temp_home_async<T, F, Fut>(f: F) -> T
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    use crate::supplier::reset_subscription_safety_runtime_for_tests;
+    use futures_util::FutureExt;
+
+    let _guard = test_home_lock().lock().unwrap_or_else(|err| err.into_inner());
+    let dir = tempfile::tempdir().expect("tempdir");
+    reset_subscription_safety_runtime_for_tests();
+    let previous = set_test_home_override(Some(dir.path().to_path_buf()));
+    let result = std::panic::AssertUnwindSafe(f(dir.path().to_path_buf())).catch_unwind().await;
+    set_test_home_override(previous);
+    reset_subscription_safety_runtime_for_tests();
+    match result {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 #[cfg(test)]

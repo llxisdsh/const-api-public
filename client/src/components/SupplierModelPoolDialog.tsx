@@ -1,5 +1,5 @@
 import { Copy } from "lucide-react";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { SupplierNodeRouteStatus } from "../appTypes";
@@ -8,11 +8,58 @@ import { ModalCloseButton } from "../ModalCloseButton";
 import { useEscapeDismiss } from "../useEscapeDismiss";
 import { resolveSupplierModelPoolDetails } from "../supplierModelPool";
 
+const workspaceMediaLabels = {
+  image: "market.directory.output.image",
+  video: "market.directory.output.video",
+  speech: "market.directory.speech",
+  music: "market.directory.music",
+} as const;
+type WorkspaceMediaCatalog = Partial<Record<keyof typeof workspaceMediaLabels, string[]>>;
+
+function WorkspaceMediaDetails({ load }: { load: () => Promise<WorkspaceMediaCatalog> }) {
+  const { t } = useTranslation();
+  const [catalog, setCatalog] = useState<WorkspaceMediaCatalog>();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  async function refresh() {
+    setLoading(true);
+    setError("");
+    try {
+      setCatalog(await load());
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setLoading(false);
+    }
+  }
+  return (
+    <details className="workspace-media-catalog" onToggle={event => {
+      if (event.currentTarget.open && !catalog && !loading && !error) void refresh();
+    }}>
+      <summary>{t("supplier.modelPool.workspaceMedia")}</summary>
+      <p>{t("supplier.modelPool.workspaceMediaHint")}</p>
+      {loading && <p role="status">{t("common.loading")}</p>}
+      {error && <p role="alert">
+        {error} <button type="button" className="inline-text-link" onClick={() => void refresh()}>{t("common.retry")}</button>
+      </p>}
+      {catalog && (Object.keys(catalog).length > 0 ? (
+        <dl>{(Object.keys(workspaceMediaLabels) as (keyof typeof workspaceMediaLabels)[]).map(kind =>
+          catalog[kind]?.length ? <div key={kind}>
+            <dt>{t(workspaceMediaLabels[kind])}</dt>
+            <dd>{catalog[kind].join(" · ")}</dd>
+          </div> : null
+        )}</dl>
+      ) : <p>{t("supplier.modelPool.workspaceMediaEmpty")}</p>)}
+    </details>
+  );
+}
+
 export function SupplierModelPoolDialog({
   channelName,
   observedModels,
   routeStatus,
   platformRegistered,
+  loadWorkspaceMedia,
   onClose,
   onCopy,
 }: {
@@ -20,6 +67,7 @@ export function SupplierModelPoolDialog({
   observedModels: string[];
   routeStatus?: SupplierNodeRouteStatus;
   platformRegistered: boolean;
+  loadWorkspaceMedia?: () => Promise<WorkspaceMediaCatalog>;
   onClose: () => void;
   onCopy: (value: string, message: string) => void | Promise<boolean>;
 }) {
@@ -77,6 +125,8 @@ export function SupplierModelPoolDialog({
           spellCheck={false}
           value={detailText}
         />
+
+        {loadWorkspaceMedia && <WorkspaceMediaDetails load={loadWorkspaceMedia} />}
 
         <div className="supplier-model-pool-footer">
           {platformRegistered && <small>

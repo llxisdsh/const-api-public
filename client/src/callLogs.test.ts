@@ -1,10 +1,12 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { createElement } from "react";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import { changeAppLanguage } from "./i18n";
 import {
   CallLogModal,
+  type ActiveCallLog,
   callLogRefreshErrorText,
   callLogStatsForRefresh,
   callLogCursorForRefresh,
@@ -67,12 +69,127 @@ describe("CallLogModal model visibility", () => {
         cursorMs: 0,
         refreshedAt: 0,
       },
-      selected: null,
-      onSelect: () => undefined,
+      localChannels: [],
       onClose: () => undefined,
     }));
 
-    expect(screen.getByText(model)).toHaveAttribute("title", model);
+    expect(within(screen.getByRole("option")).getByText(model)).toHaveAttribute("title", model);
+    expect(screen.getByRole("heading", { name: model })).toHaveAttribute("title", model);
+  });
+});
+
+test("platform call details explain a channel switch beside the executed price when recorded", async () => {
+  await changeAppLanguage("en-US");
+  const log: ActiveCallLog = { source: "platform", title: "Calls", subtitle: "", records: [], stats: [], cursorMs: 0, refreshedAt: 0 };
+  const detail = (reason?: string) => createElement(CallLogModal, {
+    log: { ...log, records: [{ id: "call", pricing_evidence: { price_ratio: 1.8, route_switch_reason: reason } }] },
+    localChannels: [],
+    onClose: () => undefined,
+  });
+  const { rerender } = render(detail("temporary_higher_price"));
+  expect(screen.getByText("Used a higher-priced channel while the previous one was temporarily unavailable")).toBeInTheDocument();
+  expect(screen.getByText("1.8×")).toBeInTheDocument();
+  rerender(detail("market_redraw_after_bypass"));
+  expect(screen.getByText(/A lower offer was available/)).toBeInTheDocument();
+  for (const reason of [undefined, "sticky_route", "unknown-future-reason"]) {
+    rerender(detail(reason));
+    expect(screen.queryByText("Channel selection")).toBeNull();
+  }
+});
+
+describe("call log channel identity and selection", () => {
+  const channels = [{ id: "channel-1", source_driver: "openai_subscription", name: "My subscription" }] as const;
+  function modal(source: ActiveCallLog["source"], records: ActiveCallLog["records"]) {
+    return createElement(CallLogModal, {
+      log: { source, records, title: "Calls", subtitle: "", stats: [], cursorMs: 0, refreshedAt: 0 },
+      localChannels: channels,
+      localClientId: "this-device",
+      onClose: () => undefined,
+    });
+  }
+
+  test("agy session reuse is visible independently of the reported cache rate", async () => {
+    await changeAppLanguage("en-US");
+    const record = { id: "agy", direction: "local_supplier", status: 200,
+      cache_read_tokens: 0, cache_base_input_tokens: 100 };
+    const { rerender } = render(modal("local_supplier", [{ ...record, agy_reused_turns: 4 }]));
+    expect(screen.getByText("agy session").parentElement).toHaveTextContent("Resumed with 4 prior messages");
+    expect(screen.getAllByText(formatCacheRate(0)).length).toBeGreaterThan(0);
+    rerender(modal("local_supplier", [{ ...record, agy_reused_turns: 0 }]));
+    expect(screen.getByText("agy session").parentElement).toHaveTextContent("New");
+    rerender(modal("local_supplier", [record]));
+    expect(screen.queryByText("agy session")).toBeNull();
+  });
+
+  test("channel logs use the current configured name and keep the recorded name for deleted channels", async () => {
+    await changeAppLanguage("en-US");
+    const user = userEvent.setup();
+    render(modal("local_supplier", [
+      { id: "a", channel_id: "channel-1", channel: "Old name" },
+      { id: "b", channel_id: "deleted-2", channel: "Archived channel" },
+    ]));
+    expect(screen.getByRole("option", { selected: true })).toHaveTextContent("My subscription");
+    expect(screen.getByText("Channel").parentElement).toHaveTextContent("My subscription");
+    await user.click(screen.getByRole("option", { name: /Archived channel/ }));
+    expect(screen.getByText("Channel").parentElement).toHaveTextContent("Archived channel");
+    expect(screen.getByText("Channel ID").parentElement).toHaveTextContent("deleted-2");
+  });
+
+  test("usage logs distinguish identical channel IDs on different suppliers and tolerate older records", async () => {
+    await changeAppLanguage("en-US");
+    const user = userEvent.setup();
+    const common = { channel_id: "channel-1" };
+    render(modal("platform", [
+      { ...common, id: "own", client_id: "this-device" },
+      { ...common, id: "other", client_id: "another-device" },
+      { ...common, id: "legacy", model: "Legacy call" },
+    ]));
+    expect(screen.getByRole("option", { selected: true })).toHaveTextContent("My subscription");
+    expect(screen.getByText("Channel").parentElement).toHaveTextContent("My subscription");
+    await user.click(screen.getByRole("option", { name: /another device/ }));
+    expect(screen.getByText("Channel").parentElement).toHaveTextContent("Channel on another device");
+    await user.click(screen.getByRole("option", { name: /Legacy call/ }));
+    expect(screen.queryByText("Channel")).toBeNull();
+    expect(screen.getByText("Channel ID").parentElement).toHaveTextContent("channel-1");
+  });
+
+  test.each(["local_supplier", "platform"] as const)("%s keeps keyboard focus and selection through a refresh", async (source) => {
+    await changeAppLanguage("en-US");
+    const user = userEvent.setup();
+    const first = { id: "first", model: "First" };
+    const second = { id: "second", model: "Second" };
+    const newest = { id: "newest", model: "Newest" };
+    const opener = render(createElement("button", null, "Open logs")).getByRole("button", { name: "Open logs" });
+    opener.focus();
+    const { rerender, unmount } = render(modal(source, []));
+    const list = screen.getByRole("listbox");
+    expect(list).toHaveFocus();
+    expect(list).not.toHaveAttribute("aria-activedescendant");
+    rerender(modal(source, [first, second]));
+    const firstRow = screen.getByRole("option", { name: /First/ });
+    const secondRow = screen.getByRole("option", { name: /Second/ });
+    firstRow.scrollIntoView = vi.fn();
+    secondRow.scrollIntoView = vi.fn();
+    await user.keyboard("{ArrowUp}{ArrowDown}{ArrowDown}");
+    expect(secondRow.scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(secondRow.scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+    expect(screen.getByRole("heading", { level: 3 })).toHaveTextContent("Second");
+    rerender(modal(source, [newest, first, { ...second, upstream_model: "Refreshed upstream" }]));
+    expect(list).toHaveFocus();
+    expect(list).toHaveAttribute("aria-activedescendant", secondRow.id);
+    expect(screen.getByRole("option", { selected: true })).toBe(secondRow);
+    expect(screen.getByText("Refreshed upstream")).toBeInTheDocument();
+    await user.keyboard("{ArrowUp}");
+    expect(screen.getByRole("option", { selected: true })).toBe(firstRow);
+    await user.click(secondRow);
+    expect(list).toHaveFocus();
+    screen.getByRole("button", { name: "Close" }).focus();
+    await user.keyboard("{ArrowUp}");
+    expect(screen.getByRole("option", { selected: true })).toBe(secondRow);
+    rerender(modal(source, [newest, first]));
+    expect(screen.getByRole("heading", { level: 3 })).toHaveTextContent("Newest");
+    unmount();
+    expect(opener).toHaveFocus();
   });
 });
 
@@ -82,6 +199,28 @@ describe("callLogStatsForRefresh", () => {
       cache_read_tokens: 0, cache_base_input_tokens: 0 }], []);
     expect(totals.requests).toBe(4);
     expect(totals.cacheRate).toBeUndefined();
+  });
+
+  test("local summary excludes estimated tokens even in buckets with no measured cache base", () => {
+    const estimated = { status: "success", requests: 91, input_tokens: 12_000, cache_base_input_tokens: 0 };
+    const measured = { status: "success", requests: 3, input_tokens: 100, cache_base_input_tokens: 100, cache_read_tokens: 63 };
+    expect(callStatsTotals([estimated], [], "local_supplier").cacheRate).toBeUndefined();
+    expect(callStatsTotals([estimated, measured], [], "local_supplier").cacheRate).toBe(0.63);
+  });
+
+  test("local cache rates require a reported read and input from the same request", () => {
+    const common = { direction: "local_supplier", ok: true, usage_source: "upstream" };
+    const noRead = { ...common, input_tokens: 581, cache_read_tokens: null, cache_base_input_tokens: 581 };
+    const noInput = { ...common, input_tokens: null, cache_read_tokens: 27, cache_base_input_tokens: null };
+    const zero = { ...common, input_tokens: 20, cache_read_tokens: 0, cache_base_input_tokens: 20 };
+    const hit = { ...common, input_tokens: 80, cache_read_tokens: 60, cache_base_input_tokens: 80 };
+    expect(callRecordCacheRate(noRead)).toBeUndefined();
+    expect(callRecordCacheRate(noInput)).toBeUndefined();
+    expect(callRecordCacheRate(zero)).toBe(0);
+    const expected = { cacheRate: 0.6, cacheReadTokens: 87, cacheBaseInputTokens: 100 };
+    expect(callStatsTotals([], [noRead, noInput, zero, hit], "local_supplier")).toMatchObject(expected);
+    expect(callStatsTotals([{ status: "success", cache_base_input_tokens: 100,
+      cache_rate_read_tokens: 60, cache_read_tokens: 87 }], [], "local_supplier")).toMatchObject(expected);
   });
 
   test("incremental pages never replace the retained summary with recent records", () => {

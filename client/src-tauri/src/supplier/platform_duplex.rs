@@ -2925,6 +2925,7 @@ mod platform_duplex_tests {
             assert_eq!(open.kind, "platform_duplex_open", "retry must open a fresh logical session");
             assert_eq!(open.payload["request"]["headers"]["session_id"][0], "codex-session");
             assert_eq!(open.payload["request"]["headers"]["x-codex-turn-state"][0], "routing-state");
+            assert_eq!(open.payload["request"]["headers"]["x-codex-exclude"][0], "tools,usage.attribution");
             socket.send(WsMessage::Text(serde_json::json!({"id":open.id,"type":"platform_duplex_opened","payload":{"ok":true}}).to_string().into())).await.unwrap();
             for (index, expected) in [expected, expected_following].into_iter().enumerate() {
                 let request = read_mock_message(&mut socket).await;
@@ -2959,6 +2960,7 @@ mod platform_duplex_tests {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("session_id", "codex-session".parse().unwrap());
         headers.insert("x-codex-turn-state", "routing-state".parse().unwrap());
+        headers.insert("x-codex-exclude", "tools,usage.attribution".parse().unwrap());
         let (session, _) = open_platform_responses_duplex(&pool, &endpoint, token.clone(), notify.clone(), headers).await.unwrap();
         let (sender, mut receiver) = session.split();
         let old = writes.recv().await.unwrap();

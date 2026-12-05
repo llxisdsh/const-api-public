@@ -3,7 +3,9 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Circle } from "lucide-react";
+import { useState } from "react";
 import { describe, expect, test, vi } from "vitest";
+import { claudeModelListStatus, claudeModelSettingsEqual, DEFAULT_CLAUDE_MODEL_SETTINGS, normalizeClaudeModelSettings } from "../claudeModelSettings";
 import { ToolDockMenuProvider } from "../ToolDockMenu";
 import kimiIconUrl from "../assets/tool-icons/kimi-code.svg";
 import kimiIconSource from "../assets/tool-icons/kimi-code.svg?raw";
@@ -40,6 +42,114 @@ test("track switches expose a named keyboard control and leave their status and 
 });
 
 describe("ClaudeModelSettingsPanel", () => {
+  test("marks a saved model missing only after a successful check, without opening its dropdown", () => {
+    const onChange = vi.fn();
+    const onWatchModels = vi.fn(() => () => {});
+    const panel = (modelStatus: "idle" | "loading" | "error" | "ready", models: string[]) => (
+      <ClaudeModelSettingsPanel
+        settings={{ ...DEFAULT_CLAUDE_MODEL_SETTINGS, main: "gemini-4-neon", opus: "gpt-6.2-astra" }}
+        models={models}
+        modelStatus={modelStatus}
+        onWatchModels={onWatchModels}
+        changed={false}
+        disabled={false}
+        onChange={onChange}
+      />
+    );
+    const { rerender } = render(panel("idle", []));
+    fireEvent.click(screen.getByText("角色模型"));
+    const main = screen.getByRole("button", { name: "选择 Claude Code 主模型" });
+    const opus = screen.getByRole("button", { name: "选择 Opus 模型" });
+    for (const state of ["idle", "loading", "error"] as const) {
+      rerender(panel(state, []));
+      expect(main).toHaveTextContent(/^gemini-4-neon$/);
+      expect(opus).toHaveTextContent(/^gpt-6\.2-astra$/);
+      expect(screen.queryByText("当前未发现可用模型。")).not.toBeInTheDocument();
+    }
+    // A local policy can load successfully even when its platform model list did not.
+    const localOnly = { status: "ready", platformSyncAvailable: false } as const;
+    for (const incomplete of [
+      claudeModelListStatus(localOnly, false, false),
+      claudeModelListStatus({ ...localOnly, localModelReadinessPending: true }, false),
+    ]) {
+      rerender(panel(incomplete, []));
+      expect(main).toHaveTextContent(/^gemini-4-neon$/);
+      expect(incomplete).toBe("loading");
+    }
+    for (const policy of [localOnly, { status: "ready", syncError: "offline" } as const]) {
+      rerender(panel(claudeModelListStatus(policy, true), ["local-model"]));
+      expect(main).toHaveTextContent(/^gemini-4-neon$/);
+      expect(opus).toHaveTextContent(/^gpt-6\.2-astra$/);
+      expect(screen.getByText("暂时无法确认完整的模型列表，已保留当前选择。")).toBeInTheDocument();
+    }
+    rerender(panel(claudeModelListStatus(localOnly, false), []));
+    expect(main).toHaveTextContent("gemini-4-neon（当前不可用）");
+    expect(screen.getByText("当前未发现可用模型。")).toBeInTheDocument();
+    rerender(panel("ready", ["Gemini-4-Neon"]));
+    expect(main).toHaveTextContent(/^Gemini-4-Neon$/);
+    expect(opus).toHaveTextContent("gpt-6.2-astra（当前不可用）");
+    expect(onWatchModels).toHaveBeenCalledOnce();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  test("edits the main model and each role independently", async () => {
+    const user = userEvent.setup();
+    const onWatchModels = () => () => {};
+    function Panel() {
+      const [settings, setSettings] = useState(DEFAULT_CLAUDE_MODEL_SETTINGS);
+      return (
+        <ClaudeModelSettingsPanel
+          settings={settings}
+          models={["gemini-4-neon", "gemini-4-carbon", "claude-fable-5-2"]}
+          onWatchModels={onWatchModels}
+          modelStatus="ready"
+          changed={!claudeModelSettingsEqual(settings, DEFAULT_CLAUDE_MODEL_SETTINGS)}
+          disabled={false}
+          onChange={setSettings}
+        />
+      );
+    }
+    render(<Panel />);
+    await user.click(screen.getByText("角色模型"));
+    const main = screen.getByRole("button", { name: "选择 Claude Code 主模型" });
+    const opus = screen.getByRole("button", { name: "选择 Opus 模型" });
+    const fable = screen.getByRole("button", { name: "选择 Fable 模型" });
+    const sonnet = screen.getByRole("button", { name: "选择 Sonnet 模型" });
+    const haiku = screen.getByRole("button", { name: "选择 Haiku 模型" });
+    const choose = async (field: HTMLElement, name: string) => {
+      await user.click(field);
+      await user.click(screen.getByRole("option", { name }));
+    };
+
+    await choose(fable, "claude-fable-5-2");
+    expect(screen.getByText("待配置")).toBeInTheDocument();
+    expect(main).toHaveTextContent("不指定");
+    await choose(fable, "不指定");
+    expect(screen.queryByText("待配置")).toBeNull();
+    await choose(main, "gemini-4-neon");
+    for (const role of [opus, fable, sonnet, haiku]) expect(role).toHaveTextContent("不指定");
+    await choose(sonnet, "gemini-4-neon");
+    await choose(fable, "claude-fable-5-2");
+    await choose(main, "gemini-4-carbon");
+    expect(sonnet).toHaveTextContent("gemini-4-neon");
+    expect(fable).toHaveTextContent("claude-fable-5-2");
+    expect(opus).toHaveTextContent("不指定");
+    expect(haiku).toHaveTextContent("不指定");
+    await choose(main, "不指定");
+    expect(sonnet).toHaveTextContent("gemini-4-neon");
+    await choose(sonnet, "不指定");
+    expect(sonnet).toHaveTextContent("不指定");
+  });
+
+  test("reads missing and legacy follow-main roles as unspecified and keeps explicit model IDs", () => {
+    expect(normalizeClaudeModelSettings({
+      main: "gemini-4-neon",
+      opus: "__const_follow_main__",
+      sonnet: "gemini-4-neon",
+    })).toEqual({ main: "gemini-4-neon", opus: "", fable: "", sonnet: "gemini-4-neon", haiku: "" });
+    expect(normalizeClaudeModelSettings({ fable: " gemini-4-carbon " }).fable).toBe("gemini-4-carbon");
+  });
+
   test("keeps model choices as a draft for the shared Configure action", () => {
     const stopWatching = vi.fn();
     const onWatchModels = vi.fn(() => stopWatching);
@@ -49,11 +159,12 @@ describe("ClaudeModelSettingsPanel", () => {
         settings={{
           main: "gpt-5.6-sol",
           opus: "gpt-5.6-sol",
+          fable: "gpt-5.6-sol",
           sonnet: "gpt-5.6-sol",
           haiku: "gpt-5.6-sol",
         }}
         models={["gpt-5.6-sol"]}
-        loading={false}
+        modelStatus="ready"
         changed
         disabled={false}
         onChange={vi.fn()}

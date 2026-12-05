@@ -9,6 +9,11 @@ pub(crate) mod kind;
 pub(crate) mod openai_compatibility;
 pub(crate) mod stream;
 
+// A converted response can become the parent of a later Responses request.
+pub(crate) fn new_response_id() -> String {
+    format!("resp_const_{}", uuid::Uuid::new_v4().simple())
+}
+
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -230,7 +235,25 @@ fn convert_non_stream_inner(
         });
     }
 
-    let mut request = decode_request(source, body, source_context)?;
+    // On a native Gemini hop only conversation history needs carrier validation.
+    // Leave provider-specific request options (including future tool schemas) on their native wire.
+    let mut native_history = None;
+    if source == ProtocolKind::GeminiNative && target == source {
+        let mut history = serde_json::json!({"contents": body.get("contents")});
+        for key in ["model", "systemInstruction", "system_instruction"] {
+            if let Some(value) = body.get(key) {
+                if key == "model" || continuation::value_contains_carrier(value) {
+                    history[key] = value.clone();
+                }
+            }
+        }
+        native_history = Some(history);
+    }
+    let mut request = decode_request(
+        source,
+        native_history.as_ref().unwrap_or(body),
+        source_context,
+    )?;
     if let Some(model) = target_context.issuer.model_family.as_deref() {
         request.model = model.to_string();
     }
@@ -279,7 +302,9 @@ fn convert_non_stream_inner(
         conversion::ToolWireMap::default()
     };
     let mut transcript_rules = TargetRules::new(source, target);
-    if target == ProtocolKind::AnthropicMessages {
+    if source == ProtocolKind::OpenAiResponses && target == ProtocolKind::OpenAiChat {
+        transcript_rules.allow(CompatibleAction::CoalesceRoleEnvelope);
+    } else if target == ProtocolKind::AnthropicMessages {
         transcript_rules = transcript_rules
             .require_alternating_roles()
             .group_parallel_tool_results();
@@ -303,7 +328,17 @@ fn convert_non_stream_inner(
     )?;
     plan.attach_repairs(repairs, policy)?;
     plan.tool_mapping = tool_mapping;
-    let converted_body = encode_request(target, &request, &plan, target_context)?;
+    let mut converted_body = encode_request(target, &request, &plan, target_context)?;
+    if let Some(history) = native_history {
+        let mut native = body.clone();
+        native["contents"] = converted_body["contents"].take();
+        for key in ["systemInstruction", "system_instruction"] {
+            if history.get(key).is_some() {
+                native[key] = converted_body["systemInstruction"].take();
+            }
+        }
+        converted_body = native;
+    }
     Ok(NonStreamConversion {
         body: converted_body,
         plan,

@@ -363,18 +363,13 @@ export function useAccountCenter({
     // it before waiting for refresh; an IPC failure must not block recovery.
     await readStatus().catch(() => undefined);
     try {
-      const next = await refreshStatus();
-      await policyRequest;
-      return next;
+      return await refreshStatus();
     } catch {
-      try {
-        const next = await readStatus();
-        await policyRequest;
-        return next;
-      } catch {
-        await policyRequest;
-        return undefined;
-      }
+      // Keep the saved identity visible. Only a successful refresh can start market sharing.
+      await readStatus().catch(() => undefined);
+      return undefined;
+    } finally {
+      await policyRequest;
     }
   }
 

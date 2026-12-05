@@ -121,19 +121,7 @@ pub(crate) async fn get_tool_model_recommendations(
 ) -> Result<ToolModelRecommendations, String> {
     let config =
         crate::load_config_from_path(&state.config_path).map_err(|error| error.to_string())?;
-    let urls = crate::tool_config_urls(&config)?;
-    let payload = crate::short_http_client()
-        .get(format!("{}/models", urls.openai))
-        .header("Authorization", crate::local_proxy_auth_header(&config))
-        .header(crate::model_discovery::CATALOG_HEADER, "compact-v1")
-        .send()
-        .await
-        .inspect_err(crate::http_client::observe_error)
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|error| error.to_string())?
-        .json::<serde_json::Value>()
-        .await
-        .map_err(|error| error.to_string())?;
+    let payload = crate::model_discovery::read_tool_catalog(&config).await?;
     Ok(ToolModelRecommendations {
         patterns: ModelPresentation::recommendations_from_payload(&payload)?
             .map(|policy| policy.recommended_patterns())

@@ -39,7 +39,26 @@ pub(crate) async fn response_from_target_as_inbound(
         payload
     });
     let body = if !status.is_success() {
-        raw
+        if inbound_protocol != target_protocol
+            && content_type.to_ascii_lowercase().contains("json")
+            && let Ok(converted) = upstream_http_error_for_inbound(
+                &raw,
+                status.as_u16(),
+                inbound_protocol,
+                target_protocol,
+                model,
+            )
+        {
+            headers.remove(reqwest::header::CONTENT_LENGTH);
+            headers.remove(reqwest::header::CONTENT_ENCODING);
+            headers.insert(
+                reqwest::header::CONTENT_TYPE,
+                reqwest::header::HeaderValue::from_static("application/json"),
+            );
+            converted.body
+        } else {
+            raw
+        }
     } else if content_type.contains("event-stream") {
         if stream_requested {
             headers.insert(
@@ -256,14 +275,45 @@ pub(crate) fn response_body_from_target_as_inbound(
     .body)
 }
 
-#[cfg(test)]
 pub(crate) fn response_body_from_target_as_inbound_with_report(
     raw: &str,
     inbound_protocol: &str,
     target_protocol: &str,
     model: &str,
 ) -> Result<ReportedResponseConversion> {
-    response_body_from_target_as_inbound_with_report_with_tools(raw, inbound_protocol, target_protocol, model, &Default::default())
+    response_body_from_target_as_inbound_with_report_with_tools(
+        raw,
+        inbound_protocol,
+        target_protocol,
+        model,
+        &Default::default(),
+    )
+}
+
+pub(crate) fn upstream_http_error_for_inbound(
+    raw: &str,
+    status: u16,
+    inbound: &str,
+    target: &str,
+    model: &str,
+) -> Result<ReportedResponseConversion> {
+    let value: serde_json::Value = serde_json::from_str(raw)?;
+    anyhow::ensure!(
+        crate::upstream_failure::error_object(&value).is_some(),
+        "unrecognized upstream error envelope"
+    );
+    let mut converted =
+        response_body_from_target_as_inbound_with_report(raw, inbound, target, model)?;
+    let mut body: serde_json::Value = serde_json::from_str(&converted.body)?;
+    anyhow::ensure!(
+        body.get("error").is_some_and(serde_json::Value::is_object),
+        "converted body omitted upstream error"
+    );
+    if inbound == "gemini_native" {
+        body["error"]["code"] = status.into();
+        converted.body = serde_json::to_string(&body)?;
+    }
+    Ok(converted)
 }
 
 pub(crate) fn response_body_from_target_as_inbound_with_report_with_tools(
@@ -301,6 +351,35 @@ pub(crate) fn response_body_from_target_as_inbound_with_report_with_tools(
         body: serde_json::to_string(&converted.body)?,
         faults,
     })
+}
+
+#[cfg(test)]
+mod http_error_projection_tests {
+    use super::*;
+    #[test]
+    fn cross_protocol_errors_keep_the_http_status_and_plain_unknown_bodies_stay_raw() {
+        let projected = upstream_http_error_for_inbound(
+            r#"{"type":"error","error":{"type":"rate_limit_error","message":"quota exhausted"}}"#,
+            429,
+            "gemini_native",
+            "anthropic_messages",
+            "test",
+        )
+        .unwrap();
+        let value: serde_json::Value = serde_json::from_str(&projected.body).unwrap();
+        assert_eq!(value["error"]["code"], 429);
+        assert_eq!(value["error"]["message"], "quota exhausted");
+        assert!(
+            upstream_http_error_for_inbound(
+                r#"{"message":"gateway failure"}"#,
+                502,
+                "openai_chat",
+                "gemini_native",
+                "test"
+            )
+            .is_err()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -435,7 +514,7 @@ pub(crate) fn sse_body_from_target_body_as_inbound_with_report_with_tools(
     let (events, mut notices) =
         crate::protocol::stream::events_from_response_with_notices(&response)?;
     notices.extend(crate::protocol::stream::stream_rendering_notices(
-        &events, inbound,
+        &events, inbound, None,
     ));
     let faults = improvement_faults_from_stream_notices(
         notices,

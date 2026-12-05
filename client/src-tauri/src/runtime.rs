@@ -25,6 +25,10 @@ use tokio::{sync::Mutex, task::JoinHandle};
 
 const PLATFORM_STATUS_BACKGROUND_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
+fn signed_refresh_enabled(development: bool, compiled_keys: Option<&str>) -> bool {
+    !development || compiled_keys.is_some()
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RuntimeLifecycle {
@@ -87,6 +91,25 @@ impl RuntimeSummary {
     }
 }
 
+// Local calls and already-open supplier tunnels read the same setting at the
+// start of each ACP turn, without re-registering suppliers or reading disk.
+static LIVE_SUPPLIER_CONFIG: std::sync::OnceLock<std::sync::Weak<crate::config::LiveClientConfig>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn agy_forward_system(supplier: &crate::model::SupplierConfig) -> bool {
+    LIVE_SUPPLIER_CONFIG
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .and_then(|live| live.snapshot().ok())
+        .is_some_and(|cfg| {
+            cfg.channels.iter().any(|channel| {
+                channel.id == supplier.channel_id
+                    && channel.v2.credential_ref == supplier.credential_ref
+                    && channel.subscription.agy_forward_system == Some(true)
+            })
+        })
+}
+
 pub(crate) fn load_or_create_runtime_state(config_path: PathBuf) -> Result<AppState> {
     source_driver_manifest().context("validate source driver manifest")?;
     if let Err(error) = cleanup_backup_retention() {
@@ -104,7 +127,9 @@ pub(crate) fn load_or_create_runtime_state(config_path: PathBuf) -> Result<AppSt
     }
     let initial_config =
         load_config_from_path_with_recovery(&config_path).context("load initial config")?;
-    Ok(create_runtime_state(config_path, initial_config))
+    let state = create_runtime_state(config_path, initial_config);
+    let _ = LIVE_SUPPLIER_CONFIG.set(Arc::downgrade(&state.proxy_config));
+    Ok(state)
 }
 
 pub(crate) fn create_runtime_state(config_path: PathBuf, initial_config: ClientConfig) -> AppState {
@@ -271,12 +296,28 @@ impl RuntimeSupervisor {
                     announcement_state.clone(),
                 )
             });
-        let release_source_state = self.state.clone();
-        let release_source_task = spawn_supervised(
-            "release_source_refresh",
-            Duration::from_secs(1),
-            move || run_release_source_refresh_loop(release_source_state.clone()),
+        let development = crate::development_profile_active();
+        let refresh_sources = signed_refresh_enabled(
+            development,
+            crate::release_sources::compiled_release_source_key_config(),
         );
+        let refresh_catalog = signed_refresh_enabled(
+            development,
+            crate::catalog_registry::compiled_catalog_key_config(),
+        );
+        if !refresh_sources || !refresh_catalog {
+            log::info!(
+                "[const-api][runtime] dev signed refresh requires compiled public keys; enabled catalog={refresh_catalog} release_sources={refresh_sources}"
+            );
+        }
+        let release_source_task = refresh_sources.then(|| {
+            let state = self.state.clone();
+            spawn_supervised(
+                "release_source_refresh",
+                Duration::from_secs(1),
+                move || run_release_source_refresh_loop(state.clone()),
+            )
+        });
         let endpoint_state = self.state.clone();
         let endpoint_task = spawn_supervised(
             "endpoint_registry_refresh",
@@ -308,12 +349,14 @@ impl RuntimeSupervisor {
                 }
             },
         );
-        let catalog_state = self.state.clone();
-        let catalog_task = spawn_supervised(
-            "catalog_registry_refresh",
-            Duration::from_secs(1),
-            move || run_catalog_registry_refresh_loop(catalog_state.clone()),
-        );
+        let catalog_task = refresh_catalog.then(|| {
+            let state = self.state.clone();
+            spawn_supervised(
+                "catalog_registry_refresh",
+                Duration::from_secs(1),
+                move || run_catalog_registry_refresh_loop(state.clone()),
+            )
+        });
         let compatibility_state = self.state.clone();
         let compatibility_task = spawn_supervised(
             "model_compatibility_sync",
@@ -351,9 +394,9 @@ impl RuntimeSupervisor {
             #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
             control.tasks.push(power_task);
             control.tasks.push(announcement_task);
-            control.tasks.push(release_source_task);
+            control.tasks.extend(release_source_task);
             control.tasks.push(endpoint_task);
-            control.tasks.push(catalog_task);
+            control.tasks.extend(catalog_task);
             control.tasks.push(compatibility_task);
             control.tasks.push(subscription_transport_policy_task);
             control.tasks.push(supplier_recovery_task);
@@ -368,7 +411,10 @@ impl RuntimeSupervisor {
             }
         }
 
-        if cfg.supplier_auto_start {
+        if cfg.supplier_auto_start
+            && cfg.endpoints.iter().any(|endpoint| endpoint.enabled)
+            && self.state.account.lock().await.has_online_session()
+        {
             let supplier_state = self.state.clone();
             let supplier_task = spawn_logged("supplier_auto_start", async move {
                 if let Err(error) =
@@ -441,6 +487,7 @@ impl RuntimeSupervisor {
         .await;
         let _ = supplier::stop_supplier_inner(&self.state).await;
         let _ = stop_proxy_inner(&self.state).await;
+        crate::antigravity_cli::continuation::clear_idle_workspaces().await;
         self.set_lifecycle(RuntimeLifecycle::Stopped).await;
         log::info!("[const-api][runtime] stopped");
     }
@@ -695,12 +742,28 @@ mod tests {
     use warp::Filter;
 
     // Desktop platforms also own the supply sleep-prevention task.
-    const BACKGROUND_TASK_COUNT: usize = 10
-        + cfg!(any(
+    fn background_task_count() -> usize {
+        let development = crate::development_profile_active();
+        8 + usize::from(cfg!(any(
             target_os = "windows",
             target_os = "macos",
             target_os = "linux"
-        )) as usize;
+        ))) + usize::from(signed_refresh_enabled(
+            development,
+            crate::catalog_registry::compiled_catalog_key_config(),
+        )) + usize::from(signed_refresh_enabled(
+            development,
+            crate::release_sources::compiled_release_source_key_config(),
+        ))
+    }
+
+    #[test]
+    fn signed_refresh_skips_only_keyless_development() {
+        assert!(!signed_refresh_enabled(true, None));
+        assert!(signed_refresh_enabled(true, Some("configured")));
+        assert!(signed_refresh_enabled(false, None));
+        assert!(signed_refresh_enabled(false, Some("configured")));
+    }
 
     #[test]
     fn saved_platform_key_is_not_enabled_before_legal_reconciliation() {
@@ -777,7 +840,10 @@ mod tests {
             .await
             .expect("start local channel while platform is offline");
 
-        assert!(status.running);
+        assert!(
+            !status.running,
+            "a signed-out client must not start a market connection"
+        );
         assert_eq!(status.channels.len(), 1);
         assert_eq!(status.channels[0].status, "available");
         assert!(!status.channels[0].message.is_empty());
@@ -799,6 +865,37 @@ mod tests {
         crate::supplier::stop_supplier_inner(&state)
             .await
             .expect("stop supplier runtime");
+        let mut offline = crate::load_config_from_path(&state.config_path).unwrap();
+        offline.account_platform_id = "local-dev".into();
+        offline.account_user_id = "saved-user".into();
+        offline.account_home_server_id = "saved-home".into();
+        offline.account_home_base_url = "http://127.0.0.1:1".into();
+        let offline = crate::write_config_to_path(&state.config_path, &offline).unwrap();
+        assert!(offline.endpoints.iter().all(|ep| !ep.enabled));
+        let channel_id = offline.channels[0].id.clone();
+        let offline_state = create_runtime_state(state.config_path.clone(), offline);
+        crate::supplier::refresh_local_only_channel_health_once(&offline_state)
+            .await
+            .unwrap();
+        assert_eq!(
+            offline_state
+                .local_channel_readiness
+                .lock()
+                .unwrap()
+                .get(&channel_id),
+            Some(&true)
+        );
+        let local = crate::supplier::start_supplier_inner(&offline_state, None, None)
+            .await
+            .unwrap();
+        assert!(!local.running && !local.starting && local.last_error.is_empty());
+        assert!(
+            local
+                .channels
+                .iter()
+                .any(|c| c.channel_id == channel_id && c.status == "available")
+        );
+        assert!(local.channel_transports.is_empty());
         upstream_task.abort();
     }
 
@@ -954,99 +1051,109 @@ mod tests {
 
     #[tokio::test]
     async fn constructs_without_tauri_and_starts_and_stops_proxy() {
-        let temp = tempfile::tempdir().unwrap();
-        let config_path = temp.path().join("client.json");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let mut config = default_config();
-        config.listen = format!("127.0.0.1:{port}");
-        config.supplier_auto_start = false;
-        write_config_to_path(&config_path, &config).unwrap();
-        let state = create_runtime_state(config_path, config);
-        let supervisor = RuntimeSupervisor::new(state);
+        // Shutdown drains process-wide ACP workspaces. Share the test home lock
+        // with fixtures that need their parked session to survive between turns.
+        crate::tool_config::with_temp_home_async(|home| async move {
+            let config_path = home.join("client.json");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            drop(listener);
+            let mut config = default_config();
+            config.listen = format!("127.0.0.1:{port}");
+            config.supplier_auto_start = false;
+            write_config_to_path(&config_path, &config).unwrap();
+            let state = create_runtime_state(config_path, config);
+            let supervisor = RuntimeSupervisor::new(state);
 
-        let started = supervisor.start().await.unwrap();
-        assert!(started.proxy_running);
-        assert_eq!(started.proxy_listen, format!("127.0.0.1:{port}"));
-        supervisor.shutdown().await;
-        assert!(!supervisor.summary().await.proxy_running);
+            let started = supervisor.start().await.unwrap();
+            assert!(started.proxy_running);
+            assert_eq!(started.proxy_listen, format!("127.0.0.1:{port}"));
+            supervisor.shutdown().await;
+            assert!(!supervisor.summary().await.proxy_running);
 
-        std::net::TcpListener::bind(("127.0.0.1", port))
-            .expect("proxy port should be reusable after shutdown");
+            std::net::TcpListener::bind(("127.0.0.1", port))
+                .expect("proxy port should be reusable after shutdown");
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn start_is_idempotent() {
-        let temp = tempfile::tempdir().unwrap();
-        let config_path = temp.path().join("client.json");
-        let mut config = default_config();
-        config.proxy_auto_start = false;
-        write_config_to_path(&config_path, &config).unwrap();
-        let supervisor = RuntimeSupervisor::new(create_runtime_state(config_path, config));
-        supervisor.start().await.unwrap();
-        let tasks_after_first_start = supervisor.control.lock().await.tasks.len();
-        assert_eq!(tasks_after_first_start, BACKGROUND_TASK_COUNT);
-        supervisor.start().await.unwrap();
-        assert_eq!(
-            supervisor.control.lock().await.tasks.len(),
-            tasks_after_first_start
-        );
-        supervisor.shutdown().await;
+        crate::tool_config::with_temp_home_async(|home| async move {
+            let config_path = home.join("client.json");
+            let mut config = default_config();
+            config.proxy_auto_start = false;
+            write_config_to_path(&config_path, &config).unwrap();
+            let supervisor = RuntimeSupervisor::new(create_runtime_state(config_path, config));
+            supervisor.start().await.unwrap();
+            let tasks_after_first_start = supervisor.control.lock().await.tasks.len();
+            assert_eq!(tasks_after_first_start, background_task_count());
+            supervisor.start().await.unwrap();
+            assert_eq!(
+                supervisor.control.lock().await.tasks.len(),
+                tasks_after_first_start
+            );
+            supervisor.shutdown().await;
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn occupied_local_port_does_not_stop_account_and_catalog_recovery() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("client.json");
-        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut cfg = default_config();
-        cfg.listen = occupied.local_addr().unwrap().to_string();
-        cfg.supplier_auto_start = false;
-        write_config_to_path(&path, &cfg).unwrap();
-        let state = create_runtime_state(path, cfg);
-        let supervisor = RuntimeSupervisor::new(state.clone());
-        let summary = supervisor.start().await.unwrap();
-        assert_eq!(summary.lifecycle, RuntimeLifecycle::Degraded);
-        assert!(!summary.proxy_running);
-        assert_eq!(
-            supervisor.control.lock().await.tasks.len(),
-            BACKGROUND_TASK_COUNT
-        );
-        drop(occupied);
-        assert!(start_proxy_inner(&state).await.unwrap().running);
-        assert_eq!(
-            supervisor.control.lock().await.tasks.len(),
-            BACKGROUND_TASK_COUNT
-        );
-        supervisor.shutdown().await;
-        assert!(supervisor.control.lock().await.tasks.is_empty());
+        crate::tool_config::with_temp_home_async(|home| async move {
+            let path = home.join("client.json");
+            let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut cfg = default_config();
+            cfg.listen = occupied.local_addr().unwrap().to_string();
+            cfg.supplier_auto_start = false;
+            write_config_to_path(&path, &cfg).unwrap();
+            let state = create_runtime_state(path, cfg);
+            let supervisor = RuntimeSupervisor::new(state.clone());
+            let summary = supervisor.start().await.unwrap();
+            assert_eq!(summary.lifecycle, RuntimeLifecycle::Degraded);
+            assert!(!summary.proxy_running);
+            assert_eq!(
+                supervisor.control.lock().await.tasks.len(),
+                background_task_count()
+            );
+            drop(occupied);
+            assert!(start_proxy_inner(&state).await.unwrap().running);
+            assert_eq!(
+                supervisor.control.lock().await.tasks.len(),
+                background_task_count()
+            );
+            supervisor.shutdown().await;
+            assert!(supervisor.control.lock().await.tasks.is_empty());
+        })
+        .await;
     }
 
     #[tokio::test]
     async fn shutdown_cannot_be_undone_by_a_queued_start() {
-        let temp = tempfile::tempdir().unwrap();
-        let config_path = temp.path().join("client.json");
-        let mut config = default_config();
-        config.proxy_auto_start = false;
-        write_config_to_path(&config_path, &config).unwrap();
-        let supervisor = RuntimeSupervisor::new(create_runtime_state(config_path, config));
-        let starting = {
-            let supervisor = supervisor.clone();
-            tokio::spawn(async move { supervisor.start().await })
-        };
+        crate::tool_config::with_temp_home_async(|home| async move {
+            let config_path = home.join("client.json");
+            let mut config = default_config();
+            config.proxy_auto_start = false;
+            write_config_to_path(&config_path, &config).unwrap();
+            let supervisor = RuntimeSupervisor::new(create_runtime_state(config_path, config));
+            let starting = {
+                let supervisor = supervisor.clone();
+                tokio::spawn(async move { supervisor.start().await })
+            };
 
-        supervisor.shutdown().await;
-        let start_result = starting.await.unwrap();
-        assert!(
-            start_result.is_ok()
-                || start_result
-                    .as_ref()
-                    .is_err_and(|error| error.contains("shutdown"))
-        );
-        let summary = supervisor.summary().await;
-        assert_eq!(summary.lifecycle, RuntimeLifecycle::Stopped);
-        assert!(!summary.proxy_running);
-        assert!(supervisor.control.lock().await.tasks.is_empty());
+            supervisor.shutdown().await;
+            let start_result = starting.await.unwrap();
+            assert!(
+                start_result.is_ok()
+                    || start_result
+                        .as_ref()
+                        .is_err_and(|error| error.contains("shutdown"))
+            );
+            let summary = supervisor.summary().await;
+            assert_eq!(summary.lifecycle, RuntimeLifecycle::Stopped);
+            assert!(!summary.proxy_running);
+            assert!(supervisor.control.lock().await.tasks.is_empty());
+        })
+        .await;
     }
 }

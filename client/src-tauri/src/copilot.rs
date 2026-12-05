@@ -22,6 +22,11 @@ use std::{
 const CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 const TOKEN_URL: &str = "https://api.github.com/copilot_internal/v2/token";
 const API_BASE: &str = "https://api.githubcopilot.com";
+pub(crate) const USER_AGENT: &str = concat!(
+    "const-api/",
+    env!("CARGO_PKG_VERSION"),
+    " (VS Code Copilot Chat adapter)"
+);
 // GitHub account endpoints and the Copilot inference API have separate versions.
 const ACCOUNT_API_VERSION: &str = "2025-04-01";
 static CLIENT: OnceLock<crate::http_client::HttpClient> = OnceLock::new();
@@ -127,14 +132,16 @@ fn service_token(value: &Value, now: Instant) -> Result<ServiceToken> {
 
 fn client_headers(headers: &mut HeaderMap) {
     headers.insert(
-        "user-agent",
-        HeaderValue::from_static(concat!("const-api/", env!("CARGO_PKG_VERSION"))),
+        reqwest::header::USER_AGENT,
+        HeaderValue::from_static(USER_AGENT),
     );
+    // This field identifies the caller's Electron/Node fetch implementation.
+    headers.remove("x-vscode-user-agent-library-version");
     // Keep this pair aligned with the same stable VS Code release.
-    headers.insert("editor-version", HeaderValue::from_static("vscode/1.147.0"));
+    headers.insert("editor-version", HeaderValue::from_static("vscode/1.149.0"));
     headers.insert(
         "editor-plugin-version",
-        HeaderValue::from_static("copilot-chat/0.75.0"),
+        HeaderValue::from_static("copilot-chat/0.77.0"),
     );
     headers.insert(
         "copilot-integration-id",
@@ -384,10 +391,7 @@ pub(crate) async fn quota(channel: &ChannelConfig) -> Result<Vec<crate::model::Q
         )
         .header("accept", "application/json")
         .header("x-github-api-version", ACCOUNT_API_VERSION)
-        .header(
-            "user-agent",
-            concat!("const-api/", env!("CARGO_PKG_VERSION")),
-        )
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
         .send_upstream()
         .await?;
     let value = crate::detection::quota_response_json(response, "Copilot quota").await?;
@@ -464,10 +468,7 @@ fn auth_error(code: &'static str) -> AuthError {
 async fn auth_json(request: RequestBuilder) -> std::result::Result<(u16, Value), AuthError> {
     let response = request
         .header("accept", "application/json")
-        .header(
-            "user-agent",
-            concat!("const-api/", env!("CARGO_PKG_VERSION")),
-        )
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
         .send()
         .await
         .map_err(|error| {
@@ -585,7 +586,7 @@ pub(crate) async fn poll_copilot_auth_session(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -598,6 +599,16 @@ mod tests {
             issued_at: Instant::now(),
             refresh_at: Instant::now() + Duration::from_secs(300),
         }
+    }
+
+    pub(crate) async fn loopback_channel(origin: &str) -> ChannelConfig {
+        let mut channel =
+            crate::coding_gateway::tests::channel(SourceDriverId::CopilotSubscription, API_BASE);
+        let key = format!("github-test-{}", rand::random::<u64>());
+        channel.v2.credential_ref = key.clone();
+        channel.upstream_api_key = key.clone();
+        slot(&key).unwrap().lock().await.value = Some(test_token(origin));
+        channel
     }
 
     #[test]
@@ -630,6 +641,12 @@ mod tests {
             .header("x-api-key", "long-github-secret")
             .header("cookie", "private=value")
             .header("x-initiator", "agent")
+            .header("user-agent", "consumer/1")
+            .header("user-agent", "consumer/2")
+            .header("editor-version", "other-editor/1")
+            .header("editor-plugin-version", "other-extension/1")
+            .header("copilot-integration-id", "other-extension")
+            .header("x-vscode-user-agent-library-version", "electron")
             .header("anthropic-beta", "future-beta")
             .header("x-github-api-version", "2025-04-01")
             .body(body)
@@ -651,10 +668,17 @@ mod tests {
         );
         assert_eq!(request.headers()["x-initiator"], "user");
         assert_eq!(request.headers()["anthropic-beta"], "future-beta");
-        assert_eq!(request.headers()["editor-version"], "vscode/1.147.0");
+        assert_eq!(request.headers().get_all("user-agent").iter().count(), 1);
+        assert_eq!(request.headers()["user-agent"], USER_AGENT);
+        assert!(
+            !request
+                .headers()
+                .contains_key("x-vscode-user-agent-library-version")
+        );
+        assert_eq!(request.headers()["editor-version"], "vscode/1.149.0");
         assert_eq!(
             request.headers()["editor-plugin-version"],
-            "copilot-chat/0.75.0"
+            "copilot-chat/0.77.0"
         );
         assert_eq!(request.headers()["copilot-integration-id"], "vscode-chat");
         assert_eq!(request.headers()["x-github-api-version"], "2026-01-09");
@@ -773,6 +797,7 @@ mod tests {
                 assert_eq!(method, warp::http::Method::GET);
                 assert_eq!(path.as_str(), "/models");
                 assert_eq!(headers["authorization"], "Bearer short-service-secret");
+                assert_eq!(headers["user-agent"], USER_AGENT);
                 assert_eq!(headers["x-github-api-version"], "2026-01-09");
                 assert!(!headers.contains_key("x-api-key"));
                 seen.fetch_add(1, Ordering::SeqCst);
@@ -787,12 +812,7 @@ mod tests {
             .unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(warp::serve(route).incoming(listener).run());
-        let mut channel =
-            crate::coding_gateway::tests::channel(SourceDriverId::CopilotSubscription, API_BASE);
-        let key = format!("github-test-{}", rand::random::<u64>());
-        channel.v2.credential_ref = key.clone();
-        channel.upstream_api_key = key.clone();
-        slot(&key).unwrap().lock().await.value = Some(test_token(&origin));
+        let channel = loopback_channel(&origin).await;
         let models = catalog(&Client::new(), &channel).await.unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "claude-test");
@@ -940,8 +960,9 @@ mod tests {
                             .unwrap()
                             .starts_with("token github-test-")
                     );
-                    assert_eq!(headers["editor-version"], "vscode/1.147.0");
-                    assert_eq!(headers["editor-plugin-version"], "copilot-chat/0.75.0");
+                    assert_eq!(headers["editor-version"], "vscode/1.149.0");
+                    assert_eq!(headers["user-agent"], USER_AGENT);
+                    assert_eq!(headers["editor-plugin-version"], "copilot-chat/0.77.0");
                     assert_eq!(headers["x-github-api-version"], "2025-04-01");
                     seen.fetch_add(1, Ordering::SeqCst);
                     warp::reply::json(

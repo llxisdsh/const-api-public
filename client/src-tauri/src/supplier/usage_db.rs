@@ -232,15 +232,23 @@ pub(crate) fn append_subscription_usage_record(record: &serde_json::Value) -> Re
         path: subscription_usage_db_path(),
         record: record.clone(),
     };
-    match subscription_usage_writer()?.try_send(command) {
+    let writer = subscription_usage_writer()?;
+    match writer.try_send(command) {
         Ok(()) => Ok(()),
         Err(std::sync::mpsc::TrySendError::Full(command)) => {
             // Preserve every local history/stat record under an extreme
             // completion burst. Backpressure happens only after 512 queued
             // completions and still keeps SQLite on the single writer.
-            subscription_usage_writer()?
-                .send(command)
-                .map_err(|_| anyhow!("subscription usage writer stopped"))
+            let enqueue = || writer.send(command).map_err(|_| anyhow!("subscription usage writer stopped"));
+            if tokio::runtime::Handle::try_current().is_ok_and(|runtime|
+                runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            {
+                // A response-body callback can run here on the desktop proxy. Let
+                // Tokio move other work off this worker while SQLite catches up.
+                tokio::task::block_in_place(enqueue)
+            } else {
+                enqueue()
+            }
         }
         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
             Err(anyhow!("subscription usage writer stopped"))

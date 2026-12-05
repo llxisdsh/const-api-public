@@ -492,6 +492,21 @@ fn tool_has_owned_config_files(tool: &str) -> Result<bool> {
     })
 }
 
+// Compare a root JSON field with this profile's last managed write. The presence
+// index already caches these hashes without retaining credentials or file bodies.
+fn owns_applied_json_string(tool: &str, path: &Path, key: &str, expected: &str) -> Result<bool> {
+    let hash = sha256_hex(&serde_json::to_vec(expected)?);
+    with_tool_config_presence_files(tool, |files| {
+        let Some(file) = files.iter().find(|file| file.path == path && file.format == ToolConfigFormat::Json) else {
+            return Ok(false);
+        };
+        Ok(file.fields.iter().any(|field| {
+            matches!(field.path.as_slice(), [ToolConfigFieldPath::Key(name)] if name == key)
+                && field.applied_sha256.as_deref() == Some(hash.as_str())
+        }))
+    })
+}
+
 fn with_tool_config_presence_files<T>(
     tool: &str,
     inspect: impl FnOnce(&[ToolConfigPresenceFile]) -> Result<T>,
@@ -1660,17 +1675,11 @@ fn restore_managed_json_fields_for_reapply(
             .iter()
             .map(|key| ToolConfigFieldPath::Key((*key).to_string()))
             .collect::<Vec<_>>();
-        let Some(field) = ownership
-            .fields
-            .iter()
-            .find(|field| field.path == field_path)
-        else {
-            continue;
-        };
-        // Restore only a value that still matches the last CONST API write.
-        // A later user/tool edit is intentionally left untouched.
-        if tool_config_field_value_at(document, &field_path) == field.applied {
-            set_tool_config_field_value(document, &field_path, &field.original);
+        // Named entries in an owned list may each have their own baseline.
+        for field in ownership.fields.iter().filter(|field| field.path.starts_with(&field_path)) {
+            if tool_config_field_value_at(document, &field.path) == field.applied {
+                set_tool_config_field_value(document, &field.path, &field.original);
+            }
         }
     }
     Ok(())
@@ -2543,9 +2552,9 @@ fn write_text_with_backup(
         return observe_text(path, content, result);
     }
     let after = content.as_bytes();
-    // Match the Codex preview's semantic comparison. In particular, serializing an
-    // unchanged official auth.json must not back up or rewrite its credentials.
-    if tool == "codex" {
+    // Match the preview: a formatting-only change to a Desktop profile or a
+    // Codex auth.json must not back up or rewrite the tool's credentials.
+    if matches!(tool, "codex" | "claude-desktop") {
         let mut status = semantic_file_status_for(path, after)
             .map_err(|err| tool_config_file_error("parse", path, err))?;
         if status.already_configured {

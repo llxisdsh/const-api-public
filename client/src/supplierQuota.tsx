@@ -352,11 +352,12 @@ function quotaModelSummary(health: SupplierChannelHealthLike | undefined) {
 }
 
 function isAntigravityQuotaWindow(window: QuotaWindowLike) {
-  return window.source === "antigravity_retrieve_user_quota" || window.source === "antigravity_fetch_available_models";
+  return window.source === "antigravity_retrieve_user_quota" || window.source === "antigravity_fetch_available_models" || window.source === "antigravity_agy_usage";
 }
 
 function quotaSourceLabel(source?: string) {
   switch ((source || "").trim()) {
+    case "antigravity_agy_usage":
     case "antigravity_retrieve_user_quota":
       return tr("quota.sources.antigravityLive");
     case "antigravity_fetch_available_models":

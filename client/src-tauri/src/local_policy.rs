@@ -133,7 +133,9 @@ mod tests {
         ).await, SupplierRunOutcome::Shutdown);
         assert!(crate::supplier::connect_supplier_quic_endpoint("quic://127.0.0.1:1").await.is_err());
         assert!(crate::account::account_register().await.is_err());
-        assert!(crate::account::AccountRuntime::new().access_token().is_none());
+        let account = crate::account::AccountRuntime::new();
+        assert!(account.access_token().is_none());
+        assert!(!account.has_online_session());
         tokio::task::yield_now().await;
         assert_eq!(requests.load(Ordering::SeqCst), 0);
         server.abort();

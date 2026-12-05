@@ -49,6 +49,25 @@ impl TargetRules {
         }
     }
 
+    fn group_turns(&self, previous: &Turn, next: &Turn) -> bool {
+        if previous.role != next.role {
+            return false;
+        }
+        self.require_alternating_roles
+            || (self.group_parallel_tool_results
+                && previous.role == TurnRole::User
+                && only_tool_results(previous)
+                && only_tool_results(next))
+            || (self.source_protocol == ProtocolKind::OpenAiResponses
+                && self.target_protocol == ProtocolKind::OpenAiChat
+                && next.role == TurnRole::Assistant
+                && !next.blocks.is_empty()
+                && next
+                    .blocks
+                    .iter()
+                    .all(|block| matches!(block, ContentBlock::ToolCall(_))))
+    }
+
     fn allows(&self, action: CompatibleAction) -> bool {
         self.allowed_actions.contains(&action)
     }
@@ -72,14 +91,9 @@ pub(crate) fn validate_and_normalize_transcript(
 }
 
 fn needs_normalization(turns: &[Turn], rules: &TargetRules) -> bool {
-    let envelope_repair = turns.windows(2).any(|pair| {
-        let same_role = pair[0].role == pair[1].role;
-        let grouped_results = rules.group_parallel_tool_results
-            && pair[0].role == TurnRole::User
-            && only_tool_results(&pair[0])
-            && only_tool_results(&pair[1]);
-        same_role && (rules.require_alternating_roles || grouped_results)
-    });
+    let envelope_repair = turns
+        .windows(2)
+        .any(|pair| rules.group_turns(&pair[0], &pair[1]));
     let hosted_calls = hosted_tool_call_ids(turns);
     let hosted_result_repair = turns.iter().any(|turn| {
         turn.role != TurnRole::User
@@ -167,12 +181,7 @@ fn normalize_turn_envelopes(
     let mut repairs = Vec::new();
     let mut index = 1;
     while index < turns.len() {
-        let same_role = turns[index - 1].role == turns[index].role;
-        let grouped_results = rules.group_parallel_tool_results
-            && turns[index - 1].role == TurnRole::User
-            && only_tool_results(&turns[index - 1])
-            && only_tool_results(&turns[index]);
-        if same_role && (rules.require_alternating_roles || grouped_results) {
+        if rules.group_turns(&turns[index - 1], &turns[index]) {
             let action = CompatibleAction::CoalesceRoleEnvelope;
             if !rules.allows(action) {
                 return Err(error(

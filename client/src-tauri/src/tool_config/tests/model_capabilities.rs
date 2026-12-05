@@ -54,12 +54,12 @@ fn context_limits_are_written_in_each_tools_own_units() {
         "http://localhost/v1/chat/completions",
         "fixture",
     );
-    assert_eq!(buddy["maxInputTokens"], 1050000);
+    assert_eq!(buddy["maxInputTokens"], 922000);
     assert_eq!(
         buddy["contextWindow"]["supportedLengths"],
-        serde_json::json!([200000, 272000, 500000, 1050000])
+        serde_json::json!([200000, 272000, 500000, 922000])
     );
-    assert_eq!(buddy["contextWindow"]["defaultLength"], 272000);
+    assert_eq!(buddy["contextWindow"]["defaultLength"], 922000);
     buddy["contextWindow"]["defaultLength"] = serde_json::json!(500000);
     configure_workbuddy_model_entry(
         &mut buddy,
@@ -68,10 +68,34 @@ fn context_limits_are_written_in_each_tools_own_units() {
         "fixture",
     );
     assert_eq!(buddy["contextWindow"]["defaultLength"], 500000);
-    let codex = generic_codex_catalog_model(&model);
-    assert_eq!(codex["context_window"], 272000);
-    assert_eq!(codex["max_context_window"], 1050000);
-    assert!(codex["auto_compact_token_limit"].as_u64().unwrap() < 272000);
+    let openclaw = openclaw_model_entries(std::slice::from_ref(&model), TOOL_CONFIG_ROOT_URL, ToolProtocol::OpenAiResponses);
+    assert_eq!(openclaw[0]["contextWindow"], 1050000);
+    assert_eq!(openclaw[0]["contextTokens"], 922000);
+    assert_eq!(openclaw[0]["maxTokens"], 128000);
+    let harness = deepseek_harness_model_entry(&model);
+    assert_eq!(harness["contextWindow"].as_u64(), Some(922000));
+    assert_eq!(harness["maxTokens"].as_u64(), Some(128000));
+    let mut pi = serde_json::json!({});
+    upsert_pi_config(&mut pi, TOOL_CONFIG_ROOT_URL, "fixture", Some(std::slice::from_ref(&model)), ToolProtocol::OpenAiResponses).unwrap();
+    assert_eq!(pi["providers"]["const-api"]["models"][0]["contextWindow"], 922000);
+    let qwen = qwen_model_entries(std::slice::from_ref(&model), TOOL_CONFIG_ROOT_URL);
+    assert_eq!(qwen[0]["generationConfig"]["contextWindowSize"], 922000);
+    let catalog = build_codex_model_catalog(std::slice::from_ref(&model), &serde_json::Value::Null).unwrap();
+    let codex = &catalog["models"][0];
+    assert_eq!(codex["context_window"], 922000);
+    assert_eq!(codex["max_context_window"], 922000);
+    assert!(codex.get("auto_compact_token_limit").is_none());
+
+    let small = ToolModelInfo { input_tokens: Some(64000), output_tokens: None, ..model };
+    configure_workbuddy_model_entry(&mut buddy, &small, "http://localhost/v1/chat/completions", "fixture");
+    assert_eq!(buddy["maxInputTokens"], 64000);
+    assert!(buddy.get("contextWindow").is_none());
+    let kimi = upsert_kimicode_toml("", TOOL_CONFIG_ROOT_URL, "fixture", std::slice::from_ref(&small), ToolProtocol::OpenAiChat).unwrap();
+    let doc = kimi.parse::<DocumentMut>().unwrap();
+    let entry = &doc["models"][&format!("const-api/{}", small.id)];
+    assert_eq!(entry["max_context_size"].as_integer(), Some(1050000));
+    assert_eq!(entry["max_input_size"].as_integer(), Some(64000));
+    assert!(entry.get("max_output_size").is_none());
 }
 
 #[test]
@@ -286,7 +310,9 @@ fn vibe_preserves_user_effort_and_does_not_force_high_for_new_models() {
 #[test]
 fn minimax_capabilities_expose_effort_and_safe_context_choices_in_every_protocol() {
     with_temp_home(|_| {
-        let models = capability_test_models();
+        let mut models = capability_test_models();
+        models[0].max_context_tokens = Some(272_000);
+        models[0].input_tokens = Some(220_000);
         for protocol in [
             ToolProtocol::OpenAiResponses,
             ToolProtocol::OpenAiChat,
@@ -296,16 +322,18 @@ fn minimax_capabilities_expose_effort_and_safe_context_choices_in_every_protocol
             let raw = fs::read_to_string(minimax_code_config_path()).unwrap();
             let root: serde_json::Value = serde_yaml::from_str(&raw).unwrap();
             let entries = &root["custom_provider"]["const-api"]["models"];
-            for id in ["gpt-6-astra", "gpt-5.6-sol"] {
+            assert_eq!(entries["gpt-6-astra"]["limit"]["input"], 220_000);
+            assert!(entries["gpt-5.6-sol"]["limit"].get("input").is_none());
+            for (id, window) in [("gpt-6-astra", 220_000), ("gpt-5.6-sol", 272_000)] {
                 assert_eq!(
                     entries[id]["thinking"]["effortOptions"],
                     serde_json::json!(models[0].reasoning_efforts)
                 );
                 assert_eq!(
                     entries[id]["contextWindowOptions"],
-                    serde_json::json!([200_000, 272_000])
+                    serde_json::json!([200_000, window])
                 );
-                assert_eq!(entries[id]["limit"]["context"], 272_000);
+                assert_eq!(entries[id]["limit"]["context"], window);
                 assert!(
                     entries[id]["thinking"].get("defaultEffort").is_none(),
                     "do not force a new cost/depth default"
@@ -458,7 +486,9 @@ fn opencode_forks_keep_declared_depths_including_new_model_names() {
 
 #[test]
 fn cline_capabilities_emit_its_closed_reasoning_options_schema() {
-    let models = capability_test_models();
+    let mut models = capability_test_models();
+    models[0].max_context_tokens = Some(272_000);
+    models[0].input_tokens = Some(180_000);
     for protocol in [ToolProtocol::OpenAiResponses, ToolProtocol::OpenAiChat] {
         let (mut providers, mut catalog) = (serde_json::json!({}), serde_json::json!({}));
         upsert_cline_configs(
@@ -483,6 +513,8 @@ fn cline_capabilities_emit_its_closed_reasoning_options_schema() {
                 .any(|v| v == "reasoning-effort")
         );
         assert_eq!(entries["gpt-6-astra"]["contextWindow"], 272_000);
+        assert_eq!(entries["gpt-6-astra"]["maxInputTokens"], 180_000);
+        assert!(entries["gpt-5.6-sol"].get("maxInputTokens").is_none());
         for id in ["budget-only", "no-reasoning"] {
             assert!(entries[id].get("reasoningOptions").is_none());
         }
@@ -541,7 +573,10 @@ fn reasonix_capabilities_remain_per_model_and_checks_do_not_erase_them() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let original = "[[providers]]\nname = 'const-api'\nno_proxy = true\nmodel_overrides = { 'gpt-6-astra' = {default_effort='high', vision=false} }\n";
         fs::write(&path, original).unwrap();
-        apply_reasonix_config(TOOL_CONFIG_ROOT_URL, "mock", &capability_test_models()).unwrap();
+        let mut models = capability_test_models();
+        models[0].max_context_tokens = Some(1_050_000);
+        models[0].input_tokens = Some(922_000);
+        apply_reasonix_config(TOOL_CONFIG_ROOT_URL, "mock", &models).unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         let doc = raw.parse::<DocumentMut>().unwrap();
         let provider = doc["providers"]
@@ -552,7 +587,7 @@ fn reasonix_capabilities_remain_per_model_and_checks_do_not_erase_them() {
             .unwrap();
         assert_eq!(provider["no_proxy"].as_bool(), Some(true));
         let entry = &provider["model_overrides"]["gpt-6-astra"];
-        assert_eq!(entry["context_window"].as_integer(), Some(272_000));
+        assert_eq!(entry["context_window"].as_integer(), Some(922_000));
         assert_eq!(entry["max_output_tokens"].as_integer(), Some(128_000));
         assert_eq!(entry["default_effort"].as_str(), Some("high"));
         assert_eq!(entry["vision"].as_bool(), Some(true));
@@ -568,7 +603,7 @@ fn reasonix_capabilities_remain_per_model_and_checks_do_not_erase_them() {
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), raw);
         assert!(
-            apply_reasonix_config(TOOL_CONFIG_ROOT_URL, "mock", &capability_test_models())
+            apply_reasonix_config(TOOL_CONFIG_ROOT_URL, "mock", &models)
                 .unwrap()
                 .files
                 .is_empty()
@@ -581,9 +616,12 @@ fn reasonix_capabilities_remain_per_model_and_checks_do_not_erase_them() {
 #[test]
 fn goose_capabilities_do_not_lose_the_reasoning_flag() {
     let mut root = serde_json::json!({});
-    upsert_goose_provider_config(&mut root, TOOL_CONFIG_ROOT_URL, &capability_test_models());
+    let mut models = capability_test_models();
+    models[0].max_context_tokens = Some(272_000);
+    models[0].input_tokens = Some(180_000);
+    upsert_goose_provider_config(&mut root, TOOL_CONFIG_ROOT_URL, &models);
     assert_eq!(root["models"][0]["reasoning"], true);
-    assert_eq!(root["models"][0]["context_limit"], 272_000);
+    assert_eq!(root["models"][0]["context_limit"], 180_000);
     assert_eq!(root["models"][3]["reasoning"], false);
 }
 
@@ -616,7 +654,8 @@ fn minimax_capability_refresh_clears_only_invalid_runtime_choices() {
             serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(kept["defaultModelThinking"], root["defaultModelThinking"]);
         assert_eq!(kept["defaultModelContextWindow"], 200_000);
-        models[0].context_tokens = Some(150_000);
+        models[0].max_context_tokens = Some(272_000);
+        models[0].input_tokens = Some(150_000);
         models[0].reasoning_efforts = vec!["low".into()];
         configure_minimax_code(
             TOOL_CONFIG_ROOT_URL,

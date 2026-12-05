@@ -55,7 +55,11 @@ pub(crate) async fn fetch_gemini_native_catalog(
             HeaderValue::from_str(&format!("Bearer {}", api_key.trim()))?,
         );
     }
-    fetch_model_catalog(client, url, headers, ModelCatalogKind::Gemini).await
+    let mut models = fetch_model_catalog(client, url, headers, ModelCatalogKind::Gemini).await?;
+    if channel.source_driver() == crate::source_driver::SourceDriverId::GeminiApi {
+        enrich_google_image_modalities(models.iter_mut().filter(|m| m.gemini_generate_content));
+    }
+    Ok(models)
 }
 
 pub(crate) async fn fetch_ollama_tags_models(
@@ -716,132 +720,13 @@ pub(crate) fn channel_provider_hint(channel: &ChannelConfig) -> String {
 
 pub(crate) fn pick_primary_model(models: &[String], channel: &ChannelConfig) -> String {
     for configured in [&channel.upstream_model, &channel.public_model] {
-        let configured = configured.trim();
-        if configured.is_empty() {
-            continue;
-        }
-        if let Some(observed) = models
-            .iter()
-            .find(|model| model.trim().eq_ignore_ascii_case(configured))
-        {
-            return observed.clone();
+        if let Some(observed) = crate::config::resolve_model_name(models, configured) {
+            return observed.to_owned();
         }
     }
 
-    let Some(family) = conservative_probe_model_family(channel) else {
-        return channel.default_model_from(models);
-    };
-    models
-        .iter()
-        .enumerate()
-        .min_by_key(|(index, model)| (conservative_probe_model_rank(family, model), *index))
-        .map(|(_, model)| model.clone())
+    crate::supplier::availability::preferred_probe_model(channel, models)
         .unwrap_or_else(|| channel.default_model_from(models))
-}
-
-fn conservative_probe_model_family(channel: &ChannelConfig) -> Option<&str> {
-    use crate::source_driver::SourceDriverId;
-    match channel.source_driver() {
-        SourceDriverId::OpenAiApi | SourceDriverId::OpenAiSubscription => Some("openai"),
-        SourceDriverId::GroqApi => Some("groq"),
-        SourceDriverId::ClaudeSubscription => Some("claude"),
-        SourceDriverId::GeminiSubscription => Some("antigravity"),
-        SourceDriverId::GrokSubscription => Some("grok"),
-        _ if channel.kind.trim() == "subscription_adapter" => {
-            let platform = platform_or_default(&channel.subscription.platform).trim();
-            (!platform.is_empty()).then_some(platform)
-        }
-        _ => None,
-    }
-}
-
-fn conservative_probe_model_rank(family: &str, model: &str) -> u8 {
-    let family = family.trim().to_ascii_lowercase();
-    let model = model.trim().to_ascii_lowercase();
-    match family.as_str() {
-        "claude" | "anthropic" => {
-            if model.contains("haiku") {
-                0
-            } else if model.contains("sonnet") {
-                1
-            } else if model.contains("opus") {
-                2
-            } else if model.contains("fable") {
-                4
-            } else {
-                3
-            }
-        }
-        "antigravity" | "gemini" => {
-            if model.contains("flash-lite") {
-                0
-            } else if model.contains("flash") {
-                1
-            } else if model.contains("pro") {
-                2
-            } else {
-                3
-            }
-        }
-        "openai" | "codex" | "chatgpt" => {
-            if probe_model_is_non_conversational(&model) {
-                4
-            } else if model.contains("luna") || model.contains("mini") || model.contains("nano") {
-                0
-            } else if model.contains("sol") {
-                1
-            } else if model.contains("terra") {
-                2
-            } else {
-                3
-            }
-        }
-        "grok" => {
-            if model.contains("fast") || model.contains("mini") {
-                0
-            } else {
-                1
-            }
-        }
-        "groq" => {
-            if probe_model_is_non_conversational(&model) {
-                4
-            } else if model.contains("instant")
-                || model.contains("mini")
-                || model.contains("nano")
-                || model.contains("8b")
-                || model.contains("20b")
-            {
-                0
-            } else if ["llama", "qwen", "mistral", "gemma"]
-                .iter()
-                .any(|family| model.contains(family))
-            {
-                1
-            } else {
-                2
-            }
-        }
-        _ => 0,
-    }
-}
-
-fn probe_model_is_non_conversational(model: &str) -> bool {
-    [
-        "audio",
-        "dall-e",
-        "embedding",
-        "guard",
-        "image",
-        "moderation",
-        "realtime",
-        "speech",
-        "transcribe",
-        "tts",
-        "whisper",
-    ]
-    .iter()
-    .any(|marker| model.contains(marker))
 }
 
 pub(crate) fn subscription_supported_protocols(platform: &str) -> Vec<String> {

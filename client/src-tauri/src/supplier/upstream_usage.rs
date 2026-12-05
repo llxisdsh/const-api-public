@@ -51,6 +51,10 @@ pub(crate) struct SupplierUpstreamUsage {
     cache_write_30m_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cache_write_12h_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image_cost_usd: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    image_output_pixels: Vec<u64>,
     input_tokens_include_cache_read: bool,
     input_tokens_include_cache_write: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -123,12 +127,8 @@ impl SupplierUpstreamUsage {
     }
 
     fn absorb_json(&mut self, value: &serde_json::Value) {
-        if self.terminal_error.is_none()
-            && crate::upstream_failure::error_object(value).is_some()
-            && serde_json::to_vec(value)
-                .is_ok_and(|raw| raw.len() <= crate::upstream_failure::MAX_OBSERVATION_BYTES)
-        {
-            self.terminal_error = Some(value.clone());
+        if self.terminal_error.is_none() {
+            self.terminal_error = terminal_error_receipt(value);
         }
         let protocol = self.source_protocol.clone();
         let usage_value = match protocol.as_str() {
@@ -715,7 +715,7 @@ impl SupplierUpstreamUsage {
         }
     }
 
-    fn observed(&self) -> bool {
+    fn has_usage_counters(&self) -> bool {
         self.input_tokens.is_some()
             || self.output_tokens.is_some()
             || self.cache_read_tokens.is_some()
@@ -725,8 +725,10 @@ impl SupplierUpstreamUsage {
             || self.cache_write_30m_tokens.is_some()
             || self.cache_write_12h_tokens.is_some()
             || !self.usage_meters.is_empty()
-            || !self.service_tier.is_empty()
-            || !self.speed.is_empty()
+    }
+
+    fn observed(&self) -> bool {
+        self.has_usage_counters() || !self.service_tier.is_empty() || !self.speed.is_empty()
     }
 
     pub(crate) fn lan_share_token_counts(&self) -> UsageTokenCounts {
@@ -934,8 +936,29 @@ fn replace(target: &mut Option<u64>, value: Option<&serde_json::Value>) {
 }
 
 fn upstream_usage_from_body(protocol: &str, body: &[u8]) -> Option<SupplierUpstreamUsage> {
-    let value = serde_json::from_slice(body).ok()?;
-    let usage = SupplierUpstreamUsage::from_json(protocol, &value);
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    upstream_usage_from_value(protocol, &value)
+}
+
+fn upstream_usage_from_value(protocol: &str, value: &serde_json::Value) -> Option<SupplierUpstreamUsage> {
+    let usage = if protocol == "gemini_native"
+        && let Some(chunks) = value.as_array()
+    {
+        // Without alt=sse streamGenerateContent sends a JSON array of the same chunks.
+        // Counters are cumulative; observe each envelope just as the SSE path does.
+        let mut usage = SupplierUpstreamUsage::new(protocol);
+        for chunk in chunks {
+            if chunk.get("usageMetadata").is_some()
+                || chunk.pointer("/response/usageMetadata").is_some()
+                || crate::upstream_failure::error_object(chunk).is_some()
+            {
+                usage.absorb_json(chunk);
+            }
+        }
+        usage
+    } else {
+        SupplierUpstreamUsage::from_json(protocol, value)
+    };
     usage.observed().then_some(usage)
 }
 
@@ -943,23 +966,71 @@ fn upstream_usage_from_body(protocol: &str, body: &[u8]) -> Option<SupplierUpstr
 // images from requested n, previews, or unrelated JSON arrays in a chat response.
 fn upstream_image_usage_from_body(body: &[u8]) -> Option<SupplierUpstreamUsage> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    if value.get("error").is_some_and(|error| !error.is_null()) { return None; }
-    let mut usage = SupplierUpstreamUsage::from_json("openai_images", &value);
+    upstream_image_usage_from_value(&value)
+}
+
+fn upstream_image_usage_from_value(value: &serde_json::Value) -> Option<SupplierUpstreamUsage> {
+    if value.get("error").is_some_and(|error| !error.is_null()) {
+        return None;
+    }
+    let mut usage = SupplierUpstreamUsage::from_json("openai_images", value);
     if usage.output_tokens.is_none()
-        && !usage.usage_meters.iter().any(|meter| matches!(meter.meter_kind.as_str(), "image_output_tokens" | "image_output_unit"))
+        && !usage.usage_meters.iter().any(|meter| {
+            matches!(meter.meter_kind.as_str(), "image_output_tokens" | "image_output_unit")
+        })
     {
-        let count = returned_image_count(&value);
-        if count > 0 { usage.replace_meter("image_output_unit", "per_image", count, 1, false); }
+        let count = returned_image_count(value);
+        if count > 0 {
+            usage.replace_meter("image_output_unit", "per_image", count, 1, false);
+            usage.image_cost_usd = value.pointer("/usage/cost")
+                .and_then(serde_json::Value::as_number)
+                .cloned();
+            if usage.image_cost_usd.is_some() && count <= 64 && let Some(images) = value["data"].as_array() {
+                usage.image_output_pixels = images.iter()
+                    .filter(|image| returned_image(image))
+                    .map(returned_image_pixels)
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap_or_default();
+            }
+        }
     }
     usage.observed().then_some(usage)
 }
 
+fn returned_image_pixels(image: &serde_json::Value) -> Option<u64> {
+    let b64 = image["b64_json"].as_str()?.as_bytes();
+    // PNG/WebP usually declare dimensions in the first few bytes. JPEG may
+    // have several APP segments (EXIF/ICC) before the frame dimensions.
+    const SHORT_PREFIX: usize = 4096;
+    const MAX_ENCODED_HEADER: usize = (1024 * 1024 / 3) * 4;
+    let decode_header = |limit: usize| {
+        base64::engine::general_purpose::STANDARD
+            .decode(&b64[..b64.len().min(limit)])
+            .ok()
+    };
+    let header = decode_header(SHORT_PREFIX)?;
+    let size = imagesize::blob_size(&header).ok().or_else(|| {
+        if b64.len() <= SHORT_PREFIX || !header.starts_with(&[0xff, 0xd8, 0xff]) {
+            return None;
+        }
+        imagesize::blob_size(&decode_header(MAX_ENCODED_HEADER)?).ok()
+    })?;
+    if !(1..=16384).contains(&size.width) || !(1..=16384).contains(&size.height) {
+        return None;
+    }
+    Some((size.width * size.height) as u64)
+}
+
 fn returned_image_count(value: &serde_json::Value) -> u64 {
     value.get("data").and_then(serde_json::Value::as_array).into_iter().flatten()
-        .filter(|image| !image.get("error").is_some_and(|error| !error.is_null())
-            && ["url", "b64_json"].iter().any(|key| image.get(key)
-                .and_then(serde_json::Value::as_str).is_some_and(|text| !text.trim().is_empty())))
+        .filter(|image| returned_image(image))
         .count() as u64
+}
+
+fn returned_image(image: &serde_json::Value) -> bool {
+    !image.get("error").is_some_and(|error| !error.is_null())
+        && ["url", "b64_json"].iter().any(|key| image.get(key)
+            .and_then(serde_json::Value::as_str).is_some_and(|text| !text.trim().is_empty()))
 }
 
 fn upstream_usage_from_response(protocol: &str, body: &[u8]) -> Option<SupplierUpstreamUsage> {
@@ -982,75 +1053,299 @@ pub(crate) fn attach_upstream_usage(
     }
 }
 
-#[derive(Clone)]
+// Never retain or return a provider's generated output as part of the error.
+// Retry headers and status can live on the outer event or its nested error envelope.
+fn terminal_error_receipt(value: &serde_json::Value) -> Option<serde_json::Value> {
+    let (envelope, error) = crate::upstream_failure::error_object(value)?;
+    let mut fields = std::collections::BTreeMap::from([("error", error)]);
+    if let Some(status) = [value, envelope].into_iter()
+        .flat_map(|v| [v.get("status"), v.get("status_code")]).flatten()
+        .find(|v| v.as_u64().is_some_and(|n| (400..600).contains(&n)))
+    {
+        fields.insert("status_code", status);
+    }
+    for key in ["headers", "error_type", "detail"] {
+        if let Some(field) = envelope.get(key).or_else(|| value.get(key)) {
+            fields.insert(key, field);
+        }
+    }
+    let mut bounded = http_usage::ReceiptJson::default();
+    if serde_json::to_writer(&mut bounded, &fields).is_ok() {
+        return bounded.value();
+    }
+    Some(serde_json::json!({"error":{"message":"upstream error details exceeded the observation limit"}}))
+}
+
+// For exceptionally large terminal events, deserialize only the receipt. Serde
+// skips output arrays, tool arguments and media without materializing them.
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+struct LargeUsageEnvelope {
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<serde_json::Value>,
+    #[serde(rename = "usageMetadata", skip_serializing_if = "Option::is_none")]
+    usage_metadata: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed: Option<String>,
+    #[serde(default, deserialize_with = "receipt_object", skip_serializing_if = "Option::is_none")]
+    error: Option<LargeErrorMarker>,
+    #[serde(default, deserialize_with = "large_error_choices", skip_serializing_if = "Vec::is_empty")]
+    choices: Vec<LargeChoice>,
+    #[serde(default, deserialize_with = "receipt_object", skip_serializing_if = "Option::is_none")]
+    status_details: Option<Box<LargeUsageEnvelope>>,
+    #[serde(default, deserialize_with = "receipt_object", skip_serializing_if = "Option::is_none")]
+    body: Option<Box<LargeUsageEnvelope>>,
+    #[serde(default, deserialize_with = "receipt_object", skip_serializing_if = "Option::is_none")]
+    response: Option<Box<LargeUsageEnvelope>>,
+    #[serde(default, deserialize_with = "receipt_object", skip_serializing_if = "Option::is_none")]
+    message: Option<Box<LargeUsageEnvelope>>,
+    #[serde(default, deserialize_with = "receipt_object", skip_serializing_if = "Option::is_none")]
+    interaction: Option<Box<LargeUsageEnvelope>>,
+}
+
+// Only objects at these paths can contain a protocol receipt. Other JSON types
+// carry no evidence, and must not hide a sibling usage or terminal event.
+fn receipt_object<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer};
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = Option<T>;
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { fmt.write_str("optional receipt object") }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map)).map(Some)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> { Ok(None) }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> { Ok(None) }
+    }
+    d.deserialize_any(Object(std::marker::PhantomData))
+}
+
+// Skip arbitrarily large error details on the receipt pass. Even if the
+// diagnostic projection exceeds its budget, keep the provider failure.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct LargeErrorMarker {}
+
+fn large_terminal_error(event: &mut SupplierMessageBuffer) -> Option<serde_json::Value> {
+    let mut detail = http_usage::ReceiptJson::default();
+    for offset in (0..event.len()).step_by(SUPPLIER_MESSAGE_CHUNK_BYTES) {
+        let size = SUPPLIER_MESSAGE_CHUNK_BYTES.min(event.len() - offset);
+        if !detail.push(&event.read_at(offset, size).ok()?) {
+            return None;
+        }
+    }
+    terminal_error_receipt(&detail.value()?)
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct LargeChoice {
+    finish_reason: Option<String>,
+    #[serde(default, deserialize_with = "receipt_object")]
+    error: Option<LargeErrorMarker>,
+}
+
+// OpenAI-compatible Chat also puts errors on individual choices. Keep at most
+// the first failing choice, regardless of the number of deltas in the event.
+fn large_error_choices<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<LargeChoice>, D::Error> {
+    struct Choices;
+    impl<'de> serde::de::Visitor<'de> for Choices {
+        type Value = Vec<LargeChoice>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array of chat choices")
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> { Ok(Vec::new()) }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while let Some(choice) = seq.next_element::<LargeChoice>()? {
+                if choice.finish_reason.as_deref() == Some("error") && choice.error.is_some() {
+                    while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                    return Ok(vec![choice]);
+                }
+            }
+            Ok(Vec::new())
+        }
+    }
+    deserializer.deserialize_any(Choices)
+}
+
+#[derive(Clone, Copy, Default)]
+enum UsageLine {
+    #[default]
+    Prefix,
+    Data,
+    Json,
+    Ignore,
+}
+
 pub(crate) struct SupplierUpstreamUsageAccumulator {
     usage: SupplierUpstreamUsage,
-    line: Vec<u8>,
-    multiline_data: Vec<u8>,
+    event: Option<SupplierMessageBuffer>,
+    line: UsageLine,
+    prefix_len: usize,
+    multiline: bool,
+    terminal_seen: bool,
 }
 
 impl SupplierUpstreamUsageAccumulator {
     pub(crate) fn new(protocol: &str) -> Self {
         Self {
             usage: SupplierUpstreamUsage::new(protocol),
-            line: Vec::new(),
-            multiline_data: Vec::new(),
+            event: Some(SupplierMessageBuffer::with_limit(crate::MODEL_MESSAGE_MAX_BYTES)),
+            line: UsageLine::Prefix,
+            prefix_len: 0,
+            multiline: false,
+            terminal_seen: false,
         }
     }
 
     pub(crate) fn observe_json(&mut self, value: &serde_json::Value) {
+        self.terminal_seen |= matches!(
+            value.get("type").and_then(serde_json::Value::as_str),
+            Some("response.completed" | "response.incomplete" | "response.cancelled" | "response.failed")
+        );
         self.usage.absorb_json(value);
     }
 
     pub(crate) fn push(&mut self, chunk: &[u8]) {
-        // The retained partial line has already been scanned for newlines.
-        let mut scan_from = self.line.len();
-        self.line.extend_from_slice(chunk);
-        let mut consumed = 0;
-        while let Some(relative) = self.line[scan_from..]
-            .iter()
-            .position(|byte| *byte == b'\n')
+        for part in chunk.split_inclusive(|byte| *byte == b'\n') {
+            let line = part.strip_suffix(b"\n");
+            self.push_line_part(line.unwrap_or(part));
+            if line.is_some() {
+                match self.line {
+                    UsageLine::Prefix if self.prefix_len == 0 => self.finish_event(),
+                    UsageLine::Json => self.finish_event(),
+                    UsageLine::Data => {
+                        // Some providers omit blank event separators between complete JSON lines.
+                        // Once a line is incomplete, parse its continuation only at the boundary.
+                        if self.multiline || !self.observe_event() {
+                            self.multiline = true;
+                            self.write_data(b"\n");
+                        }
+                    }
+                    _ => {}
+                }
+                self.line = UsageLine::Prefix;
+                self.prefix_len = 0;
+            }
+        }
+    }
+
+    fn push_line_part(&mut self, mut part: &[u8]) {
+        if matches!(self.line, UsageLine::Prefix) {
+            if self.prefix_len == 0 {
+                part = part.trim_ascii_start();
+                if part.is_empty() {
+                    return;
+                }
+            }
+            if self.prefix_len == 0 && part.starts_with(b"{") {
+                self.line = UsageLine::Json; // NDJSON
+            } else {
+                let prefix = &b"data:"[self.prefix_len..];
+                let n = prefix.len().min(part.len());
+                if prefix[..n] != part[..n] {
+                    self.line = UsageLine::Ignore;
+                    return;
+                }
+                self.prefix_len += n;
+                if n < prefix.len() {
+                    return;
+                }
+                part = &part[n..];
+                self.line = UsageLine::Data;
+            }
+        }
+        if matches!(self.line, UsageLine::Data | UsageLine::Json) {
+            self.write_data(part);
+        }
+    }
+
+    fn write_data(&mut self, data: &[u8]) {
+        use std::io::Write;
+        if let Some(event) = self.event.as_mut()
+            && let Err(error) = event.write_all(data)
         {
-            let end = scan_from + relative;
-            absorb_upstream_usage_event_line(
-                &mut self.usage,
-                &mut self.multiline_data,
-                &self.line[consumed..end],
-            );
-            consumed = end + 1;
-            scan_from = consumed;
+            // Discard the whole receipt on I/O or size failure. Its suffix is
+            // never a second event. Forwarding remains independent of auditing.
+            self.event = None;
+            log::warn!("[const-api][supplier] upstream usage event unavailable: {error}");
         }
-        if consumed > 0 {
-            self.line.drain(..consumed);
+    }
+
+    fn observe_event(&mut self) -> bool {
+        let Some(event) = self.event.as_mut() else { return false };
+        if event.len() == 0 {
+            return false;
         }
-        if self.line.len() + self.multiline_data.len() > MAX_UPSTREAM_USAGE_LINE_BYTES {
-            self.line.clear();
-            self.multiline_data.clear();
+        if event.len() > MAX_UPSTREAM_USAGE_LINE_BYTES {
+            let Ok(receipt) = event.read_usage_receipt() else { return false };
+            let Ok(value) = serde_json::to_value(receipt) else { return false };
+            if self.usage.terminal_error.is_none() && crate::upstream_failure::error_object(&value).is_some() {
+                self.usage.terminal_error = large_terminal_error(event);
+            }
+            self.event = Some(SupplierMessageBuffer::with_limit(crate::MODEL_MESSAGE_MAX_BYTES));
+            self.observe_json(&value);
+            return true;
         }
+        let tempfile::SpooledData::InMemory(cursor) = &mut event.storage else { return false };
+        let Ok(value) = serde_json::from_slice(cursor.get_ref()) else { return false };
+        cursor.get_mut().clear();
+        event.len = 0;
+        self.observe_json(&value);
+        true
+    }
+
+    fn finish_event(&mut self) {
+        self.multiline = false;
+        if self.event.as_ref().is_some_and(|event| event.len() == 0) || self.observe_event() {
+            return;
+        }
+        self.event = Some(SupplierMessageBuffer::with_limit(crate::MODEL_MESSAGE_MAX_BYTES));
+    }
+
+    // Native WebSocket frames are observed as complete JSON values.
+    pub(crate) fn observed_usage(&self) -> Option<SupplierUpstreamUsage> {
+        self.usage.observed().then(|| self.usage.clone())
+    }
+
+    fn finish_parts(mut self) -> (Option<SupplierUpstreamUsage>, Option<serde_json::Value>, bool) {
+        self.finish_event();
+        let error = self.usage.terminal_error.take();
+        (self.usage.observed().then_some(self.usage), error, self.terminal_seen)
     }
 
     pub(crate) fn finish(self) -> Option<SupplierUpstreamUsage> {
-        self.finish_observed(None).0
+        self.finish_parts().0
     }
 
     pub(crate) fn finish_observed(
-        mut self,
+        self,
         model: Option<&str>,
-    ) -> (
-        Option<SupplierUpstreamUsage>,
-        Option<crate::upstream_failure::Failure>,
+    ) -> (Option<SupplierUpstreamUsage>, Option<crate::upstream_failure::Failure>) {
+        let (usage, error, _) = self.finish_parts();
+        (usage, error.and_then(|value| crate::upstream_failure::observe_value(200, &value, model)))
+    }
+
+    pub(crate) fn finish_subscription(self) -> (
+        Option<SupplierUpstreamUsage>, Option<serde_json::Map<String, serde_json::Value>>, bool,
     ) {
-        if !self.line.is_empty() {
-            let line = std::mem::take(&mut self.line);
-            absorb_upstream_usage_event_line(&mut self.usage, &mut self.multiline_data, &line);
-        }
-        absorb_upstream_usage_event_line(&mut self.usage, &mut self.multiline_data, b"");
-        let failure = self
-            .usage
-            .terminal_error
-            .as_ref()
-            .and_then(|value| crate::upstream_failure::observe_value(200, value, model));
-        (self.usage.observed().then_some(self.usage), failure)
+        let (usage, error, terminal_seen) = self.finish_parts();
+        let payload = error.and_then(|value| {
+            let failure = crate::upstream_failure::observe_value(200, &value, None)?;
+            Some(subscription_http_response_payload(
+                failure.effective_status(), "text/event-stream", value.to_string(),
+            ))
+        });
+        (usage, payload, terminal_seen)
     }
 }
 
@@ -1091,53 +1386,6 @@ mod fast_mode_tests {
     }
 }
 
-fn absorb_upstream_usage_event_line(
-    usage: &mut SupplierUpstreamUsage,
-    pending: &mut Vec<u8>,
-    line: &[u8],
-) {
-    let line = trim_ascii(line);
-    if line.len() > MAX_UPSTREAM_USAGE_LINE_BYTES {
-        pending.clear();
-        return;
-    }
-    if line.is_empty() {
-        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(pending) {
-            usage.absorb_json(&value);
-        }
-        pending.clear();
-    } else if let Some(data) = line.strip_prefix(b"data:") {
-        let data = trim_ascii(data);
-        if pending.is_empty() {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) {
-                usage.absorb_json(&value);
-                return;
-            }
-        }
-        if pending.len() + data.len() < MAX_UPSTREAM_USAGE_LINE_BYTES {
-            pending.extend_from_slice(data);
-            pending.push(b'\n');
-        } else {
-            pending.clear();
-        }
-    } else {
-        absorb_upstream_usage_line(usage, line);
-    }
-}
-
-fn absorb_upstream_usage_line(usage: &mut SupplierUpstreamUsage, line: &[u8]) {
-    let mut line = trim_ascii(line);
-    if let Some(value) = line.strip_prefix(b"data:") {
-        line = trim_ascii(value);
-    }
-    if line.is_empty() || line.len() > MAX_UPSTREAM_USAGE_LINE_BYTES || line[0] != b'{' {
-        return;
-    }
-    if let Ok(value) = serde_json::from_slice(line) {
-        usage.absorb_json(&value);
-    }
-}
-
 fn trim_ascii(mut value: &[u8]) -> &[u8] {
     while value.first().is_some_and(u8::is_ascii_whitespace) {
         value = &value[1..];
@@ -1151,6 +1399,24 @@ fn trim_ascii(mut value: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod upstream_usage_tests {
     use super::*;
+
+    #[test]
+    fn gemini_json_stream_uses_the_same_cumulative_counters_as_sse() {
+        let chunks = serde_json::json!([
+            {"candidates":[{"content":{"parts":[{"text":"a"}]}}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":1}},
+            {"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3,"thoughtsTokenCount":2,"totalTokenCount":12}}
+        ]);
+        let json_usage =
+            upstream_usage_from_body("gemini_native", &serde_json::to_vec(&chunks).unwrap())
+                .unwrap();
+        let mut sse_usage = SupplierUpstreamUsage::new("gemini_native");
+        for chunk in chunks.as_array().unwrap() {
+            sse_usage.absorb_json(chunk);
+        }
+        assert_eq!(json_usage, sse_usage);
+        assert_eq!(json_usage.input_tokens, Some(7));
+        assert!(upstream_usage_from_body("gemini_native", br#"[{"candidates":[]}]"#).is_none());
+    }
 
     #[test]
     fn openai_cache_write_lifetimes_preserve_aggregate_for_older_servers() {
@@ -1224,7 +1490,8 @@ mod upstream_usage_tests {
 
     #[test]
     fn multiline_terminal_error_preserves_usage_and_reports_semantic_failure() {
-        let raw = b"data: {\"usage\":{\"prompt_tokens\":17,\"completion_tokens\":3}}\r\n\r\ndata: {\"error\":\r\ndata: {\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}\r\n\r\n";
+        // The provider omits the blank separator after the first complete event.
+        let raw = b"data: {\"usage\":{\"prompt_tokens\":17,\"completion_tokens\":3}}\r\ndata: {\"error\":\r\ndata: {\"code\":\"rate_limit_exceeded\",\"message\":\"slow down\"}}\r\n\r\n";
         let mut accumulator = SupplierUpstreamUsageAccumulator::new("openai_chat");
         for chunk in raw.chunks(3) {
             accumulator.push(chunk);
@@ -1460,6 +1727,84 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
     }
 
     #[test]
+    fn long_subscription_keeps_first_failure_and_only_the_current_event() {
+        let mut stream = SupplierUpstreamUsageAccumulator::new("openai_responses");
+        let error = b"data: {\"type\":\"error\",\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"busy\"}}\r\n\r\n";
+        for byte in error.chunks(1) {
+            stream.push(byte);
+        }
+        let delta = format!("data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{}\"}}\n\n", "x".repeat(4096));
+        for _ in 0..1024 {
+            stream.push(delta.as_bytes());
+        }
+        let event = stream.event.as_ref().unwrap();
+        assert_eq!(event.len(), 0);
+        assert!(event.memory_capacity() <= 2 * delta.len());
+        stream.push(b"data: {\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\"}}\n\ndata: {\"response\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":0}}}");
+        let (usage, error, terminal) = stream.finish_subscription();
+        let usage = usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (Some(11), Some(0)));
+        assert_eq!(error.unwrap()["error_kind"], "provider_overload");
+        assert!(!terminal);
+    }
+
+    #[test]
+    fn large_terminal_event_spools_output_and_reads_only_provider_usage() {
+        let mut stream = SupplierUpstreamUsageAccumulator::new("openai_responses");
+        stream.push(br#"data: {"type":"response.completed","response":{"output":["#);
+        let item = br#"{"usage":{"input_tokens":999999,"output_tokens":444},"text":"ignore"}, "#;
+        for _ in 0..(SUPPLIER_MESSAGE_MEMORY_BYTES / item.len() + 1) {
+            stream.push(item);
+        }
+        assert!(matches!(stream.event.as_ref().unwrap().storage, tempfile::SpooledData::OnDisk(_)));
+        stream.push(br#"{}],"usage":{"input_tokens":11,"output_tokens":0,"input_tokens_details":{"cached_tokens":7}}}}"#);
+        let (usage, error, terminal) = stream.finish_subscription();
+        let usage = usage.unwrap();
+        assert!(terminal && error.is_none());
+        assert_eq!((usage.input_tokens, usage.output_tokens, usage.cache_read_tokens), (Some(11), Some(0), Some(7)));
+    }
+
+    #[test]
+    fn large_failed_event_keeps_the_provider_error_and_the_following_usage_line() {
+        let filler = "x".repeat(SUPPLIER_MESSAGE_MEMORY_BYTES + 1);
+        for (protocol, failed) in [
+            ("openai_responses", serde_json::json!({"type":"response.failed","response":{
+                "output":[{"text":&filler}],"error":{"code":"rate_limit_exceeded","message":"fixture quota"}
+            }})),
+            ("openai_chat", serde_json::json!({"choices":[{"delta":{"content":&filler}},{
+                "finish_reason":"error","error":{"code":"rate_limit_exceeded","message":"fixture quota"}
+            }]})),
+        ] {
+            let mut stream = SupplierUpstreamUsageAccumulator::new(protocol);
+            let event = format!("data: {failed}\ndata: {{\"usage\":{{\"input_tokens\":19,\"prompt_tokens\":19}}}}\n\n");
+            for chunk in event.as_bytes().chunks(8191) {
+                stream.push(chunk);
+            }
+            let (usage, error, seen) = stream.finish_subscription();
+            assert_eq!(usage.unwrap().input_tokens, Some(19));
+            assert_eq!(seen, protocol == "openai_responses");
+            let error = error.unwrap();
+            assert_eq!(error["error_kind"], "rate_limited");
+            assert!(serde_json::to_vec(&error).unwrap().len() < 4096);
+        }
+    }
+
+    #[test]
+    fn irregular_optional_fields_do_not_hide_large_receipts() {
+        for size in [MAX_UPSTREAM_USAGE_LINE_BYTES + 1, SUPPLIER_MESSAGE_MEMORY_BYTES + 1] {
+            let event = serde_json::json!({"type":"response.completed", "choices":null,
+                "body":{"error":"plain provider detail"}, "status_details":[], "error":false,
+                "message":"x".repeat(size), "response":{"usage":{"input_tokens":27,"output_tokens":3}}});
+            let mut stream = SupplierUpstreamUsageAccumulator::new("openai_responses");
+            for part in format!("data: {event}\n\n").as_bytes().chunks(8191) { stream.push(part); }
+            let (usage, error, terminal) = stream.finish_subscription();
+            assert!(terminal && error.is_none());
+            let usage = usage.unwrap();
+            assert_eq!((usage.input_tokens, usage.output_tokens), (Some(27), Some(3)));
+        }
+    }
+
+    #[test]
     fn fragmented_long_event_keeps_terminal_usage_without_final_newline() {
         let body = format!(
             "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\r\n\r\ndata: {{\"usage\":{{\"prompt_tokens\":20,\"completion_tokens\":3,\"prompt_tokens_details\":{{\"cached_tokens\":8,\"cache_write_tokens\":4}}}}}}",
@@ -1685,6 +2030,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"outpu
     #[tokio::test]
     #[ignore = "defaults to a bounded live request budget; an explicit env override permits at most four"]
     async fn live_cache_usage_bounded_request_budget() -> Result<()> {
+        super::require_manual_cache_probe()?;
         let Some(provider) = std::env::var("CONST_API_LIVE_CACHE_PROVIDER")
             .ok()
             .map(|value| value.trim().to_ascii_lowercase())

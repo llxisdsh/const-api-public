@@ -88,10 +88,9 @@ pub(crate) fn build_codex_model_catalog(
                 models.iter().find(|entry| {
                     entry.get("slug").and_then(serde_json::Value::as_str) == Some(id.as_str())
                 })
-            })
-            .filter(|entry| codex_cached_model_complete(entry));
+            });
         let mut entry = generic_codex_catalog_model(model);
-        if let Some(native) = native.and_then(serde_json::Value::as_object) {
+        if let Some(native) = native.filter(|entry| codex_cached_model_complete(entry)).and_then(serde_json::Value::as_object) {
             // Keep newer native metadata while supplying the fields required
             // by older Codex catalog readers (which ignore newer fields).
             if let Some(object) = entry.as_object_mut() {
@@ -123,27 +122,9 @@ pub(crate) fn build_codex_model_catalog(
         entry["display_name"] = serde_json::json!(id);
         entry["visibility"] = serde_json::json!("list");
         entry["supported_in_api"] = serde_json::json!(true);
-        // Native Codex defaults may be smaller than a model's maximum. Keep
-        // that headroom; a smaller detected route capacity always wins.
-        if let Some(limit) = model.maximum_context_tokens().filter(|limit| *limit > 0) {
-            for key in ["context_window", "max_context_window"] {
-                let limit = if key == "max_context_window" && model.max_context_tokens.is_some() {
-                    // An observed route ceiling supersedes a stale bundled
-                    // maximum; the native default below remains unchanged.
-                    limit
-                } else {
-                    let limit = model
-                        .context_tokens
-                        .map_or(limit, |default| default.min(limit));
-                    entry
-                        .get(key)
-                        .and_then(serde_json::Value::as_u64)
-                        .filter(|current| *current > 0)
-                        .map_or(limit, |current| current.min(limit))
-                };
-                entry[key] = serde_json::json!(limit.min(CODEX_MAX_CATALOG_CONTEXT));
-            }
-        }
+        let (default, maximum) = codex_catalog_windows(model, native);
+        entry["context_window"] = default.into();
+        entry["max_context_window"] = maximum.into();
         priorities.insert(id.clone(), model.display_priority);
         entries.insert(id, entry);
     }
@@ -186,6 +167,33 @@ fn codex_cached_model_complete(entry: &serde_json::Value) -> bool {
                 .is_some_and(serde_json::Value::is_string))
 }
 
+fn codex_catalog_windows(
+    model: &ToolModelInfo,
+    native: Option<&serde_json::Value>,
+) -> (u64, u64) {
+    let native_window = |field: &str| native?.get(field)?.as_u64().filter(|n| *n > 0);
+    let native_default = native_window("context_window");
+    // The native default controls ordinary compaction. The ceiling clamps a
+    // user's explicit TOML override and therefore follows the usable route.
+    let route = model.history_window_tokens();
+    let maximum = route
+        .or_else(|| native_window("max_context_window"))
+        .or(native_default)
+        .unwrap_or(32_768)
+        .min(CODEX_MAX_CATALOG_CONTEXT);
+    let default = native_default.or_else(|| {
+        // A new installation may not yet have an official Codex cache.
+        // Use the signed OpenAI model default, independent of other suppliers'
+        // smaller default budgets. Third-party models keep their own route size.
+        if route.is_some() && model.catalog_vendor == "openai" {
+            crate::tool_model_metadata::catalog_model_token_limits(&model.id).context_tokens
+        } else {
+            None
+        }
+    });
+    (default.unwrap_or(maximum).min(maximum), maximum)
+}
+
 fn generic_codex_catalog_model(model: &ToolModelInfo) -> serde_json::Value {
     let efforts = model
         .reasoning_efforts
@@ -203,23 +211,6 @@ fn generic_codex_catalog_model(model: &ToolModelInfo) -> serde_json::Value {
         .find(|effort| effort["effort"] == "medium")
         .or_else(|| efforts.first())
         .map(|effort| effort["effort"].clone());
-    // Unknown route capacity must not turn into Codex's large OpenAI fallback.
-    let context = model
-        .maximum_context_tokens()
-        .filter(|limit| *limit > 0)
-        .unwrap_or(32_768)
-        .min(CODEX_MAX_CATALOG_CONTEXT);
-    let default_context = model
-        .context_tokens
-        .map_or(context, |default| default.min(context));
-    let compact = (default_context - default_context / 10).min(
-        default_context.saturating_sub(
-            model
-                .output_tokens
-                .unwrap_or(4_096)
-                .min(default_context / 2),
-        ),
-    );
     let instructions = "You are a coding assistant working in the user's workspace. Follow the user's instructions and repository guidance. Inspect relevant files before editing, preserve unrelated changes, use the available tools to complete the task, and verify your work. Report results and any remaining limitations clearly.";
     serde_json::json!({
         "slug": model.id,
@@ -244,10 +235,6 @@ fn generic_codex_catalog_model(model: &ToolModelInfo) -> serde_json::Value {
         "default_verbosity": null,
         "apply_patch_tool_type": null,
         "truncation_policy": {"mode": "tokens", "limit": 10_000},
-        "context_window": default_context,
-        "max_context_window": context,
-        "auto_compact_token_limit": compact,
-        "effective_context_window_percent": 95,
         "experimental_supported_tools": [],
         "input_modalities": if model.input_modalities.iter().any(|modality| modality == "image") {
             vec!["text", "image"]

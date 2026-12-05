@@ -1,5 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBuildCommand": "bash scripts/check-macos-sdk.sh && npm run build:renderer"
+  },
   "app": {
     "windows": [
       {

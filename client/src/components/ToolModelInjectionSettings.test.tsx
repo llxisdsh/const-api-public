@@ -133,10 +133,10 @@ describe("tool model injection settings", () => {
   });
 
   it("keeps a load failure distinct from an empty list and can refresh without losing additions", async () => {
-    vi.mocked(invoke).mockRejectedValueOnce(new Error("offline"));
+    vi.mocked(invoke).mockRejectedValueOnce("TOOL_MODEL_RECOMMENDATIONS_UNAVAILABLE");
     render(<Settings settings={{ all_models: false, extra_models: ["mine"] }} onSave={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "推荐模型" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+    expect(await screen.findByRole("alert")).toHaveTextContent("暂时无法读取后台推荐规则");
     expect(screen.queryByText("暂无推荐规则，可在下方追加。")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     await screen.findByText("gpt-*");

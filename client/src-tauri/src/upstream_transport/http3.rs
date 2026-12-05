@@ -181,9 +181,10 @@ impl AdaptiveUpstreamTransport {
                     );
                     return execute_observed(&client, request).await;
                 }
-                Err(UpstreamTransportError::AmbiguousRequest(
-                    error.without_url(),
-                ))
+                Err(UpstreamTransportError::AmbiguousRequest {
+                    error: error.without_url(),
+                    encoded_request_bytes: super::buffered_request_body_bytes(&request),
+                })
             }
         }
     }

@@ -192,23 +192,16 @@ impl ReasoningEffort {
         }
     }
 
-    pub(crate) const fn gemini_level(self) -> Option<&'static str> {
+    pub(crate) const fn gemini_level(self, supports_xhigh: bool) -> Option<&'static str> {
         match self {
             Self::None => None,
             Self::Minimal => Some("MINIMAL"),
             Self::Low => Some("LOW"),
             Self::Medium => Some("MEDIUM"),
-            Self::High | Self::XHigh | Self::Max | Self::Ultra => Some("HIGH"),
-        }
-    }
-
-    /// Coarse tier used only when a provider publishes low/medium/high model
-    /// routes instead of accepting the full request-time effort vocabulary.
-    pub(crate) const fn route_tier(self) -> &'static str {
-        match self {
-            Self::None | Self::Minimal | Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High | Self::XHigh | Self::Max | Self::Ultra => "high",
+            Self::High => Some("HIGH"),
+            Self::XHigh | Self::Max | Self::Ultra => {
+                Some(if supports_xhigh { "XHIGH" } else { "HIGH" })
+            }
         }
     }
 }

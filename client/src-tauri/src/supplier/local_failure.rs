@@ -332,6 +332,8 @@ pub(crate) fn record_execution_error(channel: &ChannelConfig, model: &str, error
         value.cause_codes.clear();
         value.chain_fingerprint.clear();
         value.os_error = None;
+        value.http2_peer_reset_code = None;
+        value.encoded_request_bytes = None;
         value.chain_depth = 0;
     }
     let mut payload = serde_json::Map::new();

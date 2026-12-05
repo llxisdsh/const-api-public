@@ -3,21 +3,21 @@
     "name": "CONST API"
   },
   "cursor": {
-    "login": "Sign in to Cursor",
+    "login": "Sign in to Grok Build",
     "starting": "Creating sign-in link…",
-    "hint": "Sign in with your Cursor account. Authorization does not run models or purchase a plan. Available models and usage depend on this account's subscription.",
+    "hint": "Sign in to Grok Build (formerly Cursor) to see the models available to your account. The sign-in page may still say Cursor.",
     "code": "Sign-in code:",
-    "openLogin": "Open Cursor sign-in",
+    "openLogin": "Open sign-in page",
     "waiting": "Confirm in your browser. Authorization will return here automatically.",
     "retrying": "Connection unavailable or rate limited. Waiting to retry; you can cancel anytime.",
     "success": "Authorized. Click Save to import the account. Model tests consume upstream quota.",
     "errors": {
-      "network": "Could not connect to Cursor. Check your network and retry.",
-      "invalid_response": "Cursor returned unrecognized authorization details. No credentials were imported.",
-      "denied": "Cursor authorization was denied. You can start again.",
+      "network": "Could not connect to Grok Build. Check your network and retry.",
+      "invalid_response": "Grok Build returned unrecognized authorization details.",
+      "denied": "Grok Build authorization was denied. You can start again.",
       "expired": "The sign-in link expired. Start sign-in again.",
       "slow_down": "Too many sign-in attempts. Wait a few minutes and try again.",
-      "upstream_error": "Cursor authorization failed. Try again later."
+      "upstream_error": "Grok Build authorization failed. Try again later."
     }
   },
   "copilot": {
@@ -174,21 +174,22 @@
     "action": "Available models",
     "directory": {
       "filter": "Filter by model task",
-      "modalities": "Model inputs and outputs",
       "search": "Search model IDs",
       "all": "All tasks",
-      "generate": "Generate images",
+      "generate": "Text to image",
       "edit": "Edit images",
-      "video": "Generate video",
+      "video": "Generate or process video",
       "speech": "Text to speech",
       "local": "Local channels",
       "platform": "Platform channels",
       "listed": "Listed",
-      "imageInput": "Accepts images",
-      "imageOutput": "Outputs images",
-      "videoOutput": "Outputs video",
-      "audioOutput": "Outputs audio",
-      "operations": "Callable endpoints",
+      "declaredOutputs": "Catalog output types",
+      "output": {
+        "image": "Image",
+        "video": "Video",
+        "audio": "Audio"
+      },
+      "noMediaTask": "No media generation task is confirmed for these channels.",
       "music": "Generate music",
       "error": "Could not read the model directory. Check that local access is running, then refresh."
     },
@@ -209,7 +210,7 @@
     "viewAria": "Model directory and pricing views",
     "searchAria": "Search models or supplier channels",
     "searchPlaceholder": "Search models or supplier channels",
-    "catalogHint": "Filter by task. Prices and ratios are platform estimates for each model. Expand a model for billing details.",
+    "catalogHint": "Filter by task. Expand a model to see its output types and billing details. Prices and ratios are platform estimates.",
     "indicativePriceHint": "Estimated from available channels in the current priority tier, their service performance, and quotes. Lower prices are favored within that tier. Updates are checked only while viewing this page; this is not a fixed quote.",
     "modelSortHint": "Click to cycle: platform default → name ascending → name descending. Default order uses tool model priorities without hiding price entries.",
     "offersHint": "Compare available models, quote ratios, and price advantage by channel. Expand for each model's quote status and reference ratio.",
@@ -256,8 +257,8 @@
     "showMore": "Show {{count}} more",
     "noMatches": "No matching results",
     "noOffers": "No supplier channels are currently quoting on the platform",
-    "expandModel": "Expand billing details for {{model}}",
-    "collapseModel": "Collapse billing details for {{model}}",
+    "expandModel": "Show details for {{model}}",
+    "collapseModel": "Hide details for {{model}}",
     "expandChannel": "Expand supplier offers for {{channel}}",
     "collapseChannel": "Collapse supplier offers for {{channel}}",
     "offerSupplier": "Supplier channel",
@@ -321,9 +322,15 @@
       "tool_video_input_tokens": "Tool video input",
       "tool_document_input_tokens": "Tool document input",
       "input_characters": "Input characters",
+      "input_han_weighted_characters": "Input characters (Han characters count twice)",
+      "input_utf8_bytes": "Text input bytes",
       "output_characters": "Output characters",
       "image_input_unit": "Image input",
       "image_output_unit": "Image output",
+      "image_input_pixels": "Input image pixels",
+      "image_output_pixels": "Output image pixels",
+      "image_receipt_usd": "Upstream image charge",
+      "video_pixel_seconds": "Video size × duration",
       "audio_input_second": "Audio input",
       "audio_output_second": "Audio output",
       "video_input_second": "Video input",
@@ -334,14 +341,20 @@
       "per_1m_tokens": "per 1M tokens",
       "per_1k_queries": "per 1K queries",
       "per_request": "per request",
+      "per_track": "per track",
       "per_minute": "per minute",
       "per_second": "per second",
       "per_image": "per image",
+      "per_usd": "per USD of upstream cost",
       "per_page": "per page",
       "per_1m_token_hours": "per 1M token-hours",
-      "per_1m_characters": "per 1M characters"
+      "per_1m_characters": "per 1M characters",
+      "per_1m_bytes": "per 1M UTF-8 bytes",
+      "per_1m_pixels": "per megapixel",
+      "per_1m_pixel_seconds": "per megapixel-second"
     },
     "qualifiers": {
+      "completed_music_track": "Completed music track",
       "5m": "5 minutes",
       "1h": "1 hour"
     },
@@ -517,6 +530,11 @@
     "allowLan": "Allow LAN access",
     "allowLanHint": "When enabled, other devices on the same local network can connect using this computer's IP address, current port, and API key.",
     "preferLocal": "Prefer local supply",
+    "devRequestRoute": "Test request route (Dev)",
+    "devRouteAuto": "Use normal routing",
+    "devRoutePlatform": "Platform only",
+    "devRouteLocal": "Local only",
+    "devRouteHint": "New requests use only the selected source. Reconnect tools with an existing connection to test the new route.",
     "preferLocalHint": "When signed in, enabling this option uses local model channels first and the Model Marketplace only when no local channel is available. When signed out or the platform is unavailable, only local model channels are used, whether this option is on or off.",
     "dataRedaction": "Data redaction",
     "dataRedactionHint": "Mask recognized access keys, PEM private keys and explicitly labelled contact email addresses before sending text upstream. Attachments are excluded.",
@@ -588,10 +606,16 @@
       "mainAria": "Choose the Claude Code main model",
       "roles": "Role models",
       "unavailableModel": "{{model}} (currently unavailable)",
+      "mappingTitle": "Model mapping",
+      "noMapping": "No mapping",
+      "desktopMainAria": "Choose the Claude Desktop main model",
+      "mappingHint": "After you reconfigure, the main model appears first in Desktop. Roles can use the same model. Choose “No mapping” to keep a role’s original entry.",
       "roleAria": "Choose the {{role}} model",
       "loading": "Loading currently available models…",
+      "unconfirmed": "The full model list could not be checked. Your selections are unchanged.",
+      "repairMapping": "This version cannot read the saved model mapping. Choose your models and reconfigure, or leave all roles empty to clear the old mapping.",
       "empty": "No available models were found.",
-      "compatibilityHint": "If a selected model is unavailable, the Use page's Compatible model fallback setting applies."
+      "settingsHint": "After you reconfigure, new Claude Code sessions use these settings even when started directly from a terminal. Unspecified roles keep their existing settings."
     },
     "guide": {
       "rootTitle": "Local entry",
@@ -769,6 +793,7 @@
       "checkedAt": "Checked at",
       "testModel": "Tested model",
       "attempts": "Requests: {{count}}",
+      "attemptsUnrecorded": "Request count not recorded",
       "testCurrentModel": "Test",
       "testPrompt": "Test prompt",
       "testing": "Testing…",
@@ -803,10 +828,7 @@
     "localPriority": "Priority",
     "priority": {
       "dragChannel": "Priority {{priority}} for {{channel}}; drag to adjust",
-      "keyboardHint": "Preview with arrow keys; Enter to save, Esc to cancel",
-      "dragSaved": "Priority saved",
-      "dragFailed": "Could not save; previous priorities kept",
-      "undo": "Undo"
+      "keyboardHint": "Preview with arrow keys; Enter to save, Esc to cancel"
     },
     "switch": "Switch",
     "model": "Model",
@@ -836,7 +858,7 @@
     "latencyHint": "Full response time of the last successful model test, including generation; not network latency.",
     "latencyMeasuredAt": "Tested at: {{time}}",
     "latencyUnmeasuredHint": "No successful model test recorded. Run a channel test to measure response time.",
-    "activeRequests": "Active requests",
+    "activeRequests": "Active",
     "protocolLatency": "Protocol / test time",
     "safety": "Safety",
     "quota": "Quota",
@@ -850,7 +872,22 @@
     "lanSharing": "LAN sharing",
     "lanSharingHint": "Connect to a model shared by another device on your LAN. It is available only on this device and cannot be listed on the Model Marketplace.",
     "oauthLocalHint": "Authorization files remain on this device. A supply channel is created automatically when the flow completes.",
+    "agySetup": {
+      "requirement": "This channel uses Antigravity CLI (agy 1.5.19 or later) on this computer to sign in, list models, read quota, and send model requests.",
+      "checking": "Checking the local agy version and ACP sign-in support…",
+      "ready": "Found agy {{version}} with ACP sign-in support.",
+      "recheck": "Check agy again",
+      "manualCheck": "Run agy --version and agy acp --help in a terminal. Restart the updated CONST API client to enable the automatic check here.",
+      "installGuide": "Official CLI installation guide",
+      "browserFallback": "The browser could not open automatically. Copy the authorization link above, open it in a browser, and paste the Google authorization code here.",
+      "jsonHint": "Paste the credential JSON for this Antigravity account. The channel uses the local agy CLI to list models and send requests after import."
+    },
     "oauthSteps": {
+      "agyCreateHint": "Choose Generate authorization link to start Google sign-in with the local agy CLI.",
+      "agyBrowserHint": "Sign in to this channel’s Google account and copy the authorization code shown on the page.",
+      "agyCode": "Google authorization code",
+      "agyImportTitle": "Paste the code and import",
+      "agyImportHint": "Paste the code to let the local agy CLI finish signing in.",
       "createTitle": "Create authorization link",
       "createHint": "Create a one-time link for the selected subscription.",
       "browserTitle": "Authorize in a browser",
@@ -877,6 +914,9 @@
     "defaultModel": "Test model",
     "modelCount": "Model count",
     "modelPool": {
+      "workspaceMedia": "OpenDesign workspace media catalog",
+      "workspaceMediaHint": "These models are listed by the workspace for this Cloud API key. See Use → Available models for operations you can run through CONST.",
+      "workspaceMediaEmpty": "This workspace currently lists no media models.",
       "localTitle": "Model list",
       "supplyModels": "Supplied models",
       "countLabel": "Listed / total models",
@@ -904,7 +944,6 @@
     "refreshChannel": "Refresh channel information",
     "localChannelReady": "Channel enabled for local use.",
     "shareToMarket": "Share to model market",
-    "shareWhenEnabled": "Share to the model market when enabled",
     "stopMarketSharing": "Stop sharing",
     "sharingRequested": "Sharing enabled. Listings appear when the platform confirms them.",
     "sharingStopped": "Market sharing stopped. The channel is still available locally.",
@@ -943,13 +982,13 @@
       "subscriptionTransports": {
         "openai": "Codex Responses · SSE / WebSocket",
         "claude": "Anthropic Messages · HTTP / SSE",
-        "antigravity": "Antigravity generateContent · HTTP / SSE",
+        "antigravity": "Antigravity CLI (agy) · ACP",
         "grok": "Grok Responses · HTTP / SSE",
         "kiro": "Kiro GenerateAssistantResponse · AWS EventStream",
-        "cursor": "Cursor AgentService · Connect / HTTP2"
+        "cursor": "Grok Build AgentService · Connect / HTTP2"
       }
     },
-    "defaultModelHint": "Choose a lower-cost model and save it for routine testing. Full checks test models by group; supplied models are shown in the list above.",
+    "defaultModelHint": "Test uses the selected model. Full checks prefer the lowest quoted cost in each group. Without a quote, they start at the lowest compatibility tier and work backward through its models.",
     "bedrockModelHint": "Prefer an OpenAI-compatible model name from bedrock-mantle. Actual capabilities follow online validation.",
     "priceRatioHintDetailed": "Applies to all models supplied by this channel, using each model's own platform reference price. 0 is free, 0.1 is 10% of the reference price, 1 is the reference price, and the maximum is {{max}}. Lower quotes are more likely to trade within the same channel priority tier.",
     "testRunning": "Testing",
@@ -1014,6 +1053,11 @@
       "rpmConfigured": "Limit this only when the upstream enforces a per-minute quota; 0 adds no extra limit.",
       "subscriptionPlatform": "Subscription platform",
       "claudeFast": "Allow Claude Fast",
+      "subscriptionConnection": "Subscription connection",
+      "antigravityAgy": "Connect through local agy",
+      "antigravityAgyHint": "This channel uses the local Antigravity CLI. agy always keeps its own system instructions.",
+      "agyForwardSystem": "Send caller system instructions to agy",
+      "agyForwardSystemHint": "Off by default. After you enable and save this setting, agy receives the calling tool’s system instructions as text at the start of the conversation. They count toward the model’s context window.",
       "claudeFastHint": "Off by default: Fast requests run at standard speed. When enabled, Fast is attempted only when requested and uses Claude extra-usage credits, not included subscription usage. This does not enable upstream paid overages. Billing uses the actual upstream tier.",
       "legacyGemini": "Legacy Gemini Code Assist",
       "credentialReference": "Credential file",
@@ -1180,6 +1224,7 @@
     },
     "overview": {
       "aria": "Account overview",
+      "identityPending": "Account details pending",
       "loading": "Loading account overview",
       "unavailable": "Account overview is temporarily unavailable",
       "emptyBalance": "No account balance",
@@ -1791,14 +1836,6 @@
       "catalogSequence": "Catalog sequence: {{sequence}}"
     },
     "subscription": {
-      "openai": "OpenAI account subscription",
-      "antigravity": "Antigravity account subscription",
-      "claude": "Claude account subscription",
-      "grok": "Grok account subscription",
-      "kiro": "Kiro account subscription",
-      "cursor": "Cursor account subscription",
-      "opendesign": "OpenDesign Account Subscription",
-      "opencode": "OpenCode Console subscription",
       "connect": "Connect {{provider}}"
     },
     "capability": {
@@ -1940,6 +1977,14 @@
     }
   },
   "callLogs": {
+    "channelSelection": {
+      "higherPrice": "Used a higher-priced channel while the previous one was temporarily unavailable",
+      "marketRedraw": "A lower offer was available. The market selected a channel using current prices and availability.",
+      "temporary": "Used another channel while the previous one was temporarily unavailable",
+      "sharedCache": "Switched to another channel in the same cache domain",
+      "unavailable": "Selected another channel because the previous one was no longer eligible",
+      "lowerPrice": "Switched to a lower-priced channel"
+    },
     "detailsCompactedHint": "Detailed diagnostics for this record have expired. The result, tokens, cache counts, and amounts are retained.",
     "retainedSummaryHint": "Totals include retained cumulative data, not just the records below. Missing earlier history is not included.",
     "recentRecordsHint": "Only the most recently fetched call records are shown, not the full history.",
@@ -1947,6 +1992,8 @@
     "usageTitle": "My Usage Log",
     "usageSubtitle": "Only recent platform calls and routing results are recorded; calls through local model channels are excluded.",
     "supplyTitle": "My Channel Logs",
+    "records": "Call records",
+    "otherDeviceChannel": "Channel on another device",
     "supplySubtitle": "Recent upstream requests executed by this device's model channels",
     "autoRefresh": "Auto-refresh",
     "autoRefreshFailed": "Auto-refresh failed",
@@ -1966,7 +2013,8 @@
       "tokens": "Tokens",
       "cacheRead": "Cache read",
       "cacheRate": "Cache rate",
-      "cacheRateHint": "Provider-reported cache-read tokens divided by cacheable input tokens; routing simulations are not used"
+      "cacheRateHint": "Provider-reported cache-read tokens divided by cacheable input tokens; routing simulations are not used",
+      "localCacheRateHint": "Weighted by input tokens across requests with both a reported cache-read count and an input count. A dash means the rate is unavailable."
     },
     "fields": {
       "time": "Time",
@@ -1976,6 +2024,7 @@
       "inboundProtocol": "Inbound protocol",
       "upstreamProtocol": "Upstream protocol",
       "requestModel": "Requested model",
+      "channelId": "Channel ID",
       "upstreamModel": "Upstream model",
       "price": "Selected ratio / lowest ratio",
       "priceReason": "Price selection reason",
@@ -1996,9 +2045,13 @@
       "reasoningUnavailable": "Not reported by upstream",
       "cacheReadTokens": "Cache-read tokens",
       "cacheWriteTokens": "Cache-write tokens",
+      "agySession": "agy session",
+      "agySessionNew": "New",
+      "agySessionResumed": "Resumed with {{turns}} prior messages",
       "cacheRate": "Cache rate",
       "duration": "Duration",
       "priceRatio": "Executed ratio",
+      "channelSelection": "Channel selection",
       "baseAmount": "Reference cost",
       "charge": "Charge",
       "earnings": "Earnings",
@@ -2048,7 +2101,7 @@
       "description": "Anthropic’s Claude desktop app starts with natural conversation and connects local files, apps, and tools through extensions; it is a strong fit for long-form reading, writing, analysis, and everyday work in your computer’s own context."
     },
     "claude-science": {
-      "description": "Anthropic’s Claude Science is a public-beta research workbench for connecting scientific databases and compute environments, running specialist analyses, and keeping a reviewable evidence trail for work that must stand up to scrutiny."
+      "description": "Anthropic’s Claude Science is a public-beta research workbench for connecting scientific databases and compute environments, running specialist analyses, and keeping a reviewable evidence trail. Sign in with your Claude account to use it."
     },
     "gemini": {
       "description": "Google’s Gemini CLI is an open-source terminal agent that understands a codebase, writes features, debugs failures, and handles build and deployment in one conversation; it is a natural command-line choice if you already use Google’s model ecosystem."
@@ -2406,7 +2459,7 @@
       "claude": "Claude official quota",
       "grok": "Grok official quota",
       "kiro": "Kiro credit quota",
-      "cursor": "Cursor official quota",
+      "cursor": "Grok Build official quota",
       "gemini": "Gemini official quota",
       "official": "Official quota",
       "upstream": "Upstream quota"
@@ -2536,6 +2589,7 @@
     "progress": {
       "creatingLink": "Creating an authorization link",
       "exchanging": "Exchanging the authorization callback",
+      "agyExchanging": "Verifying the Google authorization code with agy",
       "rechecking": "Rechecking the imported subscription",
       "validating": "Validating the subscription channel",
       "savingAndValidating": "Saving and validating the subscription"
@@ -2544,12 +2598,10 @@
     "manualCallbackRequired": "The local callback port is unavailable. After signing in, copy the full address-bar URL and paste it below to continue, even if the browser cannot open the page.",
     "createLinkFirst": "Create an authorization link first.",
     "pasteCallback": "Paste the authorization callback URL.",
+    "agyPasteCode": "Paste the code shown on the Google authorization page.",
     "clipboardReadFallback": "The clipboard could not be read. Continue by pasting manually.",
     "clipboardEmptyFallback": "No callback address was found in the clipboard. Continue by pasting manually.",
     "pasteTokenJson": "Paste the token JSON.",
-    "timeout": "Subscription validation timed out.",
-    "timeoutCallbackHint": "Validation is taking longer than expected. The imported channel is retained disabled; retry from its details.",
-    "timeoutJsonHint": "Validation is taking longer than expected. The imported channel is retained disabled; retry from its details.",
     "incomplete": "The subscription import did not complete: {{error}}",
     "openedExisting": "Opened the existing matching channel.",
     "emptyActivatedCatalog": "The subscription returned no available models.",
@@ -2558,7 +2610,7 @@
     "validationFailedTitle": "{{channel}} could not be enabled",
     "validationFailedRetained": "The channel was saved disabled so you can retry validation: {{error}}",
     "saveFailed": "Could not save the subscription channel: {{error}}",
-    "retainedDisabled": "The subscription channel was retained disabled: {{error}}"
+    "savedForRetry": "The subscription channel was saved. You can retry verification. {{error}}"
   },
   "debugConsole": {
     "title": "Debug Console",
@@ -2729,35 +2781,35 @@
       "detectAndAdd": "Validate and add"
     },
     "openai_subscription": {
-      "title": "OpenAI account subscription",
+      "title": "OpenAI Account Subscription",
       "description": "Connect a ChatGPT account and use its subscription quota"
     },
     "claude_subscription": {
-      "title": "Claude account subscription",
+      "title": "Claude Account Subscription",
       "description": "Connect a Claude account and use its subscription quota"
     },
     "gemini_subscription": {
-      "title": "Antigravity account subscription",
+      "title": "Antigravity Account Subscription",
       "description": "Connect Antigravity and use Google AI Pro or Ultra subscription quota"
     },
     "grok_subscription": {
-      "title": "Grok account subscription",
-      "description": "Connect an individual Grok or SuperGrok account and use its subscription quota"
+      "title": "Grok Account Subscription",
+      "description": "Connect through Grok CLI. On a unified plan, the same seat shares its weekly first-party allowance with Grok Build."
     },
     "cursor_subscription": {
-      "title": "Cursor account subscription",
-      "description": "Sign in to Cursor to use your account's models and subscription quota with external tools"
+      "title": "Grok Build Account Subscription (formerly Cursor)",
+      "description": "Connect coding models. On a unified plan, the same seat shares its weekly first-party allowance with Grok. Third-party models cost extra."
     },
     "kiro_subscription": {
-      "title": "Kiro account subscription",
+      "title": "Kiro Account Subscription",
       "description": "Sign in to Kiro with Google or GitHub; available models and credits follow your account"
     },
     "openai_api": {
-      "title": "OpenAI official API",
+      "title": "OpenAI Official API",
       "description": "Connect with an OpenAI API key"
     },
     "anthropic_api": {
-      "title": "Claude / Anthropic official API",
+      "title": "Claude / Anthropic Official API",
       "description": "Connect with an Anthropic API key"
     },
     "gemini_api": {
@@ -2765,15 +2817,15 @@
       "description": "Connect with a Google AI Studio API key"
     },
     "xai_api": {
-      "title": "xAI official API",
+      "title": "xAI Official API",
       "description": "Connect Grok models with an xAI API key"
     },
     "mistral_api": {
-      "title": "Mistral AI official API",
+      "title": "Mistral AI Official API",
       "description": "Connect with a Mistral API key"
     },
     "deepseek_api": {
-      "title": "DeepSeek official API",
+      "title": "DeepSeek Official API",
       "description": "Connect with a DeepSeek API key"
     },
     "dashscope_api": {
@@ -2789,7 +2841,7 @@
       "description": "Connect GLM models with a Zhipu API key"
     },
     "minimax_api": {
-      "title": "MiniMax official API",
+      "title": "MiniMax Official API",
       "description": "Connect with a MiniMax API key"
     },
     "stepfun_api": {
@@ -2845,7 +2897,7 @@
       "description": "Connect with a Tencent Hunyuan API key"
     },
     "openrouter": {
-      "title": "OpenRouter gateway",
+      "title": "OpenRouter Gateway",
       "description": "Supports OpenAI Responses/Chat and Anthropic Messages; advanced capabilities follow validation results"
     },
     "opencode_go": {
@@ -2857,7 +2909,7 @@
       "description": "Use your OpenCode Zen API key; official URLs and protocols are built in"
     },
     "opencode_console": {
-      "title": "OpenCode Console subscription",
+      "title": "OpenCode Console Subscription",
       "description": "Sign in to OpenCode Console and use the workspace subscription models and quota"
     },
     "kilo_gateway": {
@@ -2865,7 +2917,7 @@
       "description": "Use a Kilo API key with your balance or Kilo Pass bonus credits"
     },
     "copilot_subscription": {
-      "title": "GitHub Copilot subscription",
+      "title": "GitHub Copilot Subscription",
       "description": "Sign in to GitHub for your account's models, billed against your Copilot plan"
     },
     "cline_api": {
@@ -2913,19 +2965,19 @@
       "description": "Use a Poe API key for Anthropic's official Claude models, charged in account points"
     },
     "omniroute": {
-      "title": "OmniRoute local gateway",
+      "title": "OmniRoute Local Gateway",
       "description": "Local aggregation preset; models, costs, and availability follow OmniRoute configuration"
     },
     "ollama": {
-      "title": "Ollama local runtime",
+      "title": "Ollama Local Runtime",
       "description": "Detect 127.0.0.1:11434"
     },
     "lm_studio": {
-      "title": "LM Studio local runtime",
+      "title": "LM Studio Local Runtime",
       "description": "Detect 127.0.0.1:1234"
     },
     "vllm": {
-      "title": "vLLM local runtime",
+      "title": "vLLM Local Runtime",
       "description": "Detect 127.0.0.1:8000"
     },
     "lan_share": {
@@ -2933,7 +2985,7 @@
       "description": "Use the host's Base URL and API Key to access models they share with you"
     },
     "custom_endpoint": {
-      "title": "Custom API endpoint",
+      "title": "Custom API Endpoint",
       "description": "Use a custom API address, upstream protocol, and credential"
     }
   },
@@ -2985,6 +3037,7 @@
       "tool_model_injection_busy": "Tool configuration is in progress. Wait for it to finish before saving and syncing.",
       "tool_model_injection_incomplete": "Configuration is still incomplete after syncing. Check the tool settings and retry.",
       "tool_model_recommendations_invalid": "Recommended model rules are invalid or unsupported. Existing configuration was not changed. Update the client or check the admin rules, then retry.",
+      "tool_model_recommendations_unavailable": "Could not load the platform recommendations. Check the platform connection and try again.",
       "unauthorized": "Authentication failed. Sign in again.",
       "forbidden": "You do not have permission to perform this action.",
       "not_found": "The requested resource was not found.",

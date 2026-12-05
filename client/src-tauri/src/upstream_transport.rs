@@ -15,7 +15,12 @@ pub(crate) enum UpstreamTransportError {
     ProbeBudgetExceeded,
     Request(reqwest::Error),
     Bun(wreq::Error),
-    AmbiguousRequest(reqwest::Error),
+    AmbiguousRequest {
+        error: reqwest::Error,
+        // Size of the prepared body, after any adapter compression. No receipt is implied.
+        encoded_request_bytes: Option<u64>,
+    },
+    AmbiguousResponseBody(reqwest::Error),
 }
 
 impl UpstreamTransportError {
@@ -23,13 +28,17 @@ impl UpstreamTransportError {
         match self {
             Self::ProbeBudgetExceeded => false,
             Self::Bun(error) => error.is_timeout(),
-            Self::Request(error) | Self::AmbiguousRequest(error) => error.is_timeout(),
+            Self::Request(error)
+            | Self::AmbiguousRequest { error, .. }
+            | Self::AmbiguousResponseBody(error) => error.is_timeout(),
         }
     }
 
     pub(crate) fn is_ambiguous(&self) -> bool {
-        matches!(self, Self::AmbiguousRequest(_))
-            || matches!(self, Self::Bun(error) if !error.is_builder() && !error.is_connect())
+        matches!(
+            self,
+            Self::AmbiguousRequest { .. } | Self::AmbiguousResponseBody(_)
+        ) || matches!(self, Self::Bun(error) if !error.is_builder() && !error.is_connect())
     }
 }
 
@@ -41,7 +50,7 @@ impl fmt::Display for UpstreamTransportError {
             }
             Self::Request(error) => error.fmt(formatter),
             Self::Bun(error) => error.fmt(formatter),
-            Self::AmbiguousRequest(error) => write!(
+            Self::AmbiguousRequest { error, .. } | Self::AmbiguousResponseBody(error) => write!(
                 formatter,
                 "upstream request outcome is unknown; automatic replay was refused: {error}"
             ),
@@ -54,7 +63,9 @@ impl std::error::Error for UpstreamTransportError {
         match self {
             Self::ProbeBudgetExceeded => None,
             Self::Bun(error) => Some(error),
-            Self::Request(error) | Self::AmbiguousRequest(error) => Some(error),
+            Self::Request(error)
+            | Self::AmbiguousRequest { error, .. }
+            | Self::AmbiguousResponseBody(error) => Some(error),
         }
     }
 }
@@ -260,12 +271,16 @@ async fn execute_observed(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
     );
+    let encoded_request_bytes = buffered_request_body_bytes(&request);
     let response = client.execute(request).await.map_err(|error| {
         crate::http_client::observe_error(&error);
         // A failed POST may already have reached the upstream. Keep this
         // evidence for adapter fallback loops even without HTTP3 negotiation.
         if !safe_method && !error.is_builder() && !error.is_connect() {
-            UpstreamTransportError::AmbiguousRequest(error.without_url())
+            UpstreamTransportError::AmbiguousRequest {
+                error: error.without_url(),
+                encoded_request_bytes,
+            }
         } else {
             UpstreamTransportError::Request(error.without_url())
         }
@@ -273,6 +288,10 @@ async fn execute_observed(
     crate::http_client::observe_response(&response);
     record_http_version(response.version());
     Ok(response)
+}
+
+fn buffered_request_body_bytes(request: &reqwest::Request) -> Option<u64> {
+    request.body()?.as_bytes().map(|bytes| bytes.len() as u64)
 }
 
 pub(crate) trait UpstreamRequestBuilderExt {

@@ -242,18 +242,14 @@ pub(crate) async fn forward_cursor_subscription_request(
             && started
         {
             let message = crate::upstream_failure::safe_excerpt(&error.to_string());
+            let (status, code, provider_code) = cursor_error_details(&error);
             let bytes = renderer.push(&Event::Error(CanonicalError {
-                code: "cursor_upstream_error".into(),
+                code: code.into(),
                 message,
                 retryable: false,
-                provider_code: error
-                    .downcast_ref::<crate::cursor::ApiError>()
-                    .map(|e| e.code.clone()),
+                provider_code: provider_code.map(str::to_owned),
                 details: None,
             }))?;
-            let status = error
-                .downcast_ref::<crate::cursor::ApiError>()
-                .map_or(502, |e| e.status);
             send_subscription_stream_chunk(
                 sender,
                 id,
@@ -352,6 +348,16 @@ fn cursor_response_usage(
     Ok(usage)
 }
 
+fn cursor_error_details(error: &anyhow::Error) -> (u16, &'static str, Option<&str>) {
+    if error.is::<crate::cursor::runtime::UnsupportedOperation>() {
+        (422, "capability_mismatch", None)
+    } else if let Some(native) = error.downcast_ref::<crate::cursor::ApiError>() {
+        (native.status, "cursor_upstream_error", Some(&native.code))
+    } else {
+        (502, "cursor_upstream_error", None)
+    }
+}
+
 fn cursor_failure_payload(
     config: &SupplierConfig,
     path: &str,
@@ -361,11 +367,24 @@ fn cursor_failure_payload(
     audit: bool,
     elapsed: std::time::Duration,
 ) -> Result<serde_json::Map<String, serde_json::Value>> {
-    let native = error.downcast_ref::<crate::cursor::ApiError>();
-    let status = native.map_or(502, |e| e.status);
-    let code = native.map_or("cursor_upstream_error", |e| e.code.as_str());
+    let (status, code, provider_code) = cursor_error_details(error);
     let message = crate::upstream_failure::safe_excerpt(&error.to_string());
-    let mut payload = subscription_wire_error_response(status, code, &message);
+    let mut payload = if code == "capability_mismatch" {
+        // Cursor has already started this run. This is a local adapter limit,
+        // not an HTTP rejection by the provider or proof of safe replay.
+        let mut payload = http_response_payload(
+            status,
+            "application/json",
+            serde_json::json!({"error": {"type": code, "message": message}}).to_string(),
+        );
+        payload.insert("error_kind".into(), code.into());
+        payload.insert("failure_scope".into(), "request".into());
+        payload.insert("safe_to_retry_other_channel".into(), false.into());
+        payload.insert("safe_to_retry_same_channel".into(), false.into());
+        payload
+    } else {
+        subscription_wire_error_response(status, provider_code.unwrap_or(code), &message)
+    };
     attach_improvement_faults(&mut payload, faults);
     if audit {
         let _ = append_subscription_wire_audit(config, path, body, &payload, elapsed);

@@ -13,7 +13,7 @@ struct SupplierAutoRecoveryAttempt {
 struct SupplierAutoRecoveryCandidate {
     pooled: bool,
     detectable: bool,
-    signed_in: bool,
+    can_register: bool,
     runtime_starting: bool,
     online: bool,
     route_retryable: bool,
@@ -25,7 +25,7 @@ impl SupplierAutoRecoveryCandidate {
     fn eligible(self) -> bool {
         self.pooled
             && self.detectable
-            && self.signed_in
+            && self.can_register
             && !self.runtime_starting
             && (!self.online || self.group_recheck_due)
             && self.route_retryable
@@ -92,6 +92,21 @@ fn supplier_auto_recovery_route_blocks_ready(
     )
 }
 
+fn supplier_route_allows_recovery(
+    route: Option<&SupplierNodeRouteStatus>,
+    group_recheck_due: bool,
+) -> bool {
+    let Some(route) = route else {
+        return true;
+    };
+    let reason = route.reason.trim();
+    supplier_auto_recovery_value_allows_retry(reason, false)
+        || (group_recheck_due
+            && !route.accepted_models.is_empty()
+            && (reason.eq_ignore_ascii_case("models_partially_supported")
+                || reason.eq_ignore_ascii_case("pricing_fallback")))
+}
+
 fn supplier_auto_recovery_safety_state(
     channel: &ChannelConfig,
     health: Option<&SupplierChannelHealth>,
@@ -148,7 +163,6 @@ fn supplier_auto_recovery_is_online(
 fn supplier_auto_recovery_candidate(
     channel: &ChannelConfig,
     status: &SupplierStatus,
-    signed_in: bool,
 ) -> SupplierAutoRecoveryCandidate {
     let health = status
         .channels
@@ -159,19 +173,17 @@ fn supplier_auto_recovery_candidate(
         .iter()
         .find(|route| route.channel_id == channel.id);
     let safety_state = supplier_auto_recovery_safety_state(channel, health);
+    let group_recheck_due = availability::recheck_due(channel, now_unix());
     SupplierAutoRecoveryCandidate {
         pooled: crate::source_driver::channel_shares_to_market(channel),
         detectable: channel.kind == "subscription_adapter"
             || !channel.upstream_base_url.trim().is_empty(),
-        signed_in,
+        can_register: !channel.server_ws_url.trim().is_empty(),
         runtime_starting: status.starting,
         online: supplier_auto_recovery_channel_online(status, &channel.id),
-        route_retryable: supplier_auto_recovery_value_allows_retry(
-            route.map(|item| item.reason.as_str()).unwrap_or_default(),
-            false,
-        ),
+        route_retryable: supplier_route_allows_recovery(route, group_recheck_due),
         safety_retryable: supplier_auto_recovery_value_allows_retry(&safety_state, true),
-        group_recheck_due: availability::recheck_due(channel, now_unix()),
+        group_recheck_due,
     }
 }
 
@@ -196,22 +208,23 @@ pub(crate) async fn run_supplier_auto_recovery_loop(state: AppState) {
     tokio::time::sleep(SUPPLIER_AUTO_RECOVERY_POLL_INTERVAL).await;
 
     loop {
+        if !state.account.lock().await.has_online_session() {
+            attempts.clear();
+            tokio::time::sleep(SUPPLIER_AUTO_RECOVERY_POLL_INTERVAL).await;
+            continue;
+        }
         // Only persisted configuration is eligible. The recovery path below
         // still uses the existing detection-only merge and rejects concurrent
         // persisted edits, so the native scheduler cannot overwrite user input.
         let config = state
             .proxy_config
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let signed_in = state.account.lock().await.status().state == "signed_in";
+            .snapshot()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let status = state.supplier.lock().await.status();
         let eligible = config
             .channels
             .iter()
-            .filter(|channel| {
-                supplier_auto_recovery_candidate(channel, &status, signed_in).eligible()
-            })
+            .filter(|channel| supplier_auto_recovery_candidate(channel, &status).eligible())
             .map(|channel| channel.id.clone())
             .collect::<HashSet<_>>();
         attempts.retain(|channel_id, _| eligible.contains(channel_id));
@@ -241,7 +254,9 @@ pub(crate) async fn run_supplier_auto_recovery_loop(state: AppState) {
             attempts.remove(&channel_id);
             continue;
         };
-        if !supplier_auto_recovery_candidate(channel, &status, signed_in).eligible() {
+        if !state.account.lock().await.has_online_session()
+            || !supplier_auto_recovery_candidate(channel, &status).eligible()
+        {
             attempts.remove(&channel_id);
             continue;
         }
@@ -327,27 +342,58 @@ mod supplier_auto_recovery_tests {
     }
 
     #[test]
-    fn eligibility_requires_an_offline_retryable_signed_in_channel() {
+    fn eligibility_requires_an_offline_retryable_channel_with_a_transport() {
         let ready = SupplierAutoRecoveryCandidate {
             pooled: true,
             detectable: true,
-            signed_in: true,
+            can_register: true,
             route_retryable: true,
             safety_retryable: true,
             ..SupplierAutoRecoveryCandidate::default()
         };
         assert!(ready.eligible());
-        assert!(!SupplierAutoRecoveryCandidate { online: true, ..ready }.eligible());
-        assert!(!SupplierAutoRecoveryCandidate {
-            runtime_starting: true,
-            ..ready
+        assert!(
+            !SupplierAutoRecoveryCandidate {
+                online: true,
+                ..ready
+            }
+            .eligible()
+        );
+        assert!(
+            !SupplierAutoRecoveryCandidate {
+                runtime_starting: true,
+                ..ready
+            }
+            .eligible()
+        );
+        assert!(
+            !SupplierAutoRecoveryCandidate {
+                can_register: false,
+                ..ready
+            }
+            .eligible()
+        );
+    }
+
+    #[test]
+    fn partial_market_receipt_allows_only_an_independently_due_family_check() {
+        let mut receipt = SupplierNodeRouteStatus {
+            accepted_models: vec!["gemini-4-hydrogen".into()],
+            ..SupplierNodeRouteStatus::default()
+        };
+        for reason in [
+            "pricing_fallback", "models_partially_supported", "auth_error", "quota_exhausted",
+        ] {
+            receipt.reason = reason.into();
+            assert!(!supplier_route_allows_recovery(Some(&receipt), false));
+            assert_eq!(
+                supplier_route_allows_recovery(Some(&receipt), true),
+                matches!(reason, "pricing_fallback" | "models_partially_supported")
+            );
         }
-        .eligible());
-        assert!(!SupplierAutoRecoveryCandidate {
-            signed_in: false,
-            ..ready
-        }
-        .eligible());
+        receipt.reason = "models_partially_supported".into();
+        receipt.accepted_models.clear();
+        assert!(!supplier_route_allows_recovery(Some(&receipt), true));
     }
 
     #[test]
@@ -376,7 +422,7 @@ mod supplier_auto_recovery_tests {
             channel_metrics: None,
         };
 
-        let candidate = supplier_auto_recovery_candidate(&channel, &status, true);
+        let candidate = supplier_auto_recovery_candidate(&channel, &status);
 
         assert!(!candidate.pooled);
         assert!(!candidate.eligible());

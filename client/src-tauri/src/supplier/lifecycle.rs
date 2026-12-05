@@ -109,12 +109,18 @@ async fn finish_supplier_start(
         return Err(message);
     }
     cfg = authoritative;
+    update_local_channel_readiness(
+        &state.local_channel_readiness,
+        &state.local_model_quota_routes,
+        &health,
+    );
     let startable_channel_ids: std::collections::HashSet<String> = health
         .iter()
         .filter(|item| item.status == "available")
         .map(|item| item.channel_id.clone())
         .collect();
     if startable_channel_ids.is_empty() {
+        update_supplier_channel_health_state(&state.supplier.lock().await.transport_state, &health);
         let message = health
             .iter()
             .find(|item| item.status != "available")
@@ -122,6 +128,17 @@ async fn finish_supplier_start(
             .unwrap_or_else(|| "no enabled channel".to_string());
         fail_supplier_start(state, &message).await;
         return Err(message);
+    }
+    if !cfg.endpoints.iter().any(|endpoint| endpoint.enabled)
+        || !state.account.lock().await.has_online_session()
+    {
+        let mut runtime = state.supplier.lock().await;
+        runtime.starting = false;
+        if !runtime.running {
+            clear_supplier_transport_state(&runtime.transport_state);
+        }
+        update_supplier_channel_health_state(&runtime.transport_state, &health);
+        return Ok(runtime.status());
     }
     let mut suppliers: Vec<SupplierConfig> = cfg
         .channels
@@ -172,11 +189,6 @@ async fn finish_supplier_start(
             return Err(message);
         }
     }
-    update_local_channel_readiness(
-        &state.local_channel_readiness,
-        &state.local_model_quota_routes,
-        &health,
-    );
     let mut runtime = state.supplier.lock().await;
     if !runtime.starting {
         return Ok(runtime.status());
@@ -668,13 +680,6 @@ pub(crate) async fn prepare_supplier_channels(
     prepare_supplier_channels_with_mode(cfg, channel_ids, SupplierCheckMode::FullInteractive).await
 }
 
-pub(crate) async fn prepare_supplier_channels_snapshot(
-    cfg: &mut ClientConfig,
-    channel_ids: &[String],
-) -> Result<Vec<SupplierChannelHealth>> {
-    prepare_supplier_channels_with_mode(cfg, channel_ids, SupplierCheckMode::Snapshot).await
-}
-
 pub(crate) async fn prepare_supplier_channels_with_mode(
     cfg: &mut ClientConfig,
     channel_ids: &[String],
@@ -682,16 +687,6 @@ pub(crate) async fn prepare_supplier_channels_with_mode(
 ) -> Result<Vec<SupplierChannelHealth>> {
     prepare_channels_with_mode(cfg, channel_ids, mode, |channel| {
         crate::source_driver::channel_shares_to_market(channel)
-    })
-    .await
-}
-
-async fn prepare_local_only_channels_snapshot(
-    cfg: &mut ClientConfig,
-    channel_ids: &[String],
-) -> Result<Vec<SupplierChannelHealth>> {
-    prepare_channels_with_mode(cfg, channel_ids, SupplierCheckMode::Snapshot, |channel| {
-        !crate::source_driver::channel_shares_to_market(channel)
     })
     .await
 }
@@ -725,6 +720,7 @@ async fn prepare_channels_with_mode(
 
     let mut health = Vec::new();
     let mut prepared = Vec::with_capacity(cfg.channels.len());
+    let probe_order = availability::ProbeModelOrder::from_config(Some(cfg));
     // A recurring snapshot must return a health observation even when every
     // selected channel is unreachable. Interactive activation still fails
     // closed and leaves the saved enablement unchanged.
@@ -737,7 +733,7 @@ async fn prepare_channels_with_mode(
             prepared.push(channel);
             continue;
         }
-        match validate_supplier_channel(channel.clone(), mode).await {
+        match probe_order.clone().scope(validate_supplier_channel(channel.clone(), mode)).await {
             Ok((next_channel, channel_health)) => {
                 prepared.push(next_channel);
                 health.push(channel_health);
@@ -817,6 +813,7 @@ pub(crate) async fn validate_supplier_channel(
     let detection = if mode == SupplierCheckMode::Cached {
         Ok(ChannelDetectionResult {
             availability: None,
+            suggested_test_model: None,
             models: channel.models.clone(),
             surface_results: Vec::new(),
             model_capability_evidence: Vec::new(),
@@ -1077,6 +1074,16 @@ pub(crate) fn merge_channel_detection_result(
     detection: &ChannelDetectionResult,
 ) {
     channel.models = dedupe_models(detection.models.clone());
+    let configured = [&channel.upstream_model, &channel.public_model];
+    // An empty default tracks each discovery. Only replace an explicitly selected model that retired.
+    if configured.iter().any(|model| !model.trim().is_empty())
+        && let Some(suggested) = detection.suggested_test_model.as_deref()
+        && let Some(observed) = channel.models.iter().find(|model| model.eq_ignore_ascii_case(suggested))
+        && !configured.iter().any(|model| crate::config::resolve_model_name(&channel.models, model).is_some())
+    {
+        channel.upstream_model = observed.clone();
+        channel.public_model = observed.clone();
+    }
     crate::openrouter::apply_refreshed_catalog(channel);
 
     for result in &detection.surface_results {
@@ -1143,19 +1150,26 @@ pub(crate) fn merge_channel_detection_result(
         }
     }
     for evidence in &detection.detection_evidence {
-        if let Some(existing) = channel.detection_checks.iter_mut().find(|existing| {
-            existing.name == evidence.name
-                && existing.protocol == evidence.protocol
-                && existing.capability == evidence.capability
-        }) {
-            if detection_evidence_replaces_existing(existing, evidence) {
-                *existing = evidence.clone();
-            }
-        } else {
-            channel.detection_checks.push(evidence.clone());
-        }
+        merge_detection_check(&mut channel.detection_checks, evidence);
     }
     availability::reconcile_catalog(channel);
+}
+
+pub(crate) fn merge_detection_check(
+    checks: &mut Vec<ChannelDetectionCheck>,
+    evidence: &ChannelDetectionCheck,
+) {
+    if let Some(existing) = checks.iter_mut().find(|existing| {
+        existing.name == evidence.name
+            && existing.protocol == evidence.protocol
+            && existing.capability == evidence.capability
+    }) {
+        if detection_evidence_replaces_existing(existing, evidence) {
+            *existing = evidence.clone();
+        }
+    } else {
+        checks.push(evidence.clone());
+    }
 }
 
 fn detection_evidence_replaces_existing(
@@ -1306,6 +1320,7 @@ mod lifecycle_config_tests {
         channel.capability_profiles = vec![live.clone()];
         let detection = ChannelDetectionResult {
             availability: None,
+            suggested_test_model: None,
             models:vec!["selected-model".into()], surface_results:vec![],
             model_capability_evidence:vec![ChannelCapabilityProfile { protocol:"openai_responses".into(), tool_calls:true, verification_state:"declared".into(), ..Default::default() }],
             detection_evidence:vec![], quota_status:"unknown".into(), remaining_ratio:0.0, quota_windows:vec![], checks:vec![], warnings:vec![],
@@ -1322,6 +1337,7 @@ mod lifecycle_config_tests {
         channel.capability_profiles = vec![profile.clone(), ChannelCapabilityProfile { catalog_metadata:false, context_tokens:None, tool_calls:true, verification_state:"verified".into(), ..profile.clone() }];
         let mut detection = ChannelDetectionResult {
             availability: None,
+            suggested_test_model: None,
             models:vec!["claude-sonnet-4-6".into()], surface_results:vec![SurfaceProbeResult {
                 surface:crate::surface::ApiSurface::OpenAi, protocol:crate::protocol::kind::ProtocolKind::OpenAiChat,
                 surface_verification:SurfaceVerification {state:"verified".into(), ..Default::default()},
@@ -1542,7 +1558,19 @@ mod lifecycle_config_tests {
 #[derive(Clone, Copy)]
 pub(crate) enum ChannelMonitorScope {
     PlatformSupplier,
-    LocalOnly,
+    Local { platform_online: bool },
+}
+
+impl ChannelMonitorScope {
+    fn includes(self, channel: &ChannelConfig) -> bool {
+        let shared = crate::source_driver::channel_shares_to_market(channel);
+        match self {
+            Self::PlatformSupplier => shared,
+            Self::Local { platform_online } => {
+                !shared || !platform_online || channel.server_ws_url.is_empty()
+            }
+        }
+    }
 }
 
 pub(crate) fn monitored_channel_ids(
@@ -1555,14 +1583,7 @@ pub(crate) fn monitored_channel_ids(
         .filter(|channel| {
             channel.enabled
                 && supplier_channel_selected(&channel.id, requested_channel_ids)
-                && match scope {
-                    ChannelMonitorScope::PlatformSupplier => {
-                        crate::source_driver::channel_shares_to_market(channel)
-                    }
-                    ChannelMonitorScope::LocalOnly => {
-                        !crate::source_driver::channel_shares_to_market(channel)
-                    }
-                }
+                && scope.includes(channel)
         })
         .map(|channel| channel.id.clone())
         .collect()
@@ -1581,14 +1602,13 @@ async fn refresh_monitored_channel_health(
     }
 
     let original_cfg = cfg.clone();
-    let observed_health = match scope {
-        ChannelMonitorScope::PlatformSupplier => {
-            prepare_supplier_channels_snapshot(&mut cfg, &channel_ids).await?
-        }
-        ChannelMonitorScope::LocalOnly => {
-            prepare_local_only_channels_snapshot(&mut cfg, &channel_ids).await?
-        }
-    };
+    let observed_health = prepare_channels_with_mode(
+        &mut cfg,
+        &channel_ids,
+        SupplierCheckMode::Snapshot,
+        |channel| scope.includes(channel),
+    )
+    .await?;
     let mut health = successful_supplier_monitor_health(&observed_health);
     if health.is_empty() {
         // A generic snapshot failure proves only that this metadata sample failed.
@@ -1644,27 +1664,40 @@ pub(crate) fn apply_monitored_channel_health(
 pub(crate) async fn refresh_local_only_channel_health_once(
     state: &AppState,
 ) -> Result<(), String> {
-    let has_enabled_local_only_channel = state
-        .proxy_config
-        .lock()
-        .map_err(|_| "proxy live config lock poisoned".to_string())?
-        .channels
-        .iter()
-        .any(|channel| {
-            channel.enabled && !crate::source_driver::channel_shares_to_market(channel)
-        });
-    if !has_enabled_local_only_channel {
+    let scope = ChannelMonitorScope::Local {
+        platform_online: state.account.lock().await.has_online_session(),
+    };
+    let (transport_state, channel_ids) = {
+        let runtime = state.supplier.lock().await;
+        let config = state
+            .proxy_config
+            .lock()
+            .map_err(|_| "proxy live config lock poisoned".to_string())?;
+        let ids = config
+            .channels
+            .iter()
+            .filter(|channel| {
+                channel.enabled
+                    && scope.includes(channel)
+                    && !(runtime.starting
+                        && crate::source_driver::channel_shares_to_market(channel))
+                    && !runtime
+                        .channel_agents
+                        .values()
+                        .any(|agent| agent.channel_ids.contains(&channel.id))
+            })
+            .map(|channel| channel.id.clone())
+            .collect::<Vec<_>>();
+        (runtime.transport_state.clone(), ids)
+    };
+    if channel_ids.is_empty() {
         return Ok(());
     }
-    let transport_state = {
-        let runtime = state.supplier.lock().await;
-        runtime.transport_state.clone()
-    };
     match refresh_monitored_channel_health(
         &state.config_path,
         &state.proxy_config,
-        &[],
-        ChannelMonitorScope::LocalOnly,
+        &channel_ids,
+        scope,
     )
     .await
     .map_err(|error| error.to_string())?
@@ -1927,7 +1960,6 @@ pub(crate) fn update_local_channel_readiness(
         }
     }
     if let Ok(mut routes) = model_quota_routes.lock() {
-        let now = now_unix();
         let reported_channels = health
             .iter()
             .map(|item| item.channel_id.trim())
@@ -1935,81 +1967,27 @@ pub(crate) fn update_local_channel_readiness(
             .collect::<std::collections::HashSet<_>>();
         let mut reported_model_keys = std::collections::HashSet::new();
         for item in health {
-            let mut models = item
-                .quota_windows
-                .iter()
-                .filter_map(|window| window.model.as_deref())
-                .map(str::trim)
-                .filter(|model| !model.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>();
-            models.sort_by_key(|model| normalize_model_name(model));
-            models
-                .dedup_by(|left, right| normalize_model_name(left) == normalize_model_name(right));
-            for model in models {
-                let model_windows = item
-                    .quota_windows
-                    .iter()
-                    .filter(|window| {
-                        window.model.as_deref().is_some_and(|candidate| {
-                            normalize_model_name(candidate) == normalize_model_name(&model)
-                        })
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let Some(summary) = scoped_quota_summary(&model_windows) else {
+            let mut windows_by_route = HashMap::<String, Vec<&QuotaWindow>>::new();
+            for window in &item.quota_windows {
+                if let Some(model) = window.model.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+                    windows_by_route
+                        .entry(model_quota_route_key(&item.channel_id, model))
+                        .or_default()
+                        .push(window);
+                }
+            }
+            for (key, windows) in windows_by_route {
+                let Some(summary) = scoped_quota_summary(windows) else {
                     continue;
                 };
-                let key = model_quota_route_key(&item.channel_id, &model);
                 reported_model_keys.insert(key.clone());
-                let existing = routes.get(&key).copied().unwrap_or_default();
-                if summary.status == "exhausted" {
-                    let reset_at = summary.representative.reset_at_unix;
-                    routes.insert(
-                        key,
-                        LocalModelQuotaRouteState {
-                            cooldown_until_unix: existing.cooldown_until_unix.max(
-                                if reset_at > now {
-                                    reset_at
-                                } else {
-                                    now + 2 * supplier_channel_report_interval().as_secs() as i64
-                                },
-                            ),
-                            failed_at_unix: existing.failed_at_unix,
-                            ..existing
-                        },
-                    );
-                } else {
-                    let checked_at_unix = model_windows
-                        .iter()
-                        .map(|window| window.checked_at_unix)
-                        .max()
-                        .unwrap_or_default();
-                    if !existing.available_at(now)
-                        && existing.failed_at_unix > 0
-                        && checked_at_unix <= existing.failed_at_unix
-                    {
-                        // A cached quota snapshot must not erase a newer
-                        // runtime 429. A successful inference clears it
-                        // immediately; otherwise wait for a genuinely newer
-                        // quota observation or the cooldown expiry.
-                        continue;
-                    }
-                    // Presence with a zero value records that this channel has
-                    // an exact model quota scope. Runtime 429s can then be
-                    // isolated to this model instead of disabling the channel.
-                    let existing = if existing.runtime_quota_failure
-                        && checked_at_unix > existing.runtime_failed_at_unix {
-                        LocalModelQuotaRouteState::default()
-                    } else { existing };
-                    routes.insert(
-                        key,
-                        LocalModelQuotaRouteState {
-                            cooldown_until_unix: 0,
-                            failed_at_unix: 0,
-                            ..existing
-                        },
-                    );
+                // Keep exact model scope for classifying real 429s. A snapshot
+                // alone never starts or extends a model cooldown.
+                let route = routes.entry(key).or_default();
+                if route.runtime_quota_failure && summary.remaining_ratio > 0.0
+                    && summary.oldest_checked_at_unix > route.runtime_failed_at_unix
+                {
+                    route.record_success();
                 }
             }
         }
@@ -2234,7 +2212,8 @@ pub(crate) fn clear_supplier_transport_state(state: &Arc<StdMutex<SupplierTransp
     if let Ok(mut snapshot) = state.lock() {
         snapshot.nodes.clear();
         snapshot.model_admission_statuses.clear();
-        snapshot.channel_health.clear();
+        // Local validation outlives a platform connection. Individual channel
+        // removal clears its own health entry.
         snapshot.last_transport_error.clear();
     }
 }

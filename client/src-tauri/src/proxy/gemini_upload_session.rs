@@ -240,6 +240,9 @@ where
         )
         .unwrap_or_else(|_| error_response(StatusCode::UNAUTHORIZED, "unauthorized")));
     }
+    if config.development_request_route == DevRequestRoute::PlatformOnly {
+        return Ok(error_response(StatusCode::CONFLICT, "this upload session belongs to a local channel"));
+    }
     if raw_query.is_some() {
         return Ok(local_surface_error_response(
             crate::surface::ApiSurface::Gemini,

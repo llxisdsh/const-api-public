@@ -61,9 +61,6 @@ pub(crate) fn discovery(catalog: &Value) -> Result<Value> {
             }
         }
         let ops = crate::media_models::MediaOperations::from_entry(entry);
-        if ops.empty() {
-            continue;
-        }
         if ops.video {
             video.insert(id);
         }
@@ -276,7 +273,16 @@ async fn execute(access: &LocalAccess, args: &[OsString], input: impl Read) -> R
     let authorize = |req: RequestBuilder| req.bearer_auth(&access.api_key);
     match args {
         [cmd] if cmd == "video-create" => {
-            let body = json_input(input, &["model", "prompt"])?;
+            let body = json_input(input, &["model"])?;
+            ensure!(
+                body["prompt"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || ["input_references", "frame_images"].iter().any(|key| {
+                        body[*key].as_array().is_some_and(|items| !items.is_empty())
+                    }),
+                "video creation requires a prompt or source media"
+            );
             let job =
                 json_response(authorize(client.post(format!("{api}/videos"))).json(&body)).await?;
             let id = job["id"]
@@ -321,7 +327,9 @@ async fn execute(access: &LocalAccess, args: &[OsString], input: impl Read) -> R
         }
         [cmd, path] if cmd == "speech" => {
             let path = Path::new(path);
-            let mut body = json_input(input, &["model", "input", "voice"])?;
+            // Some models infer the voice from the prompt or a reference.
+            // The selected provider validates its own voice identifiers.
+            let mut body = json_input(input, &["model", "input"])?;
             let format = path
                 .extension()
                 .and_then(|s| s.to_str())
@@ -446,15 +454,30 @@ mod tests {
             assert!(saved.is_err() && !out.exists());
         }
         assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert!(
+            execute(
+                &access,
+                &["video-create".into()],
+                &br#"{"model":"video-test","input_references":[]}"#[..]
+            )
+            .await
+            .is_err()
+        );
+        execute(&access, &["video-create".into()],
+            &br#"{"model":"video-test","input_references":[{"type":"video_url","video_url":{"url":"https://example.test/source.mp4"}}]}"#[..])
+            .await.unwrap();
+        assert_eq!(posts.load(Ordering::SeqCst), 2);
         for (input, stream, expected) in [
             ("binary", "audio", "fixture speech"),
             ("stream", "sse", "onetwo"),
             ("cut", "sse", ""),
         ] {
             let file = folder.path().join(format!("{input}.mp3"));
-            let body =
-                json!({"model":"voice-test","input":input,"voice":"sample","stream_format":stream})
-                    .to_string();
+            let mut body = json!({"model":"voice-test","input":input,"stream_format":stream});
+            if stream == "sse" {
+                body["voice"] = "sample".into();
+            }
+            let body = body.to_string();
             let outcome = execute(
                 &access,
                 &["speech".into(), file.as_os_str().into()],

@@ -401,6 +401,260 @@ fn chat_usage_after_finish_reason_survives_all_stream_targets_and_eof() {
 }
 
 #[test]
+fn gemini_terminal_waits_for_real_finish_and_late_usage() {
+    let raw = concat!(
+        "data: {\"candidates\":[{\"finishReason\":\"FINISH_REASON_UNSPECIFIED\",\"content\":{\"parts\":[{\"text\":\"first\"}]}}]}\n\n",
+        "data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\" second\"}]}}]}\n\n",
+        "data: {\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":3,\"thoughtsTokenCount\":2,\"totalTokenCount\":10}}\n\n",
+    );
+    let events = parse_chunks(
+        ProtocolKind::GeminiNative,
+        raw.as_bytes(),
+        &every_boundary(raw.len()),
+    );
+    let response = final_response(&events);
+    assert_eq!(response.finish.reason, FinishReason::Stop);
+    assert!(matches!(&response.blocks[0], ContentBlock::Text(text) if text.text == "first second"));
+    assert_eq!(response.usage.output_tokens.value, Some(5));
+    assert_eq!(response.usage.reasoning_tokens.value, Some(2));
+
+    for (payload, finish) in [
+        (
+            r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#,
+            FinishReason::ContentFilter,
+        ),
+        (
+            r#"{"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL"}]}"#,
+            FinishReason::Error,
+        ),
+    ] {
+        let data = format!("data: {payload}\n\n");
+        let events = parse_chunks(ProtocolKind::GeminiNative, data.as_bytes(), &[]);
+        let result = final_response(&events);
+        assert_eq!(result.finish.reason, finish);
+        assert_eq!(result.error.is_some(), finish == FinishReason::Error);
+    }
+}
+
+#[test]
+fn signed_gemini_parts_remain_separate_and_public_summaries_keep_their_item() {
+    let raw = concat!(
+        r#"data: {"candidates":[{"content":{"parts":["#,
+        r#"{"thought":true,"text":"one","thoughtSignature":"sig-one"},"#,
+        r#"{"thought":true,"text":"two","thoughtSignature":"sig-two"}]},"finishReason":"STOP"}]}"#,
+        "\n\n"
+    );
+    let result = final_response(&parse_chunks(
+        ProtocolKind::GeminiNative,
+        raw.as_bytes(),
+        &[],
+    ));
+    let signatures: Vec<_> = result
+        .blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Reasoning(reason) => reason.artifacts.first()?.payload.as_str(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(signatures, ["sig-one", "sig-two"]);
+    let raw = concat!(
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"summary_index\":0,\"delta\":\"public one\"}\n\n",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":1,\"summary_index\":0,\"delta\":\"public two\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[]}}\n\n"
+    );
+    let events = parse_chunks(ProtocolKind::OpenAiResponses, raw.as_bytes(), &[]);
+    for target in PROTOCOLS {
+        let mut renderer = StreamRenderer::new(target, "m");
+        let mut wire = Vec::new();
+        for event in &events {
+            wire.extend(renderer.push(event).unwrap());
+        }
+        wire.extend(renderer.finish().unwrap());
+        let frames = decode_sse_frames(&wire).unwrap();
+        let messages: Vec<serde_json::Value> = frames
+            .iter()
+            .filter_map(|(_, s)| serde_json::from_str(s).ok())
+            .collect();
+        if target == ProtocolKind::OpenAiResponses {
+            let terminal = messages
+                .iter()
+                .find(|v| v["type"] == "response.completed")
+                .unwrap();
+            assert_eq!(
+                terminal
+                    .pointer("/response/output/0/summary/0/text")
+                    .unwrap(),
+                "public one"
+            );
+            assert_eq!(
+                terminal
+                    .pointer("/response/output/1/summary/0/text")
+                    .unwrap(),
+                "public two"
+            );
+        } else {
+            let field = match target {
+                ProtocolKind::OpenAiChat => "/choices/0/delta/reasoning_content",
+                ProtocolKind::GeminiNative => "/candidates/0/content/parts/0/text",
+                _ => "/delta/thinking",
+            };
+            let text: String = messages
+                .iter()
+                .filter_map(|v| v.pointer(field)?.as_str())
+                .collect();
+            assert_eq!(text, "public onepublic two", "{target}");
+        }
+    }
+}
+
+#[test]
+fn interleaved_tool_deltas_render_as_sequential_anthropic_blocks() {
+    let raw = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"one\",\"arguments\":\"{\"}},{\"index\":1,\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"two\",\"arguments\":\"{\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"}\"}},{\"index\":0,\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+    );
+    let events = parse_chunks(ProtocolKind::OpenAiChat, raw.as_bytes(), &[]);
+    let mut renderer = StreamRenderer::new(ProtocolKind::AnthropicMessages, "m");
+    let mut wire = Vec::new();
+    for event in &events {
+        wire.extend(renderer.push(event).unwrap());
+    }
+    wire.extend(renderer.finish().unwrap());
+    let mut active = None;
+    let mut ids = Vec::new();
+    for (_, data) in decode_sse_frames(&wire).unwrap() {
+        let event: serde_json::Value = serde_json::from_str(&data).unwrap();
+        let index = event["index"].as_u64();
+        match event["type"].as_str() {
+            Some("content_block_start") => {
+                assert!(active.is_none());
+                active = index;
+                ids.push(event["content_block"]["id"].as_str().unwrap().to_owned());
+            }
+            Some("content_block_delta") => assert_eq!(active, index),
+            Some("content_block_stop") => assert_eq!(active.take(), index),
+            _ => {}
+        }
+    }
+    assert!(active.is_none());
+    assert_eq!(ids, ["a", "b"]);
+}
+
+#[test]
+fn chat_tool_waits_for_its_name_and_retains_early_arguments() {
+    let prefix = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"arguments\":\"{\\\"ok\\\":\"}}]}}]}\n\n";
+    let named = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"lookup\",\"arguments\":\"true}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+    let mut parser = StreamParser::new(ProtocolKind::OpenAiChat, "m");
+    let mut events = parser.push(prefix.as_bytes()).unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e, CanonicalStreamEvent::BlockStart { .. }))
+    );
+    events.extend(parser.push(named.as_bytes()).unwrap());
+    events.extend(parser.finish().unwrap());
+    assert!(
+        matches!(&final_response(&events).blocks[..], [ContentBlock::ToolCall(call)] if call.id == "c1" && call.name == "lookup" && call.arguments.as_ref().unwrap()["ok"] == true)
+    );
+    let raw = format!("{prefix}data: [DONE]\n\n");
+    let events = parse_chunks(ProtocolKind::OpenAiChat, raw.as_bytes(), &[]);
+    assert!(events.iter().any(
+        |e| matches!(e, CanonicalStreamEvent::Error(error) if error.code == "tool_name_missing")
+    ));
+}
+
+#[test]
+fn chat_and_gemini_forward_text_to_messages_before_the_stream_ends() {
+    for (source, frames) in [
+        (
+            ProtocolKind::OpenAiChat,
+            [
+                r#"{"choices":[{"delta":{"reasoning_content":"thinking"}}]}"#,
+                r#"{"choices":[{"delta":{"content":"first answer"}}]}"#,
+            ],
+        ),
+        (
+            ProtocolKind::GeminiNative,
+            [
+                r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"thinking"}]}}]}"#,
+                r#"{"candidates":[{"content":{"parts":[{"text":"first answer"}]}}]}"#,
+            ],
+        ),
+    ] {
+        let mut parser = StreamParser::new(source, "m");
+        let mut renderer = StreamRenderer::new(ProtocolKind::AnthropicMessages, "m");
+        let mut output = Vec::new();
+        for frame in frames {
+            for event in parser
+                .push(format!("data: {frame}\n\n").as_bytes())
+                .unwrap()
+            {
+                output.extend(renderer.push(&event).unwrap());
+            }
+        }
+        let wire = String::from_utf8(output).unwrap();
+        assert!(
+            wire.contains("content_block_stop") && wire.contains("first answer"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn responses_item_done_recovers_summary_and_ciphertext_once() {
+    let raw = concat!(
+        "data: {\"type\":\"response.reasoning_text.delta\",\"output_index\":0,\"delta\":\"reason\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"summary\":[{\"text\":\"summary\"}],\"encrypted_content\":\"opaque\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"text\":\"summary\"}],\"encrypted_content\":\"opaque\"}]}}\n\n",
+    );
+    let events = parse_chunks(
+        ProtocolKind::OpenAiResponses,
+        raw.as_bytes(),
+        &every_boundary(raw.len()),
+    );
+    assert_eq!(events.iter().filter(|e| matches!(e, CanonicalStreamEvent::ReasoningSummaryDelta { text, .. } if text == "summary")).count(), 1);
+    assert_eq!(events.iter().filter(|e| matches!(e, CanonicalStreamEvent::ArtifactDelta { data, .. } if data == "opaque")).count(), 1);
+    assert_eq!(final_response(&events).blocks.len(), 1);
+}
+
+#[test]
+fn hosted_anthropic_arguments_never_become_downstream_tool_calls() {
+    let raw = concat!(
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"name\":\"web_search\",\"id\":\"srv1\",\"input\":{}}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\":\\\"demo\\\"}\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"name\":\"local\",\"id\":\"c1\",\"input\":{\"ok\":true}}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n"
+    );
+    let events = parse_chunks(ProtocolKind::AnthropicMessages, raw.as_bytes(), &[]);
+    let response = final_response(&events);
+    assert_eq!(response.blocks.len(), 1);
+    assert!(
+        matches!(&response.blocks[0], ContentBlock::ToolCall(call) if call.name == "local" && call.arguments.as_ref().unwrap()["ok"] == true)
+    );
+}
+
+#[test]
+fn anthropic_split_usage_counts_both_sides_without_closing_a_usage_only_delta() {
+    let raw = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":8,\"output_tokens\":0}}}\n\n",
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":1},\"delta\":{}}\n\n",
+        "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3},\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let response = final_response(&parse_chunks(
+        ProtocolKind::AnthropicMessages,
+        raw.as_bytes(),
+        &every_boundary(raw.len()),
+    ));
+    assert_eq!(response.usage.input_tokens.value, Some(8));
+    assert_eq!(response.usage.output_tokens.value, Some(3));
+    assert_eq!(response.usage.total_tokens.value, Some(11));
+}
+
+#[test]
 fn gemini_tools_in_separate_chunks_have_distinct_identity_and_arguments() {
     for include_ids in [false, true] {
         let mut raw = String::new();
@@ -689,6 +943,46 @@ fn streamed_gemini_tool_signature_survives_responses_client_continuation() {
 }
 
 #[test]
+fn signed_gemini_text_finishes_as_visible_text_in_messages_streams() {
+    let mut converter = stream_converter(
+        ProtocolKind::GeminiNative,
+        ProtocolKind::AnthropicMessages,
+        "model",
+    );
+    let answer = br#"data: {"candidates":[{"content":{"parts":[{"text":"visible answer"}]}}]}
+
+"#;
+    let mut wire = converter.push(answer).to_vec();
+    assert!(
+        std::str::from_utf8(&wire)
+            .unwrap()
+            .contains("visible answer")
+    );
+    let signed_end = br#"data: {"candidates":[{"content":{"parts":[{"text":"","thoughtSignature":"text-signature"}]},"finishReason":"STOP"}]}
+
+"#;
+    wire.extend(converter.push(signed_end));
+    wire.extend(converter.finish());
+    let events = decode_sse_frames(&wire).unwrap();
+    let blocks: Vec<_> = events
+        .iter()
+        .filter(|(event, _)| event.as_deref() == Some("content_block_start"))
+        .map(|(_, data)| {
+            serde_json::from_str::<serde_json::Value>(data).unwrap()["content_block"]["type"]
+                .clone()
+        })
+        .collect();
+    assert_eq!(blocks, [serde_json::json!("text")]);
+    assert_eq!(events.last().unwrap().0.as_deref(), Some("message_stop"));
+    assert!(
+        converter
+            .take_notices()
+            .iter()
+            .any(|notice| notice.code == "stream_artifact_approximated")
+    );
+}
+
+#[test]
 fn streamed_gemini_text_signature_survives_responses_client_continuation() {
     let raw = concat!(
         "data: {\"modelVersion\":\"gemini-3.6-flash\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"answer\",\"thoughtSignature\":\"real-text-signature\"}]}}]}\n\n",
@@ -943,7 +1237,7 @@ fn target_stream_limitations_are_reported_without_suppressing_events() {
         text: "summary".to_string(),
     }];
 
-    let notices = stream_rendering_notices(&events, ProtocolKind::OpenAiChat);
+    let notices = stream_rendering_notices(&events, ProtocolKind::OpenAiChat, None);
 
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].code, "stream_reasoning_summary_approximated");

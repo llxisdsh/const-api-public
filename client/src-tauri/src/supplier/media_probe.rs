@@ -23,7 +23,7 @@ fn automatic_probe_model(channel: &ChannelConfig) -> String {
     )
 }
 
-fn channel_has_only_non_text_models(channel: &ChannelConfig) -> bool {
+pub(crate) fn channel_has_only_non_text_models(channel: &ChannelConfig) -> bool {
     !channel.models.is_empty()
         && channel
             .models

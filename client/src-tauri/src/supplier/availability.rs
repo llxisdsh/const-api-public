@@ -4,8 +4,8 @@ use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
-    sync::{Mutex, OnceLock},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -17,6 +17,8 @@ const GROUPS: [&str; 4] = [
 ];
 const CHECK_PROMPT: &str = "Reply with the single word OK.";
 const RECHECK_SECONDS: i64 = 30 * 60;
+const HOURLY_PROBE_BUDGET: usize = 8;
+const ATTEMPTS_PER_GROUP: usize = 2;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -33,9 +35,23 @@ pub(crate) struct GroupResult {
     pub next_probe_at: i64,
     pub scope_inferred: bool,
     pub automatic_confirmed: bool,
+    // A replacement can be deferred without losing its next demand-driven check.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub replacement_pending: bool,
 }
 
 impl GroupResult {
+    fn automatic_check_due(&self, now: i64, demand: i64) -> bool {
+        let demand_since = if self.replacement_pending {
+            self.next_probe_at
+        } else if self.status == "suspended" && !self.automatic_confirmed {
+            self.checked_at
+        } else {
+            return false;
+        };
+        self.next_probe_at <= now && demand > 0 && demand >= demand_since
+    }
+
     fn applies_to_catalog(&self, channel: &ChannelConfig) -> bool {
         match crate::config::resolve_model_name(&channel.models, &self.representative) {
             Some(model) => {
@@ -108,12 +124,26 @@ impl Snapshot {
     fn merge(&mut self, groups: &[GroupResult]) {
         for result in groups {
             // A cancelled/limited/inconclusive check cannot erase an earlier conclusion.
-            if matches!(result.status.as_str(), "available" | "suspended") {
+            if let Some(old) = self.groups.get_mut(&result.group)
+                && !matches!(result.status.as_str(), "available" | "suspended")
+            {
+                let not_before = old.next_probe_at.max(result.next_probe_at);
+                if old.replacement_pending {
+                    old.clone_from(result);
+                    // An attempted probe can end without a usable response or a
+                    // classified upstream error. Keep its demand-driven recheck.
+                    old.replacement_pending = result.status == "deferred"
+                        || (result.status == "inconclusive"
+                            && match result.cause.as_str() {
+                                "" => result.attempts > 0,
+                                "rate_limited" | "model_capacity" | "provider_overload"
+                                | "network_error" | "timeout" => true,
+                                _ => false,
+                            });
+                }
+                old.next_probe_at = not_before;
+            } else {
                 self.groups.insert(result.group.clone(), result.clone());
-            } else if !self.groups.contains_key(&result.group) {
-                self.groups.insert(result.group.clone(), result.clone());
-            } else if let Some(old) = self.groups.get_mut(&result.group) {
-                old.next_probe_at = old.next_probe_at.max(result.next_probe_at);
             }
         }
         self.revision = self.revision.saturating_add(1);
@@ -467,51 +497,154 @@ pub(crate) fn group(model: &str) -> &'static str {
     }
 }
 
-fn candidate_rank(model: &str) -> (u8, u8, String) {
+pub(crate) struct ProbeModelOrder {
+    positions: HashMap<String, (usize, usize)>,
+}
+
+tokio::task_local! {
+    static PROBE_MODEL_ORDER: Arc<ProbeModelOrder>;
+}
+
+impl ProbeModelOrder {
+    pub(crate) fn from_config(config: Option<&crate::model::ClientConfig>) -> Arc<Self> {
+        let groups = crate::model_compatibility::probe_compatibility_groups(config);
+        let mut positions = HashMap::new();
+        // Groups and their members are maintained highest/most preferred first.
+        // Only ordered members carry a position. A request-only match or a tier
+        // selector does not become a preferred probe by appearing in the catalog.
+        for (tier, group) in groups
+            .iter()
+            .rev()
+            .filter(|group| !group.disabled)
+            .enumerate()
+        {
+            for (position, member) in group.models.iter().rev().enumerate() {
+                positions
+                    .entry(crate::tool_model_metadata::model_identity(member))
+                    .or_insert((tier, position));
+            }
+        }
+        Arc::new(Self { positions })
+    }
+
+    pub(crate) fn scope<F: std::future::Future>(
+        self: Arc<Self>,
+        future: F,
+    ) -> impl std::future::Future<Output = F::Output> {
+        PROBE_MODEL_ORDER.scope(self, future)
+    }
+
+    fn current() -> Arc<Self> {
+        PROBE_MODEL_ORDER
+            .try_with(Arc::clone)
+            .unwrap_or_else(|_| Self::from_config(None))
+    }
+
+    fn position(&self, model: &str) -> Option<(usize, usize)> {
+        self.positions
+            .get(&crate::tool_model_metadata::model_identity(model))
+            .copied()
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ProbeRank {
+    cost_nanos: u64,
+    compatibility: (usize, usize),
+    unstable: bool,
+    family: u8,
+    effort: u8,
+    name: String,
+}
+
+fn candidate_rank(
+    model: &str,
+    cost_nanos: Option<u64>,
+    position: Option<(usize, usize)>,
+) -> ProbeRank {
     let name = model.to_ascii_lowercase();
+    let short = crate::config::short_model_name(&name);
+    // Match a size or product tier at a boundary: "mini" is also part of
+    // every Gemini ID and "8b" is a suffix of 128b.
+    let words = short.split(|c: char| !c.is_ascii_alphanumeric());
+    let has = |word| words.clone().any(|part| part == word);
     let unstable = name.contains(":free")
         || name.ends_with("-free")
         || name.contains("preview")
         || name.contains("experimental")
+        || has("exp")
         || name.contains("thinking")
         || name.contains("reasoning");
-    let cheap = [
-        "haiku",
-        "flash-lite",
-        "flash_lite",
-        "luna",
-        "nano",
-        "mini",
-        "instant",
-        "8b",
-        "27b",
-    ];
-    let rank = if cheap.iter().any(|s| name.contains(s)) {
-        0
-    } else if [
-        "flash", "sonnet", "sol", "qwen", "llama", "mistral", "gemma",
-    ]
-    .iter()
-    .any(|s| name.contains(s))
+    // Last resort for unpriced text models outside the compatibility list.
+    let flash = has("flash");
+    let family = if words.clone().any(|part| {
+        matches!(
+            part,
+            "haiku" | "luna" | "nano" | "mini" | "instant" | "fast" | "8b" | "20b" | "27b"
+        )
+    }) || (flash && has("lite"))
     {
+        0
+    } else if flash {
         1
-    } else if name.contains("opus") || name.contains("fable") || name.contains("pro") {
-        3
-    } else {
+    } else if has("sonnet")
+        || has("sol")
+        || ["qwen", "llama", "mistral", "gemma"]
+            .iter()
+            .any(|s| short.starts_with(s))
+    {
         2
+    } else if words
+        .clone()
+        .any(|part| matches!(part, "opus" | "fable" | "mythos" | "pro" | "astra"))
+    {
+        4
+    } else {
+        3
     };
-    (u8::from(unstable), rank, name)
+    let effort = match short.rsplit_once('-').map(|(_, suffix)| suffix) {
+        Some("minimal" | "low") => 1,
+        Some("medium") => 2,
+        Some("high") => 3,
+        Some("xhigh" | "max" | "ultra") => 4,
+        _ => 0,
+    };
+    ProbeRank {
+        cost_nanos: cost_nanos.unwrap_or(u64::MAX),
+        compatibility: position.unwrap_or((usize::MAX, usize::MAX)),
+        unstable,
+        family,
+        effort,
+        name,
+    }
 }
 
-fn representatives(channel: &ChannelConfig) -> Vec<(String, String)> {
-    let mut groups: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    let metadata = channel
+fn probe_candidates<'a>(
+    channel: &ChannelConfig,
+    models: &'a [String],
+) -> Vec<(ProbeRank, &'static str, &'a String)> {
+    let order = ProbeModelOrder::current();
+    let mut candidates = Vec::new();
+    let mut metadata = HashMap::new();
+    for profile in channel
         .capability_profiles
         .iter()
         .filter(|p| p.catalog_metadata)
-        .map(|p| (p.model_pattern.to_ascii_lowercase(), p))
-        .collect::<BTreeMap<_, _>>();
-    for model in &channel.models {
+    {
+        let source = profile.catalog_source_model.as_deref();
+        let (wire, cost, text_output) = metadata
+            .entry(profile.model_pattern.to_ascii_lowercase())
+            .or_insert((source, None, None));
+        // Several protocols can describe one route. Keep the first wire ID, as
+        // catalog_identity does, and only combine quotes for that same route.
+        if *wire == source {
+            if let Some(quote) = profile.probe_cost_nanos {
+                *cost = Some(cost.map_or(quote, |previous: u64| previous.min(quote)));
+            }
+            *text_output = text_output.or(profile.catalog_text_output);
+        }
+    }
+    for model in models {
         let lower = model.to_ascii_lowercase();
         let short = crate::config::short_model_name(&lower);
         if crate::coding_gateway::is_non_conversational_model(model) {
@@ -524,7 +657,12 @@ fn representatives(channel: &ChannelConfig) -> Vec<(String, String)> {
             continue;
         }
         if [
+            "audio",
             "embedding",
+            "guard",
+            "realtime",
+            "speech",
+            "transcribe",
             "whisper",
             "tts",
             "image",
@@ -538,30 +676,41 @@ fn representatives(channel: &ChannelConfig) -> Vec<(String, String)> {
         {
             continue;
         }
-        if metadata
-            .get(&lower)
-            .is_some_and(|p| p.catalog_text_output == Some(false))
-        {
+        let (source, cost, text_output) = metadata.get(&lower).copied().unwrap_or_default();
+        if text_output == Some(false) {
             continue;
         }
-        groups
-            .entry(group(&catalog_identity(channel, model)))
-            .or_default()
-            .push(model.clone());
+        let identity = catalog_identity_from_source(channel, model, source);
+        let mut position = order.position(&identity);
+        if position.is_none() && identity != *model {
+            position = order.position(model);
+        }
+        if position.is_none()
+            && channel.source_driver() == crate::source_driver::SourceDriverId::GeminiSubscription
+        {
+            position = order.position(&crate::antigravity_models::canonical_model_id(&identity));
+        }
+        let rank = candidate_rank(&identity, cost, position);
+        candidates.push((rank, group(&identity), model));
     }
-    groups
+    candidates
+}
+
+pub(crate) fn preferred_probe_model(channel: &ChannelConfig, models: &[String]) -> Option<String> {
+    probe_candidates(channel, models)
         .into_iter()
-        .filter_map(|(group, mut models)| {
-            models.sort_by_key(|model| {
-                let (unstable, fallback, name) = candidate_rank(model);
-                let cost = metadata.get(&name).and_then(|p| p.probe_cost_nanos);
-                (unstable, cost.unwrap_or(u64::MAX), fallback, name)
-            });
-            models
-                .into_iter()
-                .next()
-                .map(|model| (group.to_string(), model))
-        })
+        .min()
+        .map(|(_, _, model)| model.clone())
+}
+
+fn representatives(channel: &ChannelConfig) -> Vec<(String, String)> {
+    let mut candidates = probe_candidates(channel, &channel.models);
+    candidates.sort_unstable();
+    let mut seen = HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|(_, group, _)| seen.insert(*group))
+        .map(|(_, group, model)| (group.to_owned(), model.clone()))
         .collect()
 }
 
@@ -640,9 +789,19 @@ fn catalog_identity(channel: &ChannelConfig, model: &str) -> String {
         .capability_profiles
         .iter()
         .find(|p| p.catalog_metadata && p.model_pattern.eq_ignore_ascii_case(model))
-        .and_then(|p| p.catalog_source_model.clone())
-        .unwrap_or_else(|| crate::openrouter::upstream_model(channel, model));
-    canonical_catalog_source(channel, &source)
+        .and_then(|p| p.catalog_source_model.as_deref());
+    catalog_identity_from_source(channel, model, source)
+}
+
+fn catalog_identity_from_source(
+    channel: &ChannelConfig,
+    model: &str,
+    source: Option<&str>,
+) -> String {
+    match source {
+        Some(source) => canonical_catalog_source(channel, source),
+        None => crate::openrouter::upstream_model(channel, model),
+    }
 }
 
 fn canonical_catalog_source(channel: &ChannelConfig, source: &str) -> String {
@@ -683,34 +842,89 @@ pub(crate) fn groups_for_channel(channel: &ChannelConfig) -> Vec<GroupResult> {
 // Catalog reconciliation is off the per-request path. Changed upstream mappings
 // do not inherit old hard gates; ordinary token refresh does not invalidate them.
 pub(crate) fn reconcile_catalog(channel: &ChannelConfig) {
+    let identity = fingerprint(channel);
+    let state = store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(snapshot) = state
+        .channels
+        .get(&channel.id)
+        .filter(|s| s.fingerprint == identity)
+    else {
+        return;
+    };
+    let revision = snapshot.revision;
+    let had_verified_group = snapshot.groups.values().any(|g| g.status == "available");
+    let retired: BTreeSet<_> = snapshot
+        .groups
+        .iter()
+        .filter(|(_, result)| !result.applies_to_catalog(channel))
+        .map(|(name, _)| name.clone())
+        .collect();
+    // Older clients already removed the conclusion when its sample retired.
+    // The last real check still records which families were present. Queue a
+    // replacement only for such a family, never for metadata-only discovery.
+    let missing: Vec<_> = GROUPS
+        .into_iter()
+        .filter(|group| {
+            (!snapshot.groups.contains_key(*group) || retired.contains(*group))
+                && snapshot
+                    .legacy_admitted_groups
+                    .as_ref()
+                    .map_or(had_verified_group, |legacy| !legacy.contains(*group))
+                && snapshot.model_groups.values().any(|known| known == *group)
+        })
+        .collect();
+    drop(state);
+    // Ranking candidates can scan a large catalog. Request admission shares this lock.
+    let mut replacements = BTreeMap::new();
+    if !missing.is_empty() {
+        for (group, model) in representatives(channel) {
+            if missing.contains(&group.as_str()) {
+                replacements.insert(
+                    group.clone(),
+                    GroupResult {
+                        group,
+                        representative: crate::config::short_model_name(&model)
+                            .to_ascii_lowercase(),
+                        upstream_model: catalog_identity(channel, &model),
+                        status: "deferred".into(),
+                        cause: "representative_changed".into(),
+                        replacement_pending: true,
+                        next_probe_at: crate::now_unix(),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+    if retired.is_empty() && replacements.is_empty() {
+        return;
+    }
     let mut state = store()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(snapshot) = state
         .channels
         .get_mut(&channel.id)
-        .filter(|s| s.fingerprint == fingerprint(channel))
+        .filter(|s| s.fingerprint == identity && s.revision == revision)
     else {
+        // A newer check or catalog reconciliation owns the conclusions.
         return;
     };
-    let before = snapshot.groups.len();
-    let had_verified_group = snapshot.groups.values().any(|g| g.status == "available");
-    snapshot.groups.retain(|_, g| g.applies_to_catalog(channel));
-    let changed = before != snapshot.groups.len();
-    if changed {
-        if had_verified_group && snapshot.legacy_admitted_groups.is_none() {
-            snapshot.legacy_admitted_groups = Some(BTreeSet::new());
-        }
-        snapshot.admission_pending = snapshot
-            .legacy_admitted_groups
-            .as_ref()
-            .is_some_and(BTreeSet::is_empty)
-            && !snapshot.groups.values().any(|g| g.status == "available");
+    snapshot.groups.retain(|name, _| !retired.contains(name));
+    snapshot.groups.extend(replacements);
+    snapshot.revision = snapshot.revision.saturating_add(1);
+    if had_verified_group && snapshot.legacy_admitted_groups.is_none() {
+        snapshot.legacy_admitted_groups = Some(BTreeSet::new());
     }
+    snapshot.admission_pending = snapshot
+        .legacy_admitted_groups
+        .as_ref()
+        .is_some_and(BTreeSet::is_empty)
+        && !snapshot.groups.values().any(|g| g.status == "available");
     drop(state);
-    if changed {
-        persist();
-    }
+    persist();
 }
 
 pub(crate) fn admission_pending(channel: &ChannelConfig) -> bool {
@@ -738,7 +952,8 @@ pub(crate) fn has_check_snapshot(channel: &ChannelConfig) -> bool {
                     matches!(
                         result.status.as_str(),
                         "available" | "suspended" | "inconclusive" | "deferred"
-                    ) && result.applies_to_catalog(channel)
+                    ) && !result.replacement_pending
+                        && result.applies_to_catalog(channel)
                 })
         })
 }
@@ -753,12 +968,12 @@ pub(crate) fn recheck_due(channel: &ChannelConfig, now: i64) -> bool {
             .get(&channel.id)
             .filter(|s| s.fingerprint == fingerprint(channel))
             .is_some_and(|s| {
-                s.groups.values().any(|g| {
-                    g.status == "suspended"
-                        && !g.automatic_confirmed
-                        && g.next_probe_at <= now
-                        && s.last_demand_at >= g.checked_at
-                }) && (s.automatic_window_at <= now - 3600 || s.automatic_attempts < 8)
+                s.groups
+                    .values()
+                    .any(|g| g.automatic_check_due(now, s.last_demand_at))
+                    && (s.automatic_window_at <= now - 3600
+                        || HOURLY_PROBE_BUDGET.saturating_sub(s.automatic_attempts)
+                            >= ATTEMPTS_PER_GROUP)
             })
 }
 
@@ -785,7 +1000,7 @@ pub(crate) fn reserve_offline_recovery_budget(channel: &ChannelConfig) -> usize 
         snapshot.automatic_window_at = now;
         snapshot.automatic_attempts = 0;
     }
-    let reserved = 8_usize.saturating_sub(snapshot.automatic_attempts);
+    let reserved = HOURLY_PROBE_BUDGET.saturating_sub(snapshot.automatic_attempts);
     snapshot.automatic_attempts += reserved;
     drop(state);
     if reserved > 0 {
@@ -847,19 +1062,20 @@ pub(crate) async fn check(channel: &ChannelConfig) -> Report {
             {
                 let now = crate::now_unix();
                 targets.retain(|(group, _)| {
-                    snapshot.groups.get(group).is_some_and(|g| {
-                        g.status == "suspended"
-                            && !g.automatic_confirmed
-                            && g.next_probe_at <= now
-                            && snapshot.last_demand_at >= g.checked_at
-                    })
+                    snapshot
+                        .groups
+                        .get(group)
+                        .is_some_and(|g| g.automatic_check_due(now, snapshot.last_demand_at))
                 });
                 if snapshot.automatic_window_at <= now - 3600 {
                     snapshot.automatic_window_at = now;
                     snapshot.automatic_attempts = 0;
                 }
-                targets.truncate(8_usize.saturating_sub(snapshot.automatic_attempts) / 2);
-                snapshot.automatic_attempts += targets.len() * 2;
+                targets.truncate(
+                    HOURLY_PROBE_BUDGET.saturating_sub(snapshot.automatic_attempts)
+                        / ATTEMPTS_PER_GROUP,
+                );
+                snapshot.automatic_attempts += targets.len() * ATTEMPTS_PER_GROUP;
             } else {
                 targets.clear();
             }
@@ -868,7 +1084,8 @@ pub(crate) async fn check(channel: &ChannelConfig) -> Report {
         // turn an expired suspended group into a 30-second paid polling loop.
         if let Some(snapshot) = state.channels.get_mut(&channel.id) {
             for group in snapshot.groups.values_mut().filter(|g| {
-                g.status == "suspended" && targets.iter().any(|(group, _)| *group == g.group)
+                (g.status == "suspended" || g.replacement_pending)
+                    && targets.iter().any(|(group, _)| *group == g.group)
             }) {
                 group.next_probe_at = group.next_probe_at.max(crate::now_unix() + RECHECK_SECONDS);
             }
@@ -886,30 +1103,41 @@ pub(crate) async fn check(channel: &ChannelConfig) -> Report {
     } else {
         (channel.max_concurrency() as usize).min(4)
     };
-    let mut results = stream::iter(targets.into_iter().map(|(group, model)| async move {
-        // Scoped task-local accounting includes transport and adapter retries; it does not
-        // affect ordinary traffic or credential/catalog POSTs.
-        let ((result, test), used) = crate::upstream_transport::with_probe_budget(
-            2,
-            check_group(channel, group, model, deadline),
-        )
-        .await;
-        (
-            GroupResult {
-                attempts: used,
-                ..result
-            },
-            test,
-        )
-    }))
+    let mut results = stream::iter(targets.into_iter().enumerate().map(
+        |(rank, (group, model))| async move {
+            // Scoped task-local accounting includes transport and adapter retries; it does not
+            // affect ordinary traffic or credential/catalog POSTs.
+            let ((result, test), used) = crate::upstream_transport::with_probe_budget(
+                ATTEMPTS_PER_GROUP,
+                check_group(channel, group, model, deadline),
+            )
+            .await;
+            (
+                rank,
+                GroupResult {
+                    attempts: used,
+                    ..result
+                },
+                test,
+            )
+        },
+    ))
     .buffer_unordered(parallel)
     .collect::<Vec<_>>()
     .await;
-    results.sort_by(|a, b| a.0.group.cmp(&b.0.group));
+    // Protocol verification can issue further requests. Reuse the best
+    // successful representative independently of completion or UI group order.
+    let test = results
+        .iter_mut()
+        .filter(|(_, _, test)| test.is_some())
+        .min_by_key(|(rank, _, _)| *rank)
+        .and_then(|(_, _, test)| test.take());
+    let mut groups: Vec<_> = results.into_iter().map(|(_, group, _)| group).collect();
+    groups.sort_by(|a, b| a.group.cmp(&b.group));
     let report = Report {
-        attempts: results.iter().map(|r| r.0.attempts).sum(),
-        test: results.iter().find_map(|r| r.1.clone()),
-        groups: results.into_iter().map(|r| r.0).collect(),
+        attempts: groups.iter().map(|group| group.attempts).sum(),
+        test,
+        groups,
     };
     let mut state = store()
         .lock()
@@ -961,7 +1189,7 @@ async fn check_group(
         result.message = "waiting for local check capacity; no upstream failure".into();
         return (result, None);
     };
-    for _ in 0..2 {
+    for _ in 0..ATTEMPTS_PER_GROUP {
         let attempt_deadline = deadline.min(tokio::time::Instant::now() + Duration::from_secs(22));
         if tokio::time::Instant::now() >= deadline {
             break;
@@ -978,6 +1206,9 @@ async fn check_group(
         let error = match attempt {
             Ok(Ok(test)) => {
                 result.status = "available".into();
+                result.message.clear();
+                result.cause.clear();
+                result.rule_id.clear();
                 result.next_probe_at = 0;
                 return (result, Some(test));
             }
@@ -998,17 +1229,24 @@ async fn check_group(
         let Some(failure) = error.failure.as_ref().filter(|_| !error.deferred) else {
             if !error.deferred {
                 result.status = "inconclusive".into();
+                // The final attempt has no classified cause of its own.
+                result.cause.clear();
+                result.rule_id.clear();
             }
             break;
         };
         result.cause = failure.cause.clone();
         result.rule_id = failure.rule_id.clone();
+        let delay = failure.retry_after_seconds.unwrap_or(0).max(0);
+        result.next_probe_at = result
+            .next_probe_at
+            .max(crate::now_unix().saturating_add(delay));
         if !failure.group_failure() {
             result.status = "inconclusive".into();
             break;
         }
         valid_failures += 1;
-        if valid_failures == 2 {
+        if valid_failures == ATTEMPTS_PER_GROUP {
             result.status = "suspended".into();
             result.scope_inferred = true;
             result.automatic_confirmed = is_automatic_recheck()
@@ -1018,8 +1256,6 @@ async fn check_group(
                 );
             break;
         }
-        let delay = failure.retry_after_seconds.unwrap_or(0).max(0);
-        result.next_probe_at = result.next_probe_at.max(now.saturating_add(delay));
         // Respect upstream not-before without spending the whole interactive deadline asleep.
         if delay > 2 {
             break;
@@ -1886,6 +2122,72 @@ mod tests {
     }
 
     #[test]
+    fn deferred_replacement_keeps_diagnostics_and_requires_fresh_demand_after_cooldown() {
+        let group = "anthropic_closed";
+        let model = "claude-sonnet-5-5";
+        let mut snapshot = Snapshot {
+            legacy_admitted_groups: Some(BTreeSet::new()),
+            ..Default::default()
+        };
+        let sample = GroupResult {
+            group: group.into(),
+            representative: model.into(),
+            upstream_model: model.into(),
+            status: "deferred".into(),
+            ..Default::default()
+        };
+        snapshot.merge(&[GroupResult {
+            replacement_pending: true,
+            next_probe_at: 100,
+            ..sample.clone()
+        }]);
+        for (status, attempts, cause, retry_at, expected) in [
+            ("deferred", 0, "", 90, 100),
+            ("deferred", 1, "provider_overload", 250, 250),
+            ("inconclusive", 1, "rate_limited", 330, 330),
+            ("inconclusive", 1, "model_capacity", 400, 400),
+            ("inconclusive", 1, "", 420, 420),
+            ("inconclusive", 1, "network_error", 440, 440),
+            ("inconclusive", 1, "timeout", 450, 450),
+            ("inconclusive", 1, "provider_overload", 460, 460),
+        ] {
+            snapshot.merge(&[GroupResult {
+                status: status.into(),
+                attempts,
+                cause: cause.into(),
+                next_probe_at: retry_at,
+                ..sample.clone()
+            }]);
+            let group_state = &snapshot.groups[group];
+            assert_eq!(group_state.cause, cause);
+            assert_eq!(group_state.attempts, attempts);
+            assert_eq!(group_state.next_probe_at, expected);
+            assert!(!group_state.automatic_check_due(expected - 1, expected - 1));
+            assert!(!group_state.automatic_check_due(expected, expected - 1));
+            assert!(group_state.automatic_check_due(expected, expected));
+            assert!(!snapshot.allows(model));
+            snapshot = serde_json::from_slice(&serde_json::to_vec(&snapshot).unwrap()).unwrap();
+            assert!(snapshot.groups[group].replacement_pending);
+        }
+        for (status, cause, admitted) in [
+            ("inconclusive", "", false),
+            ("inconclusive", "request_invalid", false),
+            ("inconclusive", "model_entitlement", false),
+            ("available", "", true),
+        ] {
+            let mut finished = snapshot.clone();
+            finished.merge(&[GroupResult {
+                status: status.into(),
+                cause: cause.into(),
+                ..sample.clone()
+            }]);
+            assert!(!finished.groups[group].replacement_pending);
+            assert!(!finished.groups[group].automatic_check_due(500, 500));
+            assert_eq!(finished.allows(model), admitted);
+        }
+    }
+
+    #[test]
     fn suspended_group_survives_catalog_gap_and_restart_until_successful_check() {
         let mut channel = crate::default_config().channels.remove(0);
         channel.id = "availability-retired-representative".into();
@@ -1936,6 +2238,111 @@ mod tests {
         }]);
         assert!(restored.allows("claude-sonnet-5.5"));
         state.channels.remove(&channel.id);
+    }
+
+    #[tokio::test]
+    async fn confirming_failure_honors_the_upstreams_latest_retry_after() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use warp::Filter;
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let route = warp::post().map(move || {
+            let retry_after = if attempts.fetch_add(1, Ordering::Relaxed) == 0 { "0" } else { "7200" };
+            let body = warp::reply::json(&serde_json::json!({"error":{"message":"User location is not supported for the API use."}}));
+            warp::reply::with_header(warp::reply::with_status(body, warp::http::StatusCode::BAD_REQUEST), "Retry-After", retry_after)
+        });
+        let (addr, server) = crate::bind_ephemeral!(route, ([127, 0, 0, 1], 0));
+        let server = tokio::spawn(server);
+        let mut channel = crate::channel_from_supplier(
+            "confirming-retry-after".into(),
+            &crate::default_supplier_config(),
+        );
+        channel.set_source_driver(crate::source_driver::SourceDriverId::CustomEndpoint);
+        channel.surface_bindings = crate::source_driver_surface_bindings(
+            channel.source_driver(),
+            &format!("http://{addr}"),
+        );
+        channel.models = vec!["gemini-flash-lite".into()];
+        let started = crate::now_unix();
+        let report = check(&channel).await;
+        assert_eq!(report.attempts, 2, "{report:?}");
+        assert_eq!(report.groups[0].status, "suspended");
+        assert!(
+            report.groups[0].next_probe_at >= started + 7200,
+            "{report:?}"
+        );
+        server.abort();
+        store().lock().unwrap().channels.remove(&channel.id);
+    }
+
+    #[tokio::test]
+    async fn retired_representative_recovers_only_its_family_on_demand() {
+        use warp::Filter;
+        let route = warp::post().and(warp::body::json()).map(|body: serde_json::Value| {
+            assert_eq!(body["model"], "claude-sonnet-5-5");
+            warp::reply::json(&serde_json::json!({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"OK"}}]}))
+        });
+        let (addr, server) = crate::bind_ephemeral!(route, ([127, 0, 0, 1], 0));
+        let server = tokio::spawn(server);
+        let mut channel = crate::channel_from_supplier(
+            "retired-group-recovery".into(),
+            &crate::default_supplier_config(),
+        );
+        channel.set_source_driver(crate::source_driver::SourceDriverId::CustomEndpoint);
+        channel.surface_bindings = crate::source_driver_surface_bindings(
+            channel.source_driver(),
+            &format!("http://{addr}"),
+        );
+        let gemini = "gemini-4-hydrogen";
+        let old = "claude-sonnet-4-6";
+        let new = "claude-sonnet-5-5";
+        channel.models = vec![gemini.into(), new.into()];
+        // The previous release may already have discarded the retired sample.
+        for already_removed in [false, true] {
+            let mut snapshot = Snapshot {
+                fingerprint: fingerprint(&channel),
+                model_groups: [old, gemini]
+                    .into_iter()
+                    .map(|m| (m.into(), group(m).into()))
+                    .collect(),
+                legacy_admitted_groups: Some(BTreeSet::new()),
+                ..Default::default()
+            };
+            for model in [old, gemini] {
+                if model == old && already_removed {
+                    continue;
+                }
+                snapshot.merge(&[GroupResult {
+                    group: group(model).into(),
+                    representative: model.into(),
+                    upstream_model: model.into(),
+                    status: "available".into(),
+                    ..Default::default()
+                }]);
+            }
+            store()
+                .lock()
+                .unwrap()
+                .channels
+                .insert(channel.id.clone(), snapshot);
+            reconcile_catalog(&channel);
+            assert_eq!(effective_models(&channel, channel.models.clone()), [gemini]);
+            assert!(!recheck_due(&channel, crate::now_unix()));
+            note_activity(&channel);
+            assert!(recheck_due(&channel, crate::now_unix()));
+            reconcile_catalog(&channel);
+            let result = automatic_recheck(check(&channel)).await;
+            assert_eq!(result.attempts, 1, "{result:?}");
+            assert_eq!(result.groups.len(), 1);
+            assert_eq!(result.groups[0].status, "available");
+            assert_eq!(result.groups[0].representative, new);
+            assert_eq!(
+                effective_models(&channel, channel.models.clone()),
+                [gemini, new]
+            );
+            assert!(!recheck_due(&channel, crate::now_unix() + RECHECK_SECONDS));
+        }
+        server.abort();
+        store().lock().unwrap().channels.remove(&channel.id);
     }
 
     #[test]
@@ -2115,6 +2522,154 @@ mod tests {
         assert_eq!(selected.len(), 4);
         assert!(selected.iter().any(|(_, m)| m == "qwen-27b"));
         assert!(selected.iter().any(|(_, m)| m == "claude-haiku-4-5"));
+        assert!(selected.iter().any(|(_, m)| m == "gemini-flash-lite"));
+        assert!(selected.iter().any(|(_, m)| m == "gpt-mini"));
+    }
+
+    #[test]
+    fn agy_representatives_follow_the_offered_models_and_catalog_quotes() {
+        let mut channel = crate::default_config().channels.remove(0);
+        channel.set_source_driver(crate::source_driver::SourceDriverId::GeminiSubscription);
+        channel.subscription.antigravity_agy = true;
+        channel.models = [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen-high",
+            "gemini-4-hydrogen-low",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-pro-orchestrator",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        channel.capability_profiles.clear();
+        let google = |channel: &ChannelConfig| {
+            representatives(channel)
+                .into_iter()
+                .find(|(group, _)| group == "google_closed")
+                .unwrap()
+                .1
+        };
+        assert_eq!(google(&channel), "gemini-4-hydrogen");
+        // A new preference on its own does not retire the previous successful sample.
+        let previous = GroupResult {
+            representative: "gemini-4-carbon".into(),
+            upstream_model: "gemini-4-carbon".into(),
+            status: "available".into(),
+            ..Default::default()
+        };
+        assert!(previous.applies_to_catalog(&channel));
+        channel.models.retain(|model| model != "gemini-4-hydrogen");
+        assert_eq!(google(&channel), "gemini-4-hydrogen-low");
+        channel
+            .models
+            .retain(|model| !model.starts_with("gemini-4-hydrogen"));
+        assert_eq!(google(&channel), "gemini-4-neon");
+        channel.models.push("gemini-3.8-flash".into());
+        assert_eq!(google(&channel), "gemini-3.8-flash");
+
+        for (model, cost) in [("gemini-4-carbon", 5), ("gemini-3.8-flash", 10)] {
+            channel
+                .capability_profiles
+                .push(crate::model::ChannelCapabilityProfile {
+                    catalog_metadata: true,
+                    model_pattern: model.into(),
+                    probe_cost_nanos: Some(cost),
+                    ..Default::default()
+                });
+        }
+        assert_eq!(google(&channel), "gemini-4-carbon", "channel quote wins");
+        let mut repeated = channel.capability_profiles.last().unwrap().clone();
+        repeated.model_pattern = "gemini-4-carbon".into();
+        repeated.probe_cost_nanos = None;
+        channel.capability_profiles.push(repeated);
+        assert_eq!(
+            google(&channel),
+            "gemini-4-carbon",
+            "a second protocol can omit the quote"
+        );
+        channel.capability_profiles[0].probe_cost_nanos = Some(10);
+        assert_eq!(
+            google(&channel),
+            "gemini-3.8-flash",
+            "equal quotes use tier order"
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_probes_follow_the_effective_tiers_and_member_order() {
+        use crate::model::{LocalModelCompatibilityProfile, ModelCompatibilityGroupConfig};
+        let mut config = crate::default_config();
+        config.allow_model_equivalence = false;
+        config.account_platform_id = "probe-platform".into();
+        config.account_user_id = "probe-user".into();
+        let profile_key = "probe-platform::probe-user";
+        config.model_compatibility_profiles.insert(
+            profile_key.into(),
+            LocalModelCompatibilityProfile {
+                model_groups: vec![
+                    ModelCompatibilityGroupConfig {
+                        models: vec!["gemini-a".into()],
+                        ..Default::default()
+                    },
+                    ModelCompatibilityGroupConfig {
+                        models: vec!["gemini-b".into(), "gemini-c".into(), "gemini-absent".into()],
+                        match_models: vec!["gemini-selector".into()],
+                        ..Default::default()
+                    },
+                    ModelCompatibilityGroupConfig {
+                        models: vec!["gemini-disabled".into()],
+                        disabled: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let mut channel = crate::default_config().channels.remove(0);
+        channel.upstream_model.clear();
+        channel.public_model.clear();
+        channel.models = [
+            "gemini-a",
+            "gemini-b",
+            "GEMINI-C",
+            "gemini-disabled",
+            "gemini-selector",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let selected = || async {
+            let model = crate::detection::pick_primary_model(&channel.models, &channel);
+            assert_eq!(
+                representatives(&channel),
+                [("google_closed".to_owned(), model.clone())]
+            );
+            model
+        };
+        let original = ProbeModelOrder::from_config(Some(&config));
+        let groups = &mut config
+            .model_compatibility_profiles
+            .get_mut(profile_key)
+            .unwrap()
+            .model_groups;
+        groups[1].models.swap(0, 1);
+        let reordered = ProbeModelOrder::from_config(Some(&config));
+        // Concurrent checks see the list that was active when each began.
+        let (first, second) = tokio::join!(original.scope(selected()), reordered.scope(selected()));
+        assert_eq!(first, "GEMINI-C");
+        assert_eq!(second, "gemini-b");
+
+        channel.upstream_model = "gemini-a".into();
+        ProbeModelOrder::from_config(Some(&config))
+            .scope(async {
+                assert_eq!(
+                    crate::detection::pick_primary_model(&channel.models, &channel),
+                    "gemini-a"
+                );
+                assert_eq!(representatives(&channel)[0].1, "gemini-b");
+            })
+            .await;
     }
 
     #[test]
@@ -2136,12 +2691,11 @@ mod tests {
             selected,
             vec![("other".to_string(), "deepseek-v4.1-flash".to_string())]
         );
-        assert_eq!(
-            candidate_rank("deepseek-v4.1-flash-free").0,
-            1,
+        assert!(
+            candidate_rank("deepseek-v4.1-flash-free", None, None).unstable,
             "OpenCode's terminal -free marker should be treated like :free"
         );
-        assert_eq!(candidate_rank("deepseek-v4.1-flash").0, 0);
+        assert!(!candidate_rank("deepseek-v4.1-flash", None, None).unstable);
     }
 
     #[test]
@@ -2173,13 +2727,18 @@ mod tests {
         let mode = Arc::new(AtomicUsize::new(0));
         let (captured_calls, captured_active, captured_peak, captured_mode) =
             (calls.clone(), active.clone(), peak.clone(), mode.clone());
+        let first_pair = Arc::new(tokio::sync::Barrier::new(2));
         let routes = warp::post().and(warp::body::json()).and_then(move |body: serde_json::Value| {
             let (calls, active, peak, mode) = (captured_calls.clone(), captured_active.clone(), captured_peak.clone(), captured_mode.clone());
+            let first_pair = first_pair.clone();
             async move {
-                calls.fetch_add(1, Ordering::SeqCst);
+                let index = calls.fetch_add(1, Ordering::SeqCst);
                 let in_flight = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(in_flight, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                if index < 2 {
+                    tokio::time::timeout(Duration::from_secs(10), first_pair.wait())
+                        .await.expect("two groups can probe concurrently");
+                }
                 active.fetch_sub(1, Ordering::SeqCst);
                 let model = body["model"].as_str().unwrap_or("");
                 let other = group(model) == "other";
@@ -2221,9 +2780,18 @@ mod tests {
         channel.public_model = "claude-opus-future".into();
         channel.upstream_model = channel.public_model.clone();
         channel.v2.max_concurrency = 2;
+        channel
+            .capability_profiles
+            .push(crate::model::ChannelCapabilityProfile {
+                catalog_metadata: true,
+                model_pattern: "gpt-luna".into(),
+                probe_cost_nanos: Some(1),
+                ..Default::default()
+            });
         let source = channel.models.clone();
         let report = check(&channel).await;
         assert_eq!(report.attempts, 7, "{report:?}");
+        assert_eq!(report.test.as_ref().unwrap().model, "qwen-27b");
         assert_eq!(calls.load(Ordering::SeqCst), 7);
         assert_eq!(peak.load(Ordering::SeqCst), 2);
         assert_eq!(active.load(Ordering::SeqCst), 0);
@@ -2289,6 +2857,13 @@ mod tests {
         mode.store(1, Ordering::SeqCst);
         let report = check(&channel).await;
         assert_eq!(report.attempts, 4);
+        assert_eq!(report.test.as_ref().unwrap().model, "gpt-luna");
+        assert!(
+            report
+                .groups
+                .windows(2)
+                .all(|pair| pair[0].group < pair[1].group)
+        );
         assert_eq!(effective_models(&channel, source.clone()), source);
         mode.store(2, Ordering::SeqCst);
         let report = check(&channel).await;

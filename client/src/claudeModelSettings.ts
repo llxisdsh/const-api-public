@@ -1,9 +1,12 @@
+import type { ModelCompatibilityPolicyState } from "./appTypes";
+
 export const CLAUDE_MODEL_AUTO = "";
-export const CLAUDE_MODEL_FOLLOW_MAIN = "__const_follow_main__";
+const LEGACY_CLAUDE_MODEL_FOLLOW_MAIN = "__const_follow_main__";
 
 export type ClaudeModelSettings = {
   main: string;
   opus: string;
+  fable: string;
   sonnet: string;
   haiku: string;
 };
@@ -11,14 +14,30 @@ export type ClaudeModelSettings = {
 export const DEFAULT_CLAUDE_MODEL_SETTINGS: ClaudeModelSettings = {
   main: CLAUDE_MODEL_AUTO,
   opus: CLAUDE_MODEL_AUTO,
+  fable: CLAUDE_MODEL_AUTO,
   sonnet: CLAUDE_MODEL_AUTO,
   haiku: CLAUDE_MODEL_AUTO,
 };
 
 const CLAUDE_MODEL_SETTINGS_KEY = "const-api:claude-model-settings:v1";
 
-function normalizedChoice(value: unknown, fallback: string) {
-  return typeof value === "string" ? value.trim() : fallback;
+export function claudeModelListStatus(
+  policy: Pick<ModelCompatibilityPolicyState, "status" | "syncError" | "platformSyncAvailable" | "localModelReadinessPending">,
+  expectsPlatform: boolean,
+  accountReady = true,
+): ModelCompatibilityPolicyState["status"] {
+  if (!accountReady) return "loading";
+  // A usable local policy may still be returned when the platform read failed.
+  if (policy.status === "ready" && (policy.syncError || (expectsPlatform && policy.platformSyncAvailable === false))) {
+    return "error";
+  }
+  if (policy.status === "ready" && policy.localModelReadinessPending) return "loading";
+  return policy.status;
+}
+
+function normalizedChoice(value: unknown) {
+  const model = typeof value === "string" ? value.trim() : CLAUDE_MODEL_AUTO;
+  return model === LEGACY_CLAUDE_MODEL_FOLLOW_MAIN ? CLAUDE_MODEL_AUTO : model;
 }
 
 export function normalizeClaudeModelSettings(value: unknown): ClaudeModelSettings {
@@ -26,18 +45,20 @@ export function normalizeClaudeModelSettings(value: unknown): ClaudeModelSetting
     return { ...DEFAULT_CLAUDE_MODEL_SETTINGS };
   }
   const candidate = value as Partial<Record<keyof ClaudeModelSettings, unknown>>;
-  const main = normalizedChoice(candidate.main, CLAUDE_MODEL_AUTO);
-  const normalizedMain = main === CLAUDE_MODEL_FOLLOW_MAIN ? CLAUDE_MODEL_AUTO : main;
-  const normalizedRole = (value: unknown) => {
-    const role = normalizedChoice(value, CLAUDE_MODEL_AUTO);
-    return role === CLAUDE_MODEL_FOLLOW_MAIN ? normalizedMain : role;
-  };
   return {
-    main: normalizedMain,
-    opus: normalizedRole(candidate.opus),
-    sonnet: normalizedRole(candidate.sonnet),
-    haiku: normalizedRole(candidate.haiku),
+    main: normalizedChoice(candidate.main),
+    opus: normalizedChoice(candidate.opus),
+    fable: normalizedChoice(candidate.fable),
+    sonnet: normalizedChoice(candidate.sonnet),
+    haiku: normalizedChoice(candidate.haiku),
   };
+}
+
+export function desktopMappingFromStatus(encoded?: string): ClaudeModelSettings {
+  if (encoded) {
+    try { return normalizeClaudeModelSettings(JSON.parse(encoded)); } catch { /* Older or incomplete status. */ }
+  }
+  return { ...DEFAULT_CLAUDE_MODEL_SETTINGS };
 }
 
 export function readClaudeModelSettings(): ClaudeModelSettings {
@@ -68,6 +89,7 @@ export function claudeModelSettingsEqual(
 ) {
   return left.main === right.main
     && left.opus === right.opus
+    && left.fable === right.fable
     && left.sonnet === right.sonnet
     && left.haiku === right.haiku;
 }

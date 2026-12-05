@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import azureIconUrl from "../assets/tool-icons/azure.svg";
 import abacusIconUrl from "../assets/tool-icons/abacus.png";
+import antigravityIconUrl from "../assets/tool-icons/antigravity.svg";
 import commandCodeIconUrl from "../assets/tool-icons/commandcode.svg";
 import groqIconUrl from "../assets/tool-icons/groq.svg";
 import kiloIconUrl from "../assets/tool-icons/kilo.svg";
@@ -30,6 +31,7 @@ import deepseekHarnessIconUrl from "../assets/tool-icons/deepseek-harness.svg";
 import geminiIconUrl from "../assets/tool-icons/gemini.svg";
 import gooseIconUrl from "../assets/tool-icons/goose.svg";
 import grokIconUrl from "../assets/tool-icons/grok.svg";
+import grokBuildIconUrl from "../assets/tool-icons/grok-build.svg";
 import hermesIconUrl from "../assets/tool-icons/hermesagent.png";
 // Desktop foreground marks; source/provenance lives in each SVG.
 import kimiIconUrl from "../assets/tool-icons/kimi-code.svg";
@@ -71,7 +73,6 @@ import {
 } from "../toolMenuPresentation";
 import {
   CLAUDE_MODEL_AUTO,
-  CLAUDE_MODEL_FOLLOW_MAIN,
   type ClaudeModelSettings,
 } from "../claudeModelSettings";
 import { DialogBackdrop } from "../DialogBackdrop";
@@ -82,6 +83,7 @@ import type {
   ChannelCapabilityProfile,
   ConfirmDialogState,
   CustomBrandIcon,
+  ModelCompatibilityPolicyState,
 } from "../appTypes";
 
 const TOOL_MENU_EDGE_INSET = 12;
@@ -625,81 +627,77 @@ export function CodexModelSourcePanel({ value, disabled, onChange }: {
   );
 }
 
-type ClaudeModelRole = "opus" | "sonnet" | "haiku";
+type ClaudeModelRole = Exclude<keyof ClaudeModelSettings, "main">;
 
 export function ClaudeModelSettingsPanel({
+  desktop = false,
   settings,
   models,
   onWatchModels,
-  loading,
+  modelStatus,
+  mappingNeedsRepair = false,
   changed,
   disabled,
   onChange,
 }: {
+  desktop?: boolean;
   settings: ClaudeModelSettings;
   models: string[];
   onWatchModels: () => () => void;
-  loading: boolean;
+  modelStatus: ModelCompatibilityPolicyState["status"];
+  mappingNeedsRepair?: boolean;
   changed: boolean;
   disabled: boolean;
   onChange: (settings: ClaudeModelSettings) => void;
 }) {
   const { t } = useTranslation();
   useEffect(onWatchModels, [onWatchModels]);
-  const availableModels = Array.from(new Set(models
-    .map((model) => model.trim())
-    .filter(Boolean)));
-  const availableModelSet = new Set(availableModels);
-  const modelOptions = availableModels.map((model) => ({ value: model, label: model }));
-  const withCurrentModel = (value: string, options: Array<{ value: string; label: string; disabled?: boolean }>) => {
-    if (!value
-      || availableModelSet.has(value)
-      || options.some((option) => option.value === value)) {
-      return options;
+  const availableModels = React.useMemo(() => {
+    const byId = new Map<string, string>();
+    for (const model of models) {
+      const id = model.trim();
+      if (id) byId.set(id.toLowerCase(), id);
     }
-    return [{
-      value,
-      label: t("access.claudeModels.unavailableModel", { model: value }),
-      disabled: true,
-    }, ...options];
+    return byId;
+  }, [models]);
+  const modelOptions = React.useMemo(() => [
+    { value: CLAUDE_MODEL_AUTO, label: t(desktop ? "access.claudeModels.noMapping" : "access.claudeModels.auto") },
+    ...Array.from(availableModels.values(), model => ({ value: model, label: model })),
+  ], [availableModels, desktop, t]);
+  const choiceFor = (saved: string) => {
+    const listed = availableModels.get(saved.toLowerCase());
+    if (!saved || listed) return { value: listed ?? saved, options: modelOptions };
+    const missing = modelStatus === "ready";
+    return {
+      value: saved,
+      options: [{
+        value: saved,
+        label: missing ? t("access.claudeModels.unavailableModel", { model: saved }) : saved,
+        disabled: missing,
+      }, ...modelOptions],
+    };
   };
-  const mainOptions = withCurrentModel(settings.main, [
-    { value: CLAUDE_MODEL_AUTO, label: t("access.claudeModels.auto") },
-    ...modelOptions,
-  ]);
-  const roleOptions = (value: string) => withCurrentModel(value, [
-    { value: CLAUDE_MODEL_AUTO, label: t("access.claudeModels.auto") },
-    ...modelOptions,
-  ]);
   const roles: Array<{ id: ClaudeModelRole; label: string }> = [
     { id: "opus", label: "Opus" },
+    { id: "fable", label: "Fable" },
     { id: "sonnet", label: "Sonnet" },
     { id: "haiku", label: "Haiku" },
   ];
-  const visibleRoleValue = (role: ClaudeModelRole) => (
-    settings[role] === CLAUDE_MODEL_FOLLOW_MAIN ? settings.main : settings[role]
-  );
   return (
     <div className="tool-model-settings">
       <div className="claude-model-settings-heading">
-        <span className="tool-model-settings-title" title={t("access.claudeModels.title")}>{t("access.claudeModels.title")}</span>
+        <span className="tool-model-settings-title">{t(desktop ? "access.claudeModels.mappingTitle" : "access.claudeModels.title")}</span>
         {changed && <small>{t("labels.toolMenu.pendingApply")}</small>}
       </div>
       <div className="claude-model-field">
         <span title={t("access.claudeModels.main")}>{t("access.claudeModels.main")}</span>
         <CompactChoiceMenu
           className="tool-menu-choice"
-          ariaLabel={t("access.claudeModels.mainAria")}
-          value={settings.main}
-          options={mainOptions}
+          ariaLabel={t(desktop ? "access.claudeModels.desktopMainAria" : "access.claudeModels.mainAria")}
+          {...choiceFor(settings.main)}
           disabled={disabled}
           floating
-          onChange={(main) => onChange({
-            main,
-            opus: main,
-            sonnet: main,
-            haiku: main,
-          })}
+          onChange={(main) => onChange({ ...settings, main })}
         />
       </div>
       <details className="claude-role-models">
@@ -708,15 +706,14 @@ export function ClaudeModelSettingsPanel({
         </summary>
         <div className="claude-role-model-fields">
           {roles.map(({ id, label }) => {
-            const value = visibleRoleValue(id);
+            const value = settings[id];
             return (
               <div className="claude-model-field claude-role-model-field" key={id}>
                 <span title={label}>{label}</span>
                 <CompactChoiceMenu
                   className="tool-menu-choice"
                   ariaLabel={t("access.claudeModels.roleAria", { role: label })}
-                  value={value}
-                  options={roleOptions(value)}
+                  {...choiceFor(value)}
                   disabled={disabled}
                   floating
                   onChange={(nextValue) => onChange({ ...settings, [id]: nextValue })}
@@ -727,11 +724,11 @@ export function ClaudeModelSettingsPanel({
         </div>
       </details>
       <p className="claude-model-settings-hint">
-        {loading
-          ? t("access.claudeModels.loading")
-          : availableModels.length === 0
-            ? t("access.claudeModels.empty")
-            : t("access.claudeModels.compatibilityHint")}
+        {mappingNeedsRepair ? t("access.claudeModels.repairMapping")
+          : modelStatus === "error" ? t("access.claudeModels.unconfirmed")
+          : modelStatus === "idle" || modelStatus === "loading" ? t("access.claudeModels.loading")
+          : availableModels.size === 0 ? t("access.claudeModels.empty")
+          : t(desktop ? "access.claudeModels.mappingHint" : "access.claudeModels.settingsHint")}
       </p>
     </div>
   );
@@ -1621,10 +1618,14 @@ export function customBrandIconUrl(icon: CustomBrandIcon) {
       return deepseekHarnessIconUrl;
     case "gemini":
       return geminiIconUrl;
+    case "antigravity":
+      return antigravityIconUrl;
     case "goose":
       return gooseIconUrl;
     case "grok":
       return grokIconUrl;
+    case "grok-build":
+      return grokBuildIconUrl;
     case "hermes":
       return hermesIconUrl;
     case "kimi":

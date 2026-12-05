@@ -1081,6 +1081,9 @@ fn subscription_probe_failure_message(
         .map(str::to_string)
         .or_else(|| extract_any_content(raw))
         .unwrap_or_else(|| "upstream request failed".to_string());
+    if payload.get("failure_stage").and_then(serde_json::Value::as_str) == Some("local_admission") {
+        return content;
+    }
     let error_type = error
         .get("type")
         .and_then(serde_json::Value::as_str)

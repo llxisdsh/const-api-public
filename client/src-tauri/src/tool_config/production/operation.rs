@@ -1685,7 +1685,11 @@ fn launch_claude_code_program_inner(
     };
 
     let path = command_launch_path(&path);
-    let envs = claude_code_child_environment(&root_url, api_key);
+    let settings = read_json_or_default(
+        &home_dir().join(".claude/settings.json"),
+        serde_json::Value::Null,
+    )?;
+    let envs = claude_code_child_environment(&root_url, api_key, &settings)?;
     launch_command_tool_with_env(
         "claude",
         &path,
@@ -1702,12 +1706,24 @@ fn launch_claude_code_program_inner(
 fn claude_code_child_environment<'a>(
     root_url: &'a str,
     api_key: &'a str,
-) -> [(&'static str, &'a str); 3] {
-    [
+    settings: &'a serde_json::Value,
+) -> Result<Vec<(&'static str, &'a str)>> {
+    let mut envs = vec![
         ("ANTHROPIC_BASE_URL", root_url),
         ("ANTHROPIC_AUTH_TOKEN", api_key),
         ("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "1"),
-    ]
+    ];
+    // In host-managed mode Claude Code reads these overrides from the process environment.
+    for path in CLAUDE_MODEL_CONFIG_PATHS {
+        let name = path[1];
+        if let Some(value) = settings["env"].get(name) {
+            let model = value.as_str().ok_or_else(|| anyhow!("CLAUDE_MODEL_INVALID: {name}"))?;
+            if let Some(model) = normalized_claude_model_choice(model, name)? {
+                envs.push((name, model));
+            }
+        }
+    }
+    Ok(envs)
 }
 
 pub(crate) fn launch_claude_science_program_for_atomic_operation(

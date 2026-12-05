@@ -80,40 +80,68 @@ fn canonicalize_value(value: &Value, path: &str, depth: usize) -> Result<Value, 
             "schema nesting exceeds the conversion limit",
         ));
     }
-    match value {
-        Value::Object(object) => canonicalize_object(object, path, depth),
-        Value::Array(items) => items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| canonicalize_value(item, &format!("{path}[{index}]"), depth + 1))
-            .collect::<Result<Vec<_>, _>>()
-            .map(Value::Array),
-        _ => Ok(value.clone()),
-    }
-}
-
-fn canonicalize_object(
-    object: &Map<String, Value>,
-    path: &str,
-    depth: usize,
-) -> Result<Value, SchemaError> {
+    let Some(object) = value.as_object() else {
+        return Ok(value.clone());
+    };
+    let mut output = Map::new();
     let mut keys = object.keys().collect::<Vec<_>>();
     keys.sort_unstable();
-    let mut output = Map::new();
     for key in keys {
         let value = &object[key];
         if is_empty_metadata(key, value) {
             continue;
         }
         let child_path = format!("{path}.{}", escape_path_key(key));
-        let canonical = if key == "required" {
-            canonicalize_required(value, &child_path)?
-        } else {
-            canonicalize_value(value, &child_path, depth + 1)?
+        let normalized = match key.as_str() {
+            "required" => canonicalize_required(value, &child_path)?,
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                let schemas = value.as_object().ok_or_else(|| {
+                    SchemaError::new(
+                        "properties_not_object",
+                        &child_path,
+                        "expected a map of schemas",
+                    )
+                })?;
+                let mut children = Map::new();
+                let mut names = schemas.keys().collect::<Vec<_>>();
+                names.sort_unstable();
+                for name in names {
+                    let normalized = canonicalize_value(
+                        &schemas[name],
+                        &format!("{child_path}.{}", escape_path_key(name)),
+                        depth + 1,
+                    )?;
+                    children.insert(name.clone(), normalized);
+                }
+                Value::Object(children)
+            }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items" if value.is_array() => {
+                let mut children = Vec::new();
+                for (i, child) in value.as_array().into_iter().flatten().enumerate() {
+                    children.push(canonicalize_value(
+                        child,
+                        &format!("{child_path}[{i}]"),
+                        depth + 1,
+                    )?);
+                }
+                Value::Array(children)
+            }
+            "items"
+            | "additionalItems"
+            | "additionalProperties"
+            | "unevaluatedProperties"
+            | "unevaluatedItems"
+            | "contains"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "propertyNames" => canonicalize_value(value, &child_path, depth + 1)?,
+            // Annotations, defaults, examples and vendor keywords are instance data.
+            _ => value.clone(),
         };
-        output.insert(key.clone(), canonical);
+        output.insert(key.clone(), normalized);
     }
-    validate_properties_and_required(&output, path)?;
     Ok(Value::Object(output))
 }
 
@@ -137,35 +165,6 @@ fn canonicalize_required(value: &Value, path: &str) -> Result<Value, SchemaError
         names.insert(name.to_string());
     }
     Ok(Value::Array(names.into_iter().map(Value::String).collect()))
-}
-
-fn validate_properties_and_required(
-    object: &Map<String, Value>,
-    path: &str,
-) -> Result<(), SchemaError> {
-    let properties = match object.get("properties") {
-        Some(Value::Object(properties)) => Some(properties),
-        Some(_) => {
-            return Err(SchemaError::new(
-                "properties_not_object",
-                format!("{path}.properties"),
-                "properties must be an object",
-            ));
-        }
-        None => None,
-    };
-    if let Some(required) = object.get("required").and_then(Value::as_array) {
-        for name in required.iter().filter_map(Value::as_str) {
-            if !properties.is_some_and(|properties| properties.contains_key(name)) {
-                return Err(SchemaError::new(
-                    "required_property_missing",
-                    format!("{path}.required"),
-                    format!("required property {name:?} is not declared in properties"),
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 fn is_empty_metadata(key: &str, value: &Value) -> bool {
@@ -222,14 +221,20 @@ mod tests {
     }
 
     #[test]
-    fn schema_validation_rejects_inconsistent_required_and_non_object_tool_roots() {
-        let missing = canonicalize_schema(&json!({
-            "type":"object",
-            "properties":{"known":{"type":"string"}},
-            "required":["missing"]
-        }))
-        .unwrap_err();
-        assert_eq!(missing.code(), "required_property_missing");
+    fn schema_keywords_are_scoped_to_schema_nodes() {
+        let schema = json!({
+            "properties":{"required":{"type":"boolean"}, "title":{"type":"string"}},
+            "anyOf":[{"required":["required"]},{"required":["another"]}],
+            "$defs":{"properties":{"type":"string"}},
+            "default":{"required":false,"title":""}
+        });
+        assert_eq!(canonicalize_schema(&schema).unwrap(), schema);
+        assert_eq!(
+            canonicalize_schema(&json!({"required":true}))
+                .unwrap_err()
+                .code(),
+            "required_not_array"
+        );
 
         let non_object = canonicalize_tool_schema(&json!({"type":"string"})).unwrap_err();
         assert_eq!(non_object.code(), "tool_schema_not_object");

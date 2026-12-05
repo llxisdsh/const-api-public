@@ -588,6 +588,12 @@ pub(crate) struct SupplierQuicUrl {
 
 pub(crate) type SupplierOutbound = mpsc::Sender<SupplierMessage>;
 
+tokio::task_local! {
+    // The adapter's one-slot in-process mailbox is consumed before its output
+    // enters the supplier tunnel. Only the actual tunnel frames need ACK credit.
+    pub(crate) static IN_PROCESS_SUPPLIER_OUTPUT: SupplierOutbound;
+}
+
 pub(crate) const SUPPLIER_STREAM_SEQUENCE_FIELD: &str = "_const_stream_seq";
 pub(crate) const SUPPLIER_STREAM_EXECUTION_ID_FIELD: &str = "_const_execution_id";
 const SUPPLIER_STREAM_ACK_FIELD: &str = "seq";
@@ -1356,6 +1362,9 @@ pub(crate) async fn send_supplier_message(
     outbound: &SupplierOutbound,
     mut msg: SupplierMessage,
 ) -> Result<()> {
+    if IN_PROCESS_SUPPLIER_OUTPUT.try_with(|local| local.same_channel(outbound)).unwrap_or(false) {
+        return outbound.send(msg).await.map_err(|_| anyhow!("supplier turn closed"));
+    }
     let pending_supplier_output = crate::update_activity::track_supplier_output_before_send();
     reserve_supplier_output(outbound, &mut msg).await?;
     let request_id = msg.id.clone();

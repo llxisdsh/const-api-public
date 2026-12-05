@@ -1,6 +1,6 @@
 [package]
 name = "const-api-local"
-version = "0.1.69"
+version = "0.1.70"
 description = "CONST API local-only source build"
 license = "MIT"
 edition = "2024"
@@ -36,13 +36,15 @@ wreq = { version = "0.16.3", default-features = false, features = ["tokio-rt", "
 ring = "0.17"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+# A tool schema may distinguish adjacent f64 values at an exclusive bound.
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+jsonschema = { version = "0.63.2", default-features = false }
 serde_yaml = "0.9"
 semver = "1"
-time = { version = "0.3", features = ["local-offset", "parsing"] }
+time = { version = "0.3", features = ["local-offset", "parsing", "formatting"] }
 tauri = { version = "2.12", features = ["image-png", "tray-icon"] }
 toml_edit = { version = "0.25", features = ["serde"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "io-util", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "io-util", "process", "time"] }
 # Share Rustls with HTTPS/QUIC. Native TLS additionally links system OpenSSL on
 # Linux, whose libssl/libcrypto names collide with BoringSSL's static archives.
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
@@ -50,6 +52,7 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 codex-tokio-tungstenite = { package = "tokio-tungstenite", git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7447c427513cfe685f236e1ac0513c4ea3dd9c0b", features = ["proxy", "rustls-tls-native-roots"] }
 codex-tungstenite = { package = "tungstenite", git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "bc589d684755a8c02da0fc7e58d0861cbfc306f1", features = ["deflate", "proxy"] }
 futures-util = "0.3"
+h2 = "0.4"
 h3 = "0.0.8"
 http = "1"
 hyper-util = { version = "0.1.21", features = ["client-proxy", "client-proxy-system"] }
@@ -69,6 +72,7 @@ sha2 = "0.11.1"
 hex = "0.4.3"
 ed25519-dalek = "3"
 base64 = "0.23"
+imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "webp"] }
 rand = "0.10"
 tempfile = "3"
 quinn = { version = "0.11.12", default-features = false, features = ["ring", "runtime-tokio", "rustls-ring"] }

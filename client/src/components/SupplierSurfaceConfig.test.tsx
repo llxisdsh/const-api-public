@@ -88,8 +88,11 @@ describe("SupplierSurfaceConfig", () => {
       }
       expect(screen.queryByText("Anthropic API")).not.toBeInTheDocument();
       expect(screen.queryByText("Base URL")).not.toBeInTheDocument();
+      if (driver.id === "gemini_subscription") {
+        expect(screen.getByText("Antigravity CLI（agy）· ACP")).toBeVisible();
+      }
       if (driver.id === "cursor_subscription") {
-        expect(screen.getByText("Cursor AgentService · Connect / HTTP2")).toBeInTheDocument();
+        expect(screen.getByText("Grok Build AgentService · Connect / HTTP2")).toBeInTheDocument();
       }
     },
   );

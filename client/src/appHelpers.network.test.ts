@@ -11,6 +11,7 @@ import {
   supplierChannelMetrics,
   supplierActiveRequestsLabel,
   supplierLatencyLabel,
+  formatLatencyMs,
   supplierLatencyTitle,
   preserveSupplierChannelMetrics,
 } from "./appHelpers";
@@ -89,21 +90,27 @@ describe("supplierNetworkState", () => {
 
 describe("supplierProtocolLatencyLabel", () => {
   it("keeps the negotiated HTTP version and probe latency together", () => {
-    expect(supplierProtocolLatencyLabel({ upstream_http_version: "http3", latency_ms: 187 })).toBe("HTTP/3 · 187ms");
+    expect(supplierProtocolLatencyLabel({ upstream_http_version: "http3", latency_ms: 187 })).toBe("HTTP/3 · 187 ms");
     expect(supplierProtocolLatencyLabel({ upstream_http_version: "http2", latency_ms: 0 })).toBe("HTTP/2");
-    expect(supplierProtocolLatencyLabel({ upstream_http_version: "", latency_ms: 42 })).toBe("42ms");
+    expect(supplierProtocolLatencyLabel({ upstream_http_version: "", latency_ms: 42 })).toBe("42 ms");
     expect(supplierProtocolLatencyLabel()).toBe("-");
   });
 
   it("provides separate primary and secondary values for the detail summary", () => {
     expect(supplierProtocolLatencyParts({ upstream_http_version: "http2", latency_ms: 27 })).toEqual({
       primary: "HTTP/2",
-      secondary: "27ms",
+      secondary: "27 ms",
     });
     expect(supplierProtocolLatencyParts({ upstream_http_version: "", latency_ms: 42 })).toEqual({
       primary: "-",
-      secondary: "42ms",
+      secondary: "42 ms",
     });
+  });
+
+  it("switches to one-decimal seconds from one second", () => {
+    expect(formatLatencyMs(999.4)).toBe("999 ms");
+    expect(formatLatencyMs(999.6)).toBe("1.0 s");
+    expect(formatLatencyMs(6823)).toBe("6.8 s");
   });
 });
 
@@ -132,7 +139,7 @@ describe("supplier channel metrics", () => {
   });
 
   it("distinguishes a measured sub-millisecond response from no measurement", () => {
-    expect(supplierLatencyLabel({ latency_ms: 0, latency_checked_at_unix: 123 })).toBe("0ms");
+    expect(supplierLatencyLabel({ latency_ms: 0, latency_checked_at_unix: 123 })).toBe("0 ms");
     expect(supplierLatencyLabel({ latency_ms: 0 })).toBe("-");
     expect(supplierLatencyTitle({ latency_ms: 20, latency_checked_at_unix: 123 })).toContain("测试时间：");
     expect(supplierLatencyTitle({ latency_ms: 20 })).toContain("包含生成时间");
@@ -194,7 +201,7 @@ describe("applySupplierUpstreamObservation", () => {
   });
 
   it("uses fresh metrics instead of stale health, with a legacy health fallback", () => {
-    expect(supplierLatencyLabel(supplierChannelMetrics(status, "channel-a"))).toBe("40ms");
+    expect(supplierLatencyLabel(supplierChannelMetrics(status, "channel-a"))).toBe("40 ms");
     const fresh = { ...status, channel_metrics: {
       "channel-a": { current_concurrency: 0, latency_ms: 0, latency_checked_at_unix: 0 },
     } };

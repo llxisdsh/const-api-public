@@ -158,6 +158,7 @@ async fn forward_antigravity_subscription_request_with_cache_identity(
         improvement_faults.push(fault);
     }
     let upstream_usage = upstream_usage_from_response("gemini_native", raw.as_bytes());
+    let wire_bytes = raw.len();
     let response_body = if (200..300).contains(&status) && count_tokens {
         raw
     } else if (200..300).contains(&status) {
@@ -178,6 +179,7 @@ async fn forward_antigravity_subscription_request_with_cache_identity(
     } else {
         raw
     };
+    let returned_bytes = response_body.len();
     let mut payload = subscription_wire_response_payload_with_owned_headers(
         status,
         &content_type,
@@ -185,9 +187,289 @@ async fn forward_antigravity_subscription_request_with_cache_identity(
         &headers,
         (200..300).contains(&status) && !count_tokens,
     );
+    // Generation sends the resolved wire ID. The countTokens envelope has no model field.
+    payload.insert("upstream_request_bytes".into(), upstream_body.len().into());
+    payload.insert("response_wire_bytes".into(), wire_bytes.into());
+    payload.insert("response_body_bytes".into(), returned_bytes.into());
+    if !count_tokens {
+        payload.insert("upstream_model".into(), upstream_model.into());
+    }
     attach_improvement_faults(&mut payload, &improvement_faults);
     attach_upstream_usage(&mut payload, upstream_usage.as_ref());
     Ok(payload)
+}
+
+pub(crate) fn normalize_antigravity_function_schemas(
+    request: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let Some(tools) = request
+        .get_mut("tools")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    for tool in tools {
+        for key in ["functionDeclarations", "function_declarations"] {
+            let Some(declarations) = tool.get_mut(key).and_then(serde_json::Value::as_array_mut)
+            else {
+                continue;
+            };
+            for declaration in declarations
+                .iter_mut()
+                .filter_map(serde_json::Value::as_object_mut)
+            {
+                if !declaration.contains_key("parameters")
+                    && let Some(schema) = declaration
+                        .remove("parametersJsonSchema")
+                        .or_else(|| declaration.remove("parameters_json_schema"))
+                {
+                    declaration.insert("parameters".into(), schema);
+                }
+                if let Some(schema) = declaration.get_mut("parameters") {
+                    lower_antigravity_parameter_schema(schema, false)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// The subscription uses a protobuf Schema. Adapt only schema nodes. Property
+// names and literal data in default/enum can themselves look like keywords.
+fn lower_antigravity_parameter_schema(
+    schema: &mut serde_json::Value,
+    inherited_draft4: bool,
+) -> Result<()> {
+    let Some(node) = schema.as_object_mut() else {
+        return Ok(());
+    };
+    // Copilot attaches MCP header metadata to parameter schemas. The private
+    // protobuf accepts neither vendor extensions nor JSON Schema comments.
+    node.retain(|key, _| key != "$comment" && !key.starts_with("x-"));
+    let dialect = node.remove("$schema");
+    let draft4 =
+        dialect
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .map_or(inherited_draft4, |uri| {
+                matches!(
+                    uri.trim_end_matches('#'),
+                    "http://json-schema.org/draft-04/schema"
+                        | "https://json-schema.org/draft-04/schema"
+                )
+            });
+    // Both keywords were introduced in draft 6. In draft 4 they are annotations.
+    if let Some(names) = node.remove("propertyNames")
+        && !draft4
+    {
+        // Every JSON object key already satisfies a plain string schema.
+        let unrestricted = names == true
+            || names.as_object().is_some_and(|rule| {
+                rule.is_empty()
+                    || (rule.len() == 1 && rule.get("type").is_some_and(|v| v == "string"))
+            });
+        if !unrestricted {
+            if names == false {
+                node.remove("max_properties");
+                node.insert("maxProperties".into(), 0.into());
+            }
+            crate::antigravity_models::append_antigravity_schema_hint(
+                node,
+                "propertyNames",
+                &names,
+            );
+        }
+    }
+    if let Some(constant) = node.remove("const")
+        && !draft4
+    {
+        lower_antigravity_constant(node, constant);
+    }
+    lower_antigravity_exclusive_bounds(node, draft4)?;
+    for key in [
+        "properties",
+        "patternProperties",
+        "$defs",
+        "defs",
+        "definitions",
+        "dependentSchemas",
+    ] {
+        if let Some(schemas) = node.get_mut(key).and_then(serde_json::Value::as_object_mut) {
+            schemas
+                .values_mut()
+                .try_for_each(|child| lower_antigravity_parameter_schema(child, draft4))?;
+        }
+    }
+    for key in [
+        "items",
+        "additionalProperties",
+        "additional_properties",
+        "additionalPropertiesSchema",
+        "additional_properties_schema",
+        "contains",
+        "not",
+        "if",
+        "then",
+        "else",
+        "prefixItems",
+        "prefix_items",
+        "anyOf",
+        "any_of",
+        "allOf",
+        "all_of",
+        "oneOf",
+        "one_of",
+    ] {
+        if let Some(child) = node.get_mut(key) {
+            if let Some(branches) = child.as_array_mut() {
+                branches
+                    .iter_mut()
+                    .try_for_each(|child| lower_antigravity_parameter_schema(child, draft4))?;
+            } else {
+                lower_antigravity_parameter_schema(child, draft4)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lower_antigravity_constant(
+    node: &mut serde_json::Map<String, serde_json::Value>,
+    constant: serde_json::Value,
+) {
+    use crate::antigravity_models::append_antigravity_schema_hint;
+    use serde_json::Value;
+
+    let kind = match &constant {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    node.entry("type").or_insert_with(|| kind.into());
+    if let Some(allowed) = node.remove("enum")
+        && let Some(choices) = allowed.as_array()
+        && !choices.contains(&constant)
+    {
+        // Keep the intersection visible, including on an unreachable anyOf
+        // branch. A protobuf enum cannot carry non-string JSON values.
+        if choices.iter().all(Value::is_string) {
+            node.insert("enum".into(), allowed);
+            append_antigravity_schema_hint(node, "const", &constant);
+            return;
+        }
+        append_antigravity_schema_hint(node, "enum", &allowed);
+    }
+    if constant.is_string() {
+        node.insert("enum".into(), Value::Array(vec![constant]));
+        return;
+    }
+    // Protobuf scalar bounds can omit a zero. Keep the literal visible even
+    // when both numeric bounds can also be encoded.
+    append_antigravity_schema_hint(node, "const", &constant);
+    // The wire bounds are doubles. Retain larger exact integers in the hint
+    // when converting them to a double would describe a different value.
+    let integer = constant
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| constant.as_u64().map(i128::from));
+    if let Some(wire_value) = constant.as_f64()
+        && integer.is_none_or(|exact| exact == wire_value as i128)
+    {
+        if node
+            .get("minimum")
+            .and_then(Value::as_f64)
+            .is_none_or(|min| min <= wire_value)
+        {
+            node.insert("minimum".into(), constant.clone());
+        }
+        if node
+            .get("maximum")
+            .and_then(Value::as_f64)
+            .is_none_or(|max| max >= wire_value)
+        {
+            node.insert("maximum".into(), constant);
+        }
+    }
+}
+
+fn lower_antigravity_exclusive_bounds(
+    node: &mut serde_json::Map<String, serde_json::Value>,
+    draft4: bool,
+) -> Result<()> {
+    use serde_json::Value;
+    for (exclusive, inclusive) in [
+        ("exclusiveMinimum", "minimum"),
+        ("exclusiveMaximum", "maximum"),
+    ] {
+        let bound = match node.get(exclusive) {
+            Some(Value::Number(number)) if !draft4 => number,
+            // Draft 4 expresses exclusivity as a flag on the inclusive bound.
+            Some(Value::Bool(true)) if draft4 => {
+                match node.get(inclusive).and_then(Value::as_number) {
+                    Some(number) => number,
+                    None => continue,
+                }
+            }
+            Some(Value::Bool(false)) if draft4 => {
+                node.remove(exclusive);
+                continue;
+            }
+            _ => continue,
+        };
+        let value = bound
+            .as_f64()
+            .ok_or_else(|| anyhow!("Antigravity cannot represent {exclusive}"))?;
+        let lower = inclusive == "minimum";
+        // Both protobuf bounds and numeric function arguments are doubles.
+        // An exact JSON integer beyond 2^53 may already round strictly inward.
+        let integer = bound
+            .as_i64()
+            .map(i128::from)
+            .or_else(|| bound.as_u64().map(i128::from));
+        let already_strict = integer.is_some_and(|n| {
+            if lower {
+                value as i128 > n
+            } else {
+                (value as i128) < n
+            }
+        });
+        let mut strict = if already_strict {
+            value
+        } else if lower {
+            value.next_up()
+        } else {
+            value.next_down()
+        };
+        if node
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("integer"))
+        {
+            strict = if lower { strict.ceil() } else { strict.floor() };
+        }
+        let Some(number) = serde_json::Number::from_f64(strict) else {
+            anyhow::bail!("Antigravity cannot represent a number satisfying {exclusive}");
+        };
+        // Intersect with a caller's stricter inclusive bound.
+        let replace = node.get(inclusive).is_none_or(|existing| {
+            existing.as_f64().is_some_and(|current| {
+                if lower {
+                    current < strict
+                } else {
+                    current > strict
+                }
+            })
+        });
+        if replace {
+            node.insert(inclusive.into(), Value::Number(number));
+        }
+        node.remove(exclusive);
+    }
+    Ok(())
 }
 
 fn antigravity_count_tokens_request(body: &str) -> Result<(serde_json::Value, Vec<&'static str>)> {
@@ -215,6 +497,7 @@ fn antigravity_count_tokens_request(body: &str) -> Result<(serde_json::Value, Ve
         object.remove("contents");
         object.extend(nested);
     }
+    normalize_antigravity_function_schemas(object)?;
     // Verified against the shipped Hub's CountTokensRequest descriptor. Omit
     // only generation controls, not prompt data, tools, signatures or unknown
     // fields. In particular cachedContent must not be dropped to fake a count.
@@ -444,6 +727,13 @@ pub(crate) async fn forward_antigravity_subscription_stream_request_with_capacit
             return Ok(Some(payload));
         }
     };
+    if config.subscription.antigravity_agy {
+        let result = forward_antigravity_acp(config, path, body, cache_identity, Some((outbound, msg_id))).await?;
+        if let Some(payload) = &result {
+            let _ = append_subscription_wire_audit(config, path, body, payload, started_at.elapsed());
+        }
+        return Ok(result);
+    }
     let channel = channel_from_supplier("subscription-runtime".to_string(), config);
     let requested_model = channel_upstream_model_for_request(
         &channel,
@@ -513,37 +803,23 @@ pub(crate) async fn forward_antigravity_subscription_stream_request_with_capacit
     )
     .await?;
     let upstream_send_ms = elapsed_millis_u64(upstream_send_started);
-    if resp.status() == reqwest::StatusCode::BAD_REQUEST {
-        let original_headers = resp.headers().clone();
-        let original_content_type = response_content_type(&resp);
-        let original_raw = resp.text().await?;
+    let status = resp.status().as_u16();
+    let content_type = response_content_type(&resp);
+    if !(200..300).contains(&status) || !content_type.contains("event-stream") {
+        let headers = resp.headers().clone();
+        let raw = read_subscription_response_body(resp).await?;
         if let Some(fault) = ImprovementFault::unrecovered_provider_rejection(
             "antigravity",
             &url,
             &inbound_protocol,
             "gemini_native",
             &model,
-            400,
-            &original_raw,
+            status,
+            &raw,
         ) {
             improvement_faults.push(fault);
         }
-        let mut payload = subscription_wire_response_payload_with_header_map(
-            400,
-            &original_content_type,
-            original_raw,
-            &original_headers,
-            false,
-        );
-        attach_improvement_faults(&mut payload, &improvement_faults);
-        let _ = append_subscription_wire_audit(config, path, body, &payload, started_at.elapsed());
-        return Ok(Some(payload));
-    }
-    let status = resp.status().as_u16();
-    let content_type = response_content_type(&resp);
-    if !(200..300).contains(&status) || !content_type.contains("event-stream") {
-        let headers = resp.headers().clone();
-        let raw = read_subscription_response_body(resp).await?;
+        let wire_bytes = raw.len();
         let mut payload = subscription_wire_response_payload_with_header_map(
             status,
             &content_type,
@@ -551,6 +827,12 @@ pub(crate) async fn forward_antigravity_subscription_stream_request_with_capacit
             &headers,
             false,
         );
+        payload.insert("upstream_model".into(), upstream_model.into());
+        payload.insert("stream".into(), true.into());
+        payload.insert("upstream_stream".into(), content_type.contains("event-stream").into());
+        payload.insert("upstream_request_bytes".into(), upstream_body.len().into());
+        payload.insert("response_wire_bytes".into(), wire_bytes.into());
+        payload.insert("upstream_http_headers_ms".into(), upstream_send_ms.into());
         attach_improvement_faults(&mut payload, &improvement_faults);
         let _ = append_subscription_wire_audit(config, path, body, &payload, started_at.elapsed());
         return Ok(Some(payload));
@@ -562,11 +844,11 @@ pub(crate) async fn forward_antigravity_subscription_stream_request_with_capacit
     let mut converter = inbound_sse_stream_converter(&inbound_protocol, "gemini_native", &model)?.with_tool_mapping(tool_mapping);
     let mut upstream_utf8 = crate::protocol::stream::Utf8ChunkDecoder::new();
     let mut converted_utf8 = crate::protocol::stream::Utf8ChunkDecoder::new();
-    let mut terminal_raw = String::new();
     // This path has no raw-exchange writer; retain only the byte count.
     let mut converted_raw = SubscriptionOutputCapture::new(false);
     let mut timed_out = false;
-    let mut usable_output_produced = false;
+    let mut output = crate::protocol::stream::DeliveredStreamOutput::new(&inbound_protocol);
+    let mut read_error = None;
     let mut upstream_usage = SupplierUpstreamUsageAccumulator::new("gemini_native");
     let body_read_started = std::time::Instant::now();
     let mut stream_debug = SubscriptionStreamDebug {
@@ -575,10 +857,14 @@ pub(crate) async fn forward_antigravity_subscription_stream_request_with_capacit
     };
     let mut timing_sse_decoder = Some(crate::protocol::stream::SseDecoder::default());
     loop {
-        let batch = match stream.next().await? {
-            SupplierStreamRead::Chunk(batch) => batch,
-            SupplierStreamRead::End => break,
-            SupplierStreamRead::InactivityTimeout => {
+        let batch = match stream.next().await {
+            Ok(SupplierStreamRead::Chunk(batch)) => batch,
+            Ok(SupplierStreamRead::End) => break,
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+            Ok(SupplierStreamRead::InactivityTimeout) => {
                 timed_out = true;
                 let failed = converter.fail(
                     "stream_inactivity_timeout",
@@ -597,6 +883,7 @@ pub(crate) async fn forward_antigravity_subscription_stream_request_with_capacit
                         text.as_bytes(),
                     )
                     .await?;
+                    output.observe(text.as_bytes());
                 }
                 break;
             }
@@ -623,7 +910,6 @@ pub(crate) async fn forward_antigravity_subscription_stream_request_with_capacit
             timing_sse_decoder = None;
         }
         let text = upstream_utf8.push(&chunk)?;
-        terminal_raw.push_str(&text);
         let native = antigravity.push(&text, &mut |event| upstream_usage.observe_json(event));
         let converted = converter.push(native.as_bytes());
         let conversion_failed = converter.failure().is_some();
@@ -633,9 +919,6 @@ pub(crate) async fn forward_antigravity_subscription_stream_request_with_capacit
         let text = converted_utf8.push(&converted)?;
         if text.is_empty() {
             continue;
-        }
-        if !conversion_failed {
-            usable_output_produced = true;
         }
         converted_raw.push_str(&text);
         send_subscription_stream_chunk(
@@ -648,50 +931,51 @@ pub(crate) async fn forward_antigravity_subscription_stream_request_with_capacit
             text.as_bytes(),
         )
         .await?;
+        output.observe(text.as_bytes());
         if conversion_failed {
             break;
         }
     }
     stream_debug.body_read_ms = elapsed_millis_u64(body_read_started);
-    terminal_raw.push_str(&upstream_utf8.finish()?);
+    if read_error.is_none() {
+        upstream_utf8.finish()?;
+    }
+    // Observe a complete final error even if the transport lost its trailing blank line.
     let native_tail = antigravity.finish(&mut |event| upstream_usage.observe_json(event));
-    let mut converted = converter.push(native_tail.as_bytes()).to_vec();
-    converted.extend_from_slice(&converter.finish());
-    let conversion_failed = converter.failure().is_some();
-    let mut tail = String::new();
-    if !conversion_failed || started {
-        tail = converted_utf8.push(&converted)?;
-        tail.push_str(&converted_utf8.finish()?);
-    }
-    if !tail.is_empty() {
-        if !conversion_failed {
-            usable_output_produced = true;
+    if read_error.is_none() {
+        let mut converted = converter.push(native_tail.as_bytes()).to_vec();
+        converted.extend_from_slice(&converter.finish());
+        let conversion_failed = converter.failure().is_some();
+        let mut tail = String::new();
+        if !conversion_failed || started {
+            tail = converted_utf8.push(&converted)?;
+            tail.push_str(&converted_utf8.finish()?);
         }
-        converted_raw.push_str(&tail);
-        send_subscription_stream_chunk(
-            outbound,
-            msg_id,
-            status,
-            &stream_headers,
-            &mut started,
-            &improvement_faults,
-            tail.as_bytes(),
-        )
-        .await?;
+        if !tail.is_empty() {
+            converted_raw.push_str(&tail);
+            send_subscription_stream_chunk(
+                outbound,
+                msg_id,
+                status,
+                &stream_headers,
+                &mut started,
+                &improvement_faults,
+                tail.as_bytes(),
+            )
+            .await?;
+            output.observe(tail.as_bytes());
+        }
     }
-    let execution_error =
-        subscription_stream_execution_error(&converter, timed_out, started, usable_output_produced);
     improvement_faults.extend(improvement_faults_from_stream_notices(
         converter.take_notices(),
         "gemini_native",
         &inbound_protocol,
         &model,
     ));
-    let upstream_usage = upstream_usage.finish();
-    let mut terminal_error = execution_error
-        .as_ref()
-        .map(supplier_execution_error_payload)
-        .or_else(|| subscription_terminal_wire_error_payload(&terminal_raw));
+    let (upstream_usage, observed_error, _) = upstream_usage.finish_subscription();
+    let mut terminal_error = subscription_stream_terminal_payload(
+        observed_error, &converter, read_error.as_ref(), timed_out, started, output.produced,
+    );
     if !started {
         if let Some(payload) = terminal_error.as_mut() {
             attach_improvement_faults(payload, &improvement_faults);
@@ -702,11 +986,13 @@ pub(crate) async fn forward_antigravity_subscription_stream_request_with_capacit
     });
     attach_improvement_faults(&mut payload, &improvement_faults);
     attach_upstream_usage(&mut payload, upstream_usage.as_ref());
+    let error_body = terminal_error.as_ref().map(subscription_wire_body_text).unwrap_or_default();
     insert_subscription_exchange_metrics_with_returned_bytes(
         &mut payload,
         body,
         &upstream_body,
-        &terminal_raw,
+        &error_body,
+        stream_debug.upstream_response_bytes,
         converted_raw.len(),
     );
     // Gemini streaming is selected by the :streamGenerateContent path rather

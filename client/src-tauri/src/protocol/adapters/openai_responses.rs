@@ -225,7 +225,7 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
         let (status, incomplete_details) =
             responses_finish_fields(response.status, &response.finish);
         let mut body = json!({
-            "id": response.id.clone().unwrap_or_else(|| "resp_const_api".to_string()),
+            "id": response.id.clone().filter(|id| !id.is_empty()).unwrap_or_else(crate::protocol::new_response_id),
             "object": "response",
             "status": status,
             "model": response.model.clone().unwrap_or_default(),
@@ -252,6 +252,7 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
         }
         for extension in &response.extensions {
             if extension.namespace == "openai_responses"
+                && extension.nested_path().is_none()
                 && extension_matches_context(
                     extension,
                     context,
@@ -749,14 +750,14 @@ fn decode_file(item: &Value, metadata: BlockMetadata) -> Result<FileBlock, Adapt
             url: url.to_string(),
         }
     } else if let Some(data) = item.get("file_data").and_then(Value::as_str) {
-        MediaSource::InlineBase64 {
+        decode_data_url(data).unwrap_or_else(|| MediaSource::InlineBase64 {
             media_type: item
                 .get("media_type")
                 .and_then(Value::as_str)
                 .unwrap_or("application/octet-stream")
-                .to_string(),
-            data: data.to_string(),
-        }
+                .to_owned(),
+            data: data.to_owned(),
+        })
     } else {
         return Err(AdapterError::new(
             "file_source_missing",
@@ -2197,10 +2198,14 @@ fn encode_content(
 fn encode_reasoning_item(reasoning: &ReasoningBlock, plan: &ConversionPlan, path: &str) -> Value {
     let mut item = json!({
         "type":"reasoning",
-        "id":reasoning.metadata.source_item_id,
-        "status":reasoning.metadata.status.map(encode_item_status),
         "summary":reasoning.summary.iter().map(|text| json!({"type":"summary_text","text":text.text})).collect::<Vec<_>>(),
     });
+    if let Some(id) = &reasoning.metadata.source_item_id {
+        item["id"] = json!(id);
+    }
+    if let Some(status) = reasoning.metadata.status {
+        item["status"] = json!(encode_item_status(status));
+    }
     if let Some(text) = &reasoning.text {
         item["content"] = json!([{"type":"reasoning_text","text":text}]);
     }
@@ -2217,11 +2222,13 @@ fn encode_reasoning_item(reasoning: &ReasoningBlock, plan: &ConversionPlan, path
 fn encode_tool_call_item(call: &ToolCall) -> Value {
     let mut item = json!({
         "type":if call.kind == ToolKind::Custom { "custom_tool_call" } else { "function_call" },
-        "id":call.source_item_id,
         "status":encode_item_status(call.status),
         "call_id":call.id,
         "name":call.name,
     });
+    if let Some(id) = &call.source_item_id {
+        item["id"] = json!(id);
+    }
     if let Some(namespace) = &call.metadata.tool_namespace {
         item["namespace"] = json!(namespace);
     }
@@ -2427,7 +2434,9 @@ fn encode_reasoning_config(body: &mut Value, reasoning: &ReasoningConfig, plan: 
             value[&extension.name] = extension.value.clone();
         }
     }
-    body["reasoning"] = value;
+    if value.as_object().is_some_and(|fields| !fields.is_empty()) {
+        body["reasoning"] = value;
+    }
 }
 
 fn encode_generation(body: &mut Value, generation: &GenerationConfig) {
@@ -2501,7 +2510,16 @@ fn encode_image(image: &MediaBlock) -> Result<Value, AdapterError> {
             json!({"type":"input_image","image_url":format!("data:{media_type};base64,{data}")})
         }
         MediaSource::RemoteUrl { url } => json!({"type":"input_image","image_url":url}),
-        MediaSource::ProviderFileId { id, .. } => json!({"type":"input_image","file_id":id}),
+        MediaSource::ProviderFileId { id, provider, .. } if provider == "openai" => {
+            json!({"type":"input_image","file_id":id})
+        }
+        MediaSource::ProviderFileId { .. } => {
+            return Err(AdapterError::new(
+                "provider_file_incompatible",
+                "$.input",
+                "Responses requires an OpenAI file ID",
+            ));
+        }
     };
     if let Some(detail) = image.detail {
         value["detail"] = json!(match detail {
@@ -2517,10 +2535,19 @@ fn encode_image(image: &MediaBlock) -> Result<Value, AdapterError> {
 
 fn encode_file(file: &FileBlock) -> Result<Value, AdapterError> {
     let mut value = match &file.source {
-        MediaSource::ProviderFileId { id, .. } => json!({"type":"input_file","file_id":id}),
+        MediaSource::ProviderFileId { id, provider, .. } if provider == "openai" => {
+            json!({"type":"input_file","file_id":id})
+        }
+        MediaSource::ProviderFileId { .. } => {
+            return Err(AdapterError::new(
+                "provider_file_incompatible",
+                "$.input",
+                "Responses requires an OpenAI file ID",
+            ));
+        }
         MediaSource::RemoteUrl { url } => json!({"type":"input_file","file_url":url}),
         MediaSource::InlineBase64 { media_type, data } => json!({
-            "type":"input_file","file_data":data,"media_type":media_type,
+            "type":"input_file","file_data":format!("data:{media_type};base64,{data}"),
         }),
     };
     if let Some(filename) = &file.filename {

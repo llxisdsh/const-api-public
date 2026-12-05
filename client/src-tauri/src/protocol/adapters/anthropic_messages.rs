@@ -174,7 +174,6 @@ impl ProtocolAdapter for AnthropicMessagesAdapter {
         ensure_encoding_plan(plan, ProtocolKind::AnthropicMessages)?;
         let mut body = json!({
             "model":request.model,
-            "max_tokens":request.generation.max_output_tokens.unwrap_or(128),
             "messages":encode_turns(&request.turns, plan)?,
             "stream":request.stream,
         });
@@ -184,10 +183,22 @@ impl ProtocolAdapter for AnthropicMessagesAdapter {
         if !request.tools.is_empty() {
             body["tools"] = encode_tools(&request.tools)?;
         }
-        if !matches!(request.tool_choice, ToolChoice::Auto) {
+        if !matches!(request.tool_choice, ToolChoice::Auto)
+            || (!request.tools.is_empty() && request.generation.parallel_tool_calls == Some(false))
+        {
             body["tool_choice"] = encode_tool_choice(&request.tool_choice, &request.generation)?;
         }
         encode_thinking(&mut body, &request.reasoning, &request.model);
+        // Messages requires a limit even when the caller left it to the model.
+        // Only supply a default for omitted limits; never raise an explicit user limit.
+        let budget = body
+            .pointer("/thinking/budget_tokens")
+            .and_then(Value::as_u64);
+        let max_tokens = request.generation.max_output_tokens.unwrap_or_else(|| {
+            const DEFAULT_MAX_TOKENS: u64 = 4096;
+            DEFAULT_MAX_TOKENS.max(budget.unwrap_or(0).saturating_add(1))
+        });
+        body["max_tokens"] = json!(max_tokens);
         encode_response_format(&mut body, &request.response_format)?;
         encode_generation(&mut body, &request.generation, &request.model);
         if let Some(user_id) = &request.metadata.user_id {
@@ -1808,6 +1819,9 @@ fn encode_turns(turns: &[Turn], plan: &ConversionPlan) -> Result<Vec<Value>, Ada
     for (index, turn) in turns.iter().enumerate() {
         let role = anthropic_role(turn.role);
         let content = encode_blocks(&turn.blocks, plan, &format!("turns[{index}].blocks"))?;
+        if content.is_empty() {
+            continue;
+        }
         if let Some(previous) = output.last_mut().filter(|message| message["role"] == role) {
             if let Some(previous_content) = previous["content"].as_array_mut() {
                 previous_content.extend(content);
@@ -1872,8 +1886,13 @@ fn encode_blocks(
         }
         let mut value = match block {
             ContentBlock::Text(text) => {
-                json!({"type":"text","text":text.text,"citations":text.metadata.annotations})
+                let mut part = json!({"type":"text","text":text.text});
+                if !text.metadata.annotations.is_empty() {
+                    part["citations"] = json!(text.metadata.annotations);
+                }
+                part
             }
+            ContentBlock::Refusal(refusal) => json!({"type":"text","text":refusal.text}),
             ContentBlock::Image(media) => encode_media("image", &media.source)?,
             ContentBlock::File(file) => {
                 let mut value = encode_media("document", &file.source)?;
@@ -2084,7 +2103,16 @@ fn encode_media(kind: &str, source: &MediaSource) -> Result<Value, AdapterError>
             "type":"base64","media_type":media_type,"data":data,
         }),
         MediaSource::RemoteUrl { url } => json!({"type":"url","url":url}),
-        MediaSource::ProviderFileId { id, .. } => json!({"type":"file","file_id":id}),
+        MediaSource::ProviderFileId { id, provider, .. } if provider == "anthropic" => {
+            json!({"type":"file","file_id":id})
+        }
+        MediaSource::ProviderFileId { .. } => {
+            return Err(AdapterError::new(
+                "provider_file_incompatible",
+                "$.content.source",
+                "Messages requires an Anthropic file ID",
+            ));
+        }
     };
     Ok(json!({"type":kind,"source":source}))
 }
@@ -2144,7 +2172,9 @@ fn encode_tool_choice(
             ));
         }
     };
-    if let Some(parallel) = generation.parallel_tool_calls {
+    if !matches!(choice, ToolChoice::None)
+        && let Some(parallel) = generation.parallel_tool_calls
+    {
         value["disable_parallel_tool_use"] = json!(!parallel);
     }
     Ok(value)
@@ -2198,14 +2228,9 @@ fn encode_thinking(body: &mut Value, reasoning: &ReasoningConfig, model: &str) {
 fn encode_response_format(body: &mut Value, format: &ResponseFormat) -> Result<(), AdapterError> {
     match format {
         ResponseFormat::Text => {}
-        ResponseFormat::JsonSchema {
-            name,
-            description,
-            schema,
-            ..
-        } => {
+        ResponseFormat::JsonSchema { schema, .. } => {
             body["output_config"]["format"] = json!({
-                "type":"json_schema","name":name,"description":description,"schema":schema,
+                "type":"json_schema","schema":schema,
             });
         }
         ResponseFormat::JsonObject => {

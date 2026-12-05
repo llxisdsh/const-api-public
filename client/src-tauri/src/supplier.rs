@@ -28,6 +28,7 @@ pub(crate) const IMAGE_RESPONSE_FORMAT_HEADER: &str = "x-const-api-image-respons
 mod accepted_videos;
 pub(crate) mod availability;
 pub(crate) mod health_recovery;
+pub(crate) mod http_usage;
 pub(crate) mod local_failure;
 include!("supplier/register_update.rs");
 include!("supplier/channel_probe.rs");

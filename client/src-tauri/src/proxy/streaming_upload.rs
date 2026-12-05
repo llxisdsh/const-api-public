@@ -136,7 +136,6 @@ where
         return Ok(response);
     };
 
-    let ready_channel_ids = shared.ready_local_channel_ids();
     if matches!(
         request.route.operation,
         crate::surface::ApiOperation::AudioTranscriptions
@@ -176,6 +175,10 @@ where
         )
         .await;
     }
+    if config.development_request_route == DevRequestRoute::PlatformOnly {
+        return Ok(error_response(StatusCode::NOT_IMPLEMENTED, "this streaming upload requires a local channel"));
+    }
+    let ready_channel_ids = shared.ready_local_channel_ids();
     let request_body = reqwest::Body::wrap_stream(limit_streaming_upload(body, limit));
 
     let selected = match select_resource_owned_local_channel(
@@ -237,7 +240,7 @@ where
     let channel_id = channel.id.clone();
     let result = async {
         let client = crate::http_client::channel_client(channel.v2.use_system_proxy)?;
-        crate::channel_executor::execute_native_streaming_channel_request(
+        crate::supplier::http_usage::INGRESS.scope("local_proxy", crate::channel_executor::execute_native_streaming_channel_request(
             &client,
             &channel,
             reqwest_method,
@@ -246,7 +249,7 @@ where
             has_query,
             upstream_headers,
             request_body,
-        )
+        ))
         .await
     }
     .await;

@@ -3,6 +3,8 @@ use anyhow::{Context, Result, anyhow};
 use reqwest::{Client, Url, header::HeaderMap};
 use std::collections::{HashMap, HashSet};
 
+pub(crate) const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ModelObservation {
     pub(crate) id: String,
@@ -24,6 +26,8 @@ pub(crate) struct ModelObservation {
     pub(crate) supported_parameters: Option<Vec<String>>,
     /// Explicit endpoint contract from a maintained provider's catalog.
     pub(crate) supported_endpoints: Option<Vec<String>>,
+    /// Positive declaration in a Gemini models response, independent of other API surfaces.
+    pub(crate) gemini_generate_content: bool,
     pub(crate) image_operations: Option<crate::image_models::ImageOperations>,
     pub(crate) opencode_image_api: Option<crate::coding_gateway::ConsoleImageApi>,
     pub(crate) media_operations: crate::media_models::MediaOperations,
@@ -95,6 +99,7 @@ pub(crate) fn stable_dedupe_models(observations: Vec<ModelObservation>) -> Vec<M
             if unique[index].opencode_image_api.is_none() {
                 unique[index].opencode_image_api = observation.opencode_image_api;
             }
+            unique[index].gemini_generate_content |= observation.gemini_generate_content;
             unique[index]
                 .media_operations
                 .union(observation.media_operations);
@@ -218,7 +223,7 @@ pub(crate) fn model_observations_from_value(
                     {
                         continue;
                     }
-                    push_model_observation(&mut out, item, None, source, false);
+                    push_model_observation(&mut out, item, None, source, kind);
                     if kind == ModelCatalogKind::OpenCodeConsole
                         && let Some(model) = out
                             .last_mut()
@@ -232,18 +237,13 @@ pub(crate) fn model_observations_from_value(
                             .filter(|m| item["id"].as_str() == Some(m.id.as_str()))
                         {
                             let metadata = &item["metadata"];
-                            // Vela 0.1.8 maps context_budget to OpenCode's context
-                            // window (including output), not an input-only limit.
+                            // context_budget and output_budget configure Vela. The
+                            // workspace API names its maximum window context_limit.
                             let maximum = positive_token_limit(metadata, &["context_limit"]);
                             model.context_tokens =
-                                positive_token_limit(metadata, &["context_budget"])
-                                    .map(|budget| maximum.map_or(budget, |limit| budget.min(limit)))
-                                    .or(maximum)
-                                    .or(model.context_tokens);
-                            model.max_context_tokens = maximum.or(model.max_context_tokens);
-                            model.output_tokens =
-                                positive_token_limit(metadata, &["output_budget"])
-                                    .or(model.output_tokens);
+                                conservative_limit(model.context_tokens, maximum);
+                            model.max_context_tokens =
+                                conservative_limit(model.max_context_tokens, maximum);
                             model.probe_cost_nanos = None;
                         }
                     }
@@ -340,7 +340,7 @@ pub(crate) fn model_observations_from_value(
                     continue;
                 }
                 let before = out.len();
-                push_model_observation(&mut out, item, None, source, false);
+                push_model_observation(&mut out, item, None, source, kind);
                 if out.len() == before {
                     continue;
                 }
@@ -405,26 +405,31 @@ pub(crate) fn model_observations_from_value(
                 .or_else(|| value.as_array());
             if let Some(entries) = entries {
                 for entry in entries {
-                    push_model_observation(&mut out, entry, None, source, true);
+                    push_model_observation(&mut out, entry, None, source, kind);
                 }
             }
             if let Some(model_map) = value.get("models").and_then(|value| value.as_object()) {
                 for (key, entry) in model_map {
-                    push_model_observation(&mut out, entry, Some(key), source, true);
+                    push_model_observation(&mut out, entry, Some(key), source, kind);
                 }
             }
         }
         ModelCatalogKind::Gemini => {
             if let Some(items) = value.get("models").and_then(|value| value.as_array()) {
                 for item in items {
-                    if !gemini_model_supports_generate_content(item) {
+                    let declared = gemini_model_supports_generate_content(item);
+                    if declared == Some(false) {
                         continue;
                     }
                     let fallback = item
                         .get("name")
                         .and_then(|value| value.as_str())
                         .map(|value| value.trim_start_matches("models/"));
-                    push_model_observation(&mut out, item, fallback, source, false);
+                    let index = out.len();
+                    push_model_observation(&mut out, item, fallback, source, kind);
+                    if let Some(model) = out.get_mut(index) {
+                        model.gemini_generate_content = declared == Some(true);
+                    }
                 }
             }
         }
@@ -435,7 +440,7 @@ pub(crate) fn model_observations_from_value(
                         .get("name")
                         .and_then(|value| value.as_str())
                         .or_else(|| item.get("model").and_then(|value| value.as_str()));
-                    push_model_observation(&mut out, item, fallback, source, false);
+                    push_model_observation(&mut out, item, fallback, source, kind);
                 }
             }
         }
@@ -443,19 +448,16 @@ pub(crate) fn model_observations_from_value(
     stable_dedupe_models(out)
 }
 
-fn gemini_model_supports_generate_content(model: &serde_json::Value) -> bool {
-    let Some(methods) = model
+fn gemini_model_supports_generate_content(model: &serde_json::Value) -> Option<bool> {
+    let methods = model
         .get("supportedGenerationMethods")
         .or_else(|| model.get("supported_generation_methods"))
-        .and_then(|value| value.as_array())
-    else {
-        return true;
-    };
-    methods.iter().any(|method| {
+        .and_then(|value| value.as_array())?;
+    Some(methods.iter().any(|method| {
         method
             .as_str()
             .is_some_and(|method| method.eq_ignore_ascii_case("generateContent"))
-    })
+    }))
 }
 
 fn push_model_observation(
@@ -463,7 +465,7 @@ fn push_model_observation(
     entry: &serde_json::Value,
     fallback_id: Option<&str>,
     source: &str,
-    read_priority: bool,
+    kind: ModelCatalogKind,
 ) {
     let id = entry
         .as_str()
@@ -489,7 +491,7 @@ fn push_model_observation(
     let Some(id) = id else {
         return;
     };
-    push_model_observation_with_id(out, entry, id, source, read_priority);
+    push_model_observation_with_id(out, entry, id, source, kind);
 }
 
 fn push_grok_model_observation(
@@ -533,7 +535,7 @@ fn push_grok_model_observation(
     let Some(id) = id else {
         return;
     };
-    push_model_observation_with_id(out, entry, id, source, false);
+    push_model_observation_with_id(out, entry, id, source, ModelCatalogKind::Grok);
 }
 
 fn push_model_observation_with_id(
@@ -541,12 +543,12 @@ fn push_model_observation_with_id(
     entry: &serde_json::Value,
     mut id: String,
     source: &str,
-    read_priority: bool,
+    kind: ModelCatalogKind,
 ) {
     if matches!(id.strip_prefix("models/"), Some(_)) {
         id = id.trim_start_matches("models/").to_string();
     }
-    let priority = read_priority
+    let priority = (kind == ModelCatalogKind::Codex)
         .then(|| entry.get("priority").and_then(json_i64))
         .flatten();
     let input_modalities = json_string_array(
@@ -561,6 +563,37 @@ fn push_model_observation_with_id(
             .or_else(|| entry.get("outputModalities"))
             .or_else(|| entry.get("architecture")?.get("output_modalities")),
     );
+    // Codex's versioned manifest configures the client. max_context_window
+    // bounds a user config override, not the upstream inference request.
+    let limits = if kind == ModelCatalogKind::Codex {
+        &serde_json::Value::Null
+    } else {
+        entry
+    };
+    let provider = &limits["top_provider"];
+    let provider_context = positive_token_limit(provider, &["context_length"]);
+    let context = positive_token_limit(
+        limits,
+        &["context_length", "context_window", "contextWindow"],
+    );
+    let input = positive_token_limit(limits, &["max_input_tokens", "inputTokenLimit"]);
+    let maximum = positive_token_limit(limits, &["max_context_window", "max_context_tokens"])
+        .or_else(|| input.and(context.or(provider_context)));
+    let output = positive_token_limit(
+        limits,
+        &[
+            "max_output_tokens",
+            "maxOutputTokens",
+            "outputTokenLimit",
+            "max_completion_tokens",
+        ],
+    );
+    // Anthropic ModelInfo defines max_tokens as the ceiling on requested output.
+    let output = if kind == ModelCatalogKind::Anthropic {
+        conservative_limit(output, positive_token_limit(limits, &["max_tokens"]))
+    } else {
+        output
+    };
     out.push(ModelObservation {
         id,
         priority,
@@ -571,57 +604,13 @@ fn push_model_observation_with_id(
             .and_then(serde_json::Value::as_bool),
         input_modalities,
         output_modalities,
-        context_tokens: conservative_limit(
-            positive_token_limit(
-                entry,
-                &[
-                    "context_length",
-                    "context_window",
-                    "contextWindow",
-                    "max_input_tokens",
-                    "inputTokenLimit",
-                ],
-            ),
-            entry
-                .get("top_provider")
-                .and_then(|provider| positive_token_limit(provider, &["context_length"])),
-        ),
-        max_context_tokens: positive_token_limit(
-            entry,
-            &["max_context_window", "max_context_tokens"],
-        )
-        .or_else(|| {
-            positive_token_limit(entry, &["max_input_tokens", "inputTokenLimit"])?;
-            positive_token_limit(
-                entry,
-                &["context_length", "context_window", "contextWindow"],
-            )
-            .or_else(|| {
-                entry
-                    .get("top_provider")
-                    .and_then(|provider| positive_token_limit(provider, &["context_length"]))
-            })
-        })
-        .map(|maximum| {
-            entry
-                .get("top_provider")
-                .and_then(|provider| positive_token_limit(provider, &["context_length"]))
-                .map_or(maximum, |limit| maximum.min(limit))
-        }),
-        input_tokens: positive_token_limit(entry, &["max_input_tokens", "inputTokenLimit"]),
+        context_tokens: conservative_limit(context.or(input), provider_context),
+        max_context_tokens: maximum
+            .map(|value| provider_context.map_or(value, |limit| value.min(limit))),
+        input_tokens: input,
         output_tokens: conservative_limit(
-            positive_token_limit(
-                entry,
-                &[
-                    "max_output_tokens",
-                    "maxOutputTokens",
-                    "outputTokenLimit",
-                    "max_completion_tokens",
-                ],
-            ),
-            entry
-                .get("top_provider")
-                .and_then(|provider| positive_token_limit(provider, &["max_completion_tokens"])),
+            output,
+            positive_token_limit(provider, &["max_completion_tokens"]),
         ),
         supported_parameters: entry
             .get("supported_parameters")
@@ -635,6 +624,7 @@ fn push_model_observation_with_id(
                     .collect()
             }),
         supported_endpoints: None,
+        gemini_generate_content: false,
         // A nested CONST directory projects only its Images operations. Feeding
         // those IDs into supported_endpoints would reject working chat protocols.
         image_operations: crate::image_models::ImageOperations::from_catalog_entry(entry),
@@ -900,6 +890,7 @@ pub(crate) fn models_from_quota_observations<'a>(
                 output_tokens: None,
                 supported_parameters: None,
                 supported_endpoints: None,
+                gemini_generate_content: false,
                 image_operations: None,
                 opencode_image_api: None,
                 media_operations: Default::default(),
@@ -973,16 +964,21 @@ mod tests {
     }
 
     #[test]
-    fn context_limits_discovery_preserves_input_and_codex_maximum() {
+    fn context_limits_trust_inference_apis_but_not_codex_client_presets() {
         let models = model_observations_from_value(
             ModelCatalogKind::Codex,
             &serde_json::json!({"models": [{"slug": "codex-model",
-                "context_window": 272000, "max_context_window": 922000}]}),
+                "context_window": 272000, "max_context_window": 872000,
+                "max_input_tokens": 240000, "max_output_tokens":32000,
+                "input_modalities":["text","image"], "use_responses_lite":true}]}),
             "fixture",
         );
-        assert_eq!(models[0].context_tokens, Some(272000));
-        assert_eq!(models[0].max_context_tokens, Some(922000));
+        assert_eq!(models[0].context_tokens, None);
+        assert_eq!(models[0].max_context_tokens, None);
+        assert_eq!(models[0].use_responses_lite, Some(true));
+        assert_eq!(models[0].input_modalities, ["text", "image"]);
         assert_eq!(models[0].input_tokens, None);
+        assert_eq!(models[0].output_tokens, None);
         let models = model_observations_from_value(
             ModelCatalogKind::OpenAI,
             &serde_json::json!({"data": [{"id": "api-model", "context_length": 1050000,
@@ -993,6 +989,19 @@ mod tests {
         assert_eq!(models[0].max_context_tokens, Some(1050000));
         assert_eq!(models[0].input_tokens, Some(922000));
         assert_eq!(models[0].output_tokens, Some(128000));
+        for (kind, expected) in [
+            (ModelCatalogKind::Anthropic, Some(32000)),
+            (ModelCatalogKind::OpenAI, None),
+        ] {
+            let models = model_observations_from_value(
+                kind,
+                &serde_json::json!({"data":[{"id":"test-model","max_input_tokens":200000,"max_tokens":32000}]}),
+                "fixture",
+            );
+            assert_eq!(models[0].input_tokens, Some(200000));
+            assert_eq!(models[0].max_context_tokens, None);
+            assert_eq!(models[0].output_tokens, expected);
+        }
         let gemini = model_observations_from_value(
             ModelCatalogKind::Gemini,
             &serde_json::json!({"models":[{"name":"models/input-only","inputTokenLimit":1048576,"outputTokenLimit":65536}]}),
@@ -1083,10 +1092,6 @@ mod tests {
             (
                 ModelCatalogKind::Anthropic,
                 serde_json::json!({"data":[{"id":"claude", "max_input_tokens":1000000,"max_tokens":9999,"max_output_tokens":128000}]}),
-            ),
-            (
-                ModelCatalogKind::Codex,
-                serde_json::json!({"models":[{"slug":"codex","context_window":372000,"max_output_tokens":128000}]}),
             ),
             (
                 ModelCatalogKind::Grok,
@@ -1252,6 +1257,7 @@ mod tests {
                 output_tokens: None,
                 supported_parameters: None,
                 supported_endpoints: None,
+                gemini_generate_content: false,
                 image_operations: None,
                 opencode_image_api: None,
                 media_operations: Default::default(),
@@ -1272,6 +1278,7 @@ mod tests {
                 output_tokens: None,
                 supported_parameters: None,
                 supported_endpoints: None,
+                gemini_generate_content: false,
                 image_operations: None,
                 opencode_image_api: None,
                 media_operations: Default::default(),
@@ -1356,6 +1363,7 @@ mod tests {
                 output_tokens: None,
                 supported_parameters: None,
                 supported_endpoints: None,
+                gemini_generate_content: false,
                 image_operations: None,
                 opencode_image_api: None,
                 media_operations: Default::default(),
@@ -1376,6 +1384,7 @@ mod tests {
                 output_tokens: None,
                 supported_parameters: None,
                 supported_endpoints: None,
+                gemini_generate_content: false,
                 image_operations: None,
                 opencode_image_api: None,
                 media_operations: Default::default(),
@@ -1396,6 +1405,7 @@ mod tests {
                 output_tokens: None,
                 supported_parameters: None,
                 supported_endpoints: None,
+                gemini_generate_content: false,
                 image_operations: None,
                 opencode_image_api: None,
                 media_operations: Default::default(),
@@ -1593,12 +1603,30 @@ mod tests {
                         "name": "models/gemini-chat",
                         "supportedGenerationMethods": ["generateContent", "countTokens"]
                     },
-                    {"name": "models/future-model"}
+                    {"name": "models/future-model"},
+                    {"name":"models/native-canvas","outputModalities":["IMAGE"], "supported_generation_methods":["generateContent"]},
+                    {"name":"models/prediction-canvas","outputModalities":["IMAGE"], "supportedGenerationMethods":["predict"]}
                 ]
             }),
             "gemini_models",
         );
 
-        assert_eq!(model_ids(models), vec!["gemini-chat", "future-model"]);
+        assert_eq!(
+            crate::coding_gateway::catalog_supports_protocol(&models[0], "gemini_native"),
+            Some(true)
+        );
+        assert_eq!(
+            crate::coding_gateway::catalog_supports_protocol(&models[0], "openai_chat"),
+            None
+        );
+        assert_eq!(
+            crate::coding_gateway::catalog_supports_protocol(&models[1], "gemini_native"),
+            None
+        );
+        assert!(models[2].gemini_generate_content);
+        assert_eq!(
+            model_ids(models),
+            vec!["gemini-chat", "future-model", "native-canvas"]
+        );
     }
 }

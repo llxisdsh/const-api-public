@@ -19,6 +19,26 @@ const DEVICE_TOKEN_URL: &str = "https://opencode.ai/console/auth/device/token";
 static DIRECT: OnceLock<crate::http_client::HttpClient> = OnceLock::new();
 static PROXY: OnceLock<crate::http_client::HttpClient> = OnceLock::new();
 
+/// The workspace config also reports whether this member can use Console.
+/// An unrecognized response still leaves the optional price overlay unavailable.
+pub(super) fn config_access_error(status: StatusCode, body: &Value) -> Option<&'static str> {
+    match (status, body["_tag"].as_str()) {
+        (StatusCode::UNAUTHORIZED, Some("Unauthorized")) => Some(crate::native_i18n::text(
+            "OpenCode Console 登录已失效，请重新授权此渠道。",
+            "The OpenCode Console session has expired. Reauthorize this channel.",
+        )),
+        (StatusCode::FORBIDDEN, Some("SsoRequired"))
+            if body["orgId"].is_string() && body["connectionId"].is_string() =>
+        {
+            Some(crate::native_i18n::text(
+                "此 OpenCode Console 工作区要求单点登录。请完成 SSO 后重新检测渠道。",
+                "This OpenCode Console workspace requires single sign-on. Complete SSO and check the channel again.",
+            ))
+        }
+        _ => None,
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct AuthError {
     code: &'static str,
@@ -355,6 +375,20 @@ pub(crate) async fn poll_opencode_auth_session(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn config_distinguishes_workspace_auth_from_an_unavailable_price_overlay() {
+        let sso = json!({"_tag":"SsoRequired","orgId":"org","connectionId":"conn"});
+        assert!(config_access_error(StatusCode::FORBIDDEN, &sso).is_some());
+        assert!(
+            config_access_error(StatusCode::UNAUTHORIZED, &json!({"_tag":"Unauthorized"}))
+                .is_some()
+        );
+        assert!(
+            config_access_error(StatusCode::FORBIDDEN, &json!({"_tag":"OtherError"})).is_none()
+        );
+        assert!(config_access_error(StatusCode::SERVICE_UNAVAILABLE, &sso).is_none());
+    }
 
     fn error_code(status: StatusCode, body: &Value) -> Result<String, AuthError> {
         poll_result(status, body)

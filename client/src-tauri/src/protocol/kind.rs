@@ -41,7 +41,11 @@ impl ProtocolKind {
             Self::OpenAiChat => "/v1/chat/completions".to_string(),
             Self::AnthropicMessages => "/v1/messages".to_string(),
             Self::GeminiNative => {
-                let model = model.trim().replace('/', "%2F");
+                let model = model.trim();
+                let model = model
+                    .strip_prefix("models/")
+                    .unwrap_or(model)
+                    .replace('/', "%2F");
                 let action = if stream {
                     "streamGenerateContent?alt=sse"
                 } else {
@@ -159,7 +163,7 @@ mod tests {
         );
         assert_eq!(
             ProtocolKind::GeminiNative.path("models/gemini-3", false),
-            "/v1beta/models/models%2Fgemini-3:generateContent"
+            "/v1beta/models/gemini-3:generateContent"
         );
         assert_eq!(
             ProtocolKind::GeminiNative.path("gemini-3", true),

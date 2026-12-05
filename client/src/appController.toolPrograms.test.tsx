@@ -402,6 +402,56 @@ describe("shared tool program selection", () => {
     expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "execute_tool_config_operation")).toBe(false);
   });
 
+  it("applies and clears the Desktop mapping independently of Claude Code", async () => {
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    let saved: Record<string, string> = { opus: "gpt-6.2-astra" };
+    const writes: Array<Record<string, string> | undefined> = [];
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "check_tool_config" && (args as {tool: string}).tool === "claude-desktop") {
+        return configStatus("claude-desktop", true, { tool_model_mapping: JSON.stringify(saved) });
+      }
+      if (command === "execute_tool_config_operation") {
+        const input = args as { tool: string; toolModelMapping?: Record<string, string> };
+        writes.push(input.toolModelMapping);
+        if (input.toolModelMapping) saved = input.toolModelMapping;
+        return {result: configStatus(input.tool, true)};
+      }
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.savedDesktopMapping.opus).toBe("gpt-6.2-astra"));
+    act(() => result.current.setDesktopMappingDraft({ ...result.current.savedDesktopMapping, main: "gemini-4-neon" }));
+    await act(() => result.current.applyToolConfig("claude", "Claude Code"));
+    expect(writes).toEqual([undefined]);
+    await act(() => result.current.applyToolConfig("claude-desktop", "Claude Desktop"));
+    expect(writes[1]).toEqual({ main: "gemini-4-neon", opus: "gpt-6.2-astra" });
+    expect(result.current.desktopMappingDraft).toBeNull();
+    expect(result.current.savedDesktopMapping.main).toBe("gemini-4-neon");
+    act(() => result.current.setDesktopMappingDraft({ ...result.current.savedDesktopMapping, main: "", opus: "" }));
+    await act(() => result.current.applyToolConfig("claude-desktop", "Claude Desktop"));
+    expect(writes[2]).toEqual({});
+    expect(result.current.savedDesktopMapping.main).toBe("");
+  });
+
+  it("explicit reconfiguration can clear an unreadable Desktop mapping without a draft", async () => {
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    const writes: unknown[] = [];
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "check_tool_config" && (args as {tool: string}).tool === "claude-desktop") {
+        return configStatus("claude-desktop", false, { tool_model_mapping_needs_repair: "true" });
+      }
+      if (command === "execute_tool_config_operation") {
+        writes.push((args as {toolModelMapping?: unknown}).toolModelMapping);
+        return { result: configStatus("claude-desktop", true) };
+      }
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.toolConfigStatuses["claude-desktop"]?.details?.tool_model_mapping_needs_repair).toBe("true"));
+    await act(() => result.current.applyToolConfig("claude-desktop", "Claude Desktop"));
+    expect(writes).toEqual([{}]);
+  });
+
   it("saves injection preferences alone and syncs owned catalogs using applied, not draft, selections", async () => {
     const base = vi.mocked(invoke).getMockImplementation()!;
     const settings = { all_models: false, extra_models: ["extra-model"] };

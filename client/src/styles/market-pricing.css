@@ -461,6 +461,28 @@
   white-space: nowrap;
 }
 
+.market-declared-outputs,
+.market-declared-outputs dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+}
+
+.market-declared-outputs {
+  margin: 0 0 10px;
+  font-size: 12px;
+}
+
+.market-declared-outputs dd {
+  margin: 0;
+}
+
+.market-declared-outputs dt,
+.market-declared-outputs small {
+  color: var(--muted);
+}
+
 .market-component-list {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

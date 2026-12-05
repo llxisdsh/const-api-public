@@ -10,6 +10,7 @@ pub(crate) struct Requirement {
     pub(crate) incomplete: bool,
     pub(crate) previous_response_id: Option<String>,
     current_input: Option<Value>,
+    prompt_envelope_tokens: u64,
 }
 
 impl Requirement {
@@ -43,35 +44,71 @@ impl Requirement {
     }
 
     pub(crate) fn from_value(value: &Value) -> Self {
-        let mut stats = TextSize::default();
+        let mut conversation = TextSize::default();
+        let mut envelope = TextSize::default();
+        for key in ["messages", "input", "contents"] {
+            let Some(value) = value.get(key) else {
+                continue;
+            };
+            if let Some(items) = value.as_array() {
+                for item in items {
+                    let instruction = (item["type"].is_null() || item["type"] == "message")
+                        && matches!(item["role"].as_str(), Some("system" | "developer"));
+                    let size = if (key == "input" && item["type"] == "additional_tools")
+                        || (key != "contents" && instruction)
+                    {
+                        &mut envelope
+                    } else {
+                        &mut conversation
+                    };
+                    size.add(item);
+                    size.bytes = size.bytes.saturating_add(16);
+                }
+            } else {
+                conversation.add(value);
+            }
+        }
         for key in [
-            "messages",
-            "input",
             "instructions",
             "system",
-            "contents",
             "systemInstruction",
             "system_instruction",
             "tools",
             "functions",
         ] {
             if let Some(value) = value.get(key) {
-                stats.add(value);
+                envelope.add(value);
             }
         }
+        let total = TextSize {
+            bytes: conversation.bytes.saturating_add(envelope.bytes),
+            ..Default::default()
+        };
         let previous_response_id = value
             .get("previous_response_id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(str::to_owned);
-        let incomplete = stats.incomplete
+        let incomplete = conversation.incomplete
+            || envelope.incomplete
             || previous_response_id.is_some()
             || value
                 .get("conversation")
                 .is_some_and(|value| !value.is_null())
             || value.get("cachedContent").is_some()
             || value.get("cached_content").is_some();
-        let output_tokens = if value.get("generate").and_then(Value::as_bool) == Some(false) {
+        Self {
+            input_tokens: total.tokens(),
+            prompt_envelope_tokens: total.tokens().saturating_sub(conversation.tokens()),
+            output_tokens: Self::requested_output(value),
+            incomplete,
+            previous_response_id,
+            current_input: None,
+        }
+    }
+
+    fn requested_output(value: &Value) -> Option<u64> {
+        if value.get("generate").and_then(Value::as_bool) == Some(false) {
             Some(0)
         } else {
             // The current Chat field takes precedence over deprecated max_tokens.
@@ -89,13 +126,20 @@ impl Requirement {
                     .and_then(Value::as_u64)
                     .filter(|n| *n > 0)
             })
-        };
+        }
+    }
+
+    pub(crate) fn for_prepared_prompt(
+        blocks: &[Value],
+        tools: &[Value],
+        generation: &Value,
+    ) -> Self {
+        let (input_tokens, incomplete) = history_tokens(blocks.iter().chain(tools));
         Self {
-            input_tokens: stats.tokens(),
-            output_tokens,
+            input_tokens,
+            output_tokens: Self::requested_output(generation),
             incomplete,
-            previous_response_id,
-            current_input: None,
+            ..Self::default()
         }
     }
 
@@ -146,10 +190,18 @@ impl Requirement {
                     self.current_input.as_ref(),
                 )
             });
+        let input = if channel.source_driver()
+            == crate::source_driver::SourceDriverId::GeminiSubscription
+            && channel.subscription.antigravity_agy
+        {
+            // ACP checks the actual system text and advertised tools before dispatch.
+            self.input_tokens
+                .saturating_sub(self.prompt_envelope_tokens)
+        } else {
+            self.input_tokens
+        };
         let measured = Self {
-            input_tokens: self
-                .input_tokens
-                .saturating_add(history.map_or(0, |(tokens, _)| tokens)),
+            input_tokens: input.saturating_add(history.map_or(0, |(tokens, _)| tokens)),
             output_tokens: self.output_tokens,
             ..Self::default()
         };

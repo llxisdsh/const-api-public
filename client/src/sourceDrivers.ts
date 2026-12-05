@@ -64,7 +64,7 @@ export type SourceDriverIconKey =
   | "grok" | "kiro" | "cursor" | "copilot" | "kilo" | "commandcode" | "meta" | "abacus" | "poe"
   | "openai"
   | "anthropic"
-  | "gemini"
+  | "gemini" | "antigravity"
   | "azure"
   | "bedrock"
   | "ollama"
@@ -288,6 +288,8 @@ export type ChannelDetectionEvidenceV5 = {
 };
 
 export type ChannelSubscriptionV5 = {
+  antigravity_agy?: boolean;
+  agy_forward_system?: boolean;
   claude_fast_enabled: boolean;
   platform: "openai" | "claude" | "antigravity" | "grok" | "kiro" | "cursor" | "opencode" | "opendesign";
   account_label: string;
@@ -370,6 +372,7 @@ export type AvailabilityGroupResult = {
 };
 
 export type ChannelDetectionResultV2 = {
+  suggested_test_model?: string;
   availability?: { attempts: number; groups: AvailabilityGroupResult[] };
   models: string[];
   surface_results: SurfaceProbeResultV2[];
@@ -489,7 +492,7 @@ const PROTOCOLS = new Set<SourceDriverProtocol>(["openai_responses", "openai_cha
 const SURFACES = new Set<SourceDriverSurface>(["open_ai", "anthropic", "gemini"]);
 const ICONS = new Set<SourceDriverIconKey>([
   "grok", "kiro", "cursor", "copilot", "kilo", "commandcode", "meta", "abacus", "poe",
-  "openai", "anthropic", "gemini", "azure", "bedrock", "ollama", "lmstudio",
+  "openai", "anthropic", "gemini", "antigravity", "azure", "bedrock", "ollama", "lmstudio",
   "vllm", "openrouter", "opencode", "opendesign", "cline", "omniroute", "custom", "network", "claude", "xai", "mistral",
   "deepseek", "dashscope", "moonshot", "zhipu", "minimax", "stepfun", "groq",
   "together", "fireworks", "perplexity", "huggingface", "nvidia",
@@ -622,23 +625,28 @@ export function sourceDriverInitialChannelV5(
     model_capability_evidence: [],
     detection_evidence: [],
     ...(defaults.subscription ? {
-      subscription: {
-        platform: defaults.subscription.platform,
-        claude_fast_enabled: false,
-        account_label: "",
-        max_concurrency: DEFAULT_SUPPLIER_MAX_CONCURRENCY,
-        responses_ws_pool_enabled: true,
-        responses_ws_subscription_multiplex_probe_enabled: false,
-        rpm_limit: 0,
-        quota_reserve_percent: 0,
-        daily_request_limit: 0,
-        cooldown_until_unix: 0,
-        risk_note: "",
-        audit_enabled: false,
-      },
+      subscription: initialChannelSubscription(defaults.subscription.platform),
     } : {}),
   };
   return normalizeChannelV5(channel);
+}
+
+function initialChannelSubscription(platform: ChannelSubscriptionV5["platform"]): ChannelSubscriptionV5 {
+  return {
+    platform,
+    claude_fast_enabled: false,
+    ...(platform === "antigravity" ? { antigravity_agy: true } : {}),
+    account_label: "",
+    max_concurrency: DEFAULT_SUPPLIER_MAX_CONCURRENCY,
+    responses_ws_pool_enabled: true,
+    responses_ws_subscription_multiplex_probe_enabled: false,
+    rpm_limit: 0,
+    quota_reserve_percent: 0,
+    daily_request_limit: 0,
+    cooldown_until_unix: 0,
+    risk_note: "",
+    audit_enabled: false,
+  };
 }
 
 export function normalizeChannelV5<T extends ChannelConfigV5>(channel: T): T {
@@ -651,6 +659,13 @@ export function normalizeChannelV5<T extends ChannelConfigV5>(channel: T): T {
   }
   if (userAgentProfile) normalized.user_agent_profile = userAgentProfile;
   else delete normalized.user_agent_profile;
+  if (normalized.source_driver === "gemini_subscription" && !normalized.subscription?.antigravity_agy) {
+    normalized.subscription ??= initialChannelSubscription("antigravity");
+    normalized.subscription.platform = "antigravity";
+    normalized.subscription.antigravity_agy = true;
+    normalized.model_capability_evidence = [];
+    normalized.detection_evidence = [];
+  }
   const legacySubscription = normalized.subscription;
   const rawMaxConcurrency = Number(
     normalized.max_concurrency ?? legacySubscription?.max_concurrency ?? DEFAULT_SUPPLIER_MAX_CONCURRENCY,
@@ -931,6 +946,7 @@ export function applyChannelDetectionV2<T extends ChannelConfigV5>(
   const reconciledModels = reconcileDetectedDefaultModel(
     normalized.default_model,
     detection.models,
+    detection.suggested_test_model,
   );
   return {
     ...channel,

@@ -1,21 +1,13 @@
 import { modelDisplayName } from "./modelPresentation";
 import type { MarketModelPrice } from "./MarketPricesModal";
+import directoryOperations from "./mediaDirectoryOperations.json";
 
-export const directoryOperations = {
-  generate: ["openai.images_generations", "gemini.generate_content.image"],
-  edit: ["openai.images_edits", "gemini.generate_content.image_edit"],
-  video: ["openai.videos_create"],
-  speech: ["openai.audio_speech"],
-  music: ["openai.chat_completions.music"],
-} as const;
-export const outputKinds = { imageOutput: "image", videoOutput: "video", audioOutput: "audio" } as const;
-export type DirectoryOperation = keyof typeof directoryOperations;
-export type DirectoryFilter = DirectoryOperation | keyof typeof outputKinds | "imageInput" | "all";
+const mediaOutputs = ["image", "video", "audio"] as const;
+type DirectoryOperation = keyof typeof directoryOperations;
+export type DirectoryFilter = DirectoryOperation | "all";
 export const operationKeys = Object.keys(directoryOperations) as DirectoryOperation[];
-export const outputKeys = Object.keys(outputKinds) as (keyof typeof outputKinds)[];
 
 type DirectoryTraits = {
-  imageInput: boolean;
   outputs: string[];
   contextTokens?: number | null;
 };
@@ -28,7 +20,7 @@ export type DirectoryModel = DirectoryTraits & {
 };
 
 export type PlatformDirectoryEntry = {
-  id: string; operations?: string[]; imageInput?: boolean; outputs?: string[]; contextTokens?: number;
+  id: string; operations?: string[]; outputs?: string[]; contextTokens?: number;
 };
 
 export function mergeMarketDirectory(local: DirectoryModel[], platform: PlatformDirectoryEntry[]): DirectoryModel[] {
@@ -36,15 +28,14 @@ export function mergeMarketDirectory(local: DirectoryModel[], platform: Platform
     local.map((entry) => [entry.id, { ...entry, localMedia: entry }]),
   );
   for (const item of platform) {
-    const traits = { imageInput: !!item.imageInput, outputs: item.outputs ?? [], contextTokens: item.contextTokens };
+    const traits = { outputs: item.outputs ?? [], contextTokens: item.contextTokens };
     const entry = models.get(item.id);
     if (entry) {
       entry.platform = item.operations ?? [];
       entry.platformMedia = traits;
-      entry.imageInput ||= traits.imageInput;
       entry.outputs = [...new Set([...entry.outputs, ...traits.outputs])];
       entry.contextTokens = entry.contextTokens && traits.contextTokens
-        ? Math.min(entry.contextTokens, traits.contextTokens) : entry.contextTokens ?? traits.contextTokens;
+        ? Math.max(entry.contextTokens, traits.contextTokens) : entry.contextTokens ?? traits.contextTokens;
     } else {
       models.set(item.id, { id: item.id, local: null, platform: item.operations ?? [], ...traits, platformMedia: traits });
     }
@@ -56,37 +47,26 @@ export function supportsOperation(operations: string[] | null | undefined, key: 
   return directoryOperations[key].some((op) => operations?.includes(op));
 }
 
+function sourceTraits(entry: DirectoryModel, side: "local" | "platform") {
+  // Older combined directories only attribute modalities when there is a single source.
+  return (side === "local" ? entry.localMedia : entry.platformMedia)
+    ?? (entry.local == null || entry.platform == null ? entry : undefined);
+}
+
 export function sourceMatches(entry: DirectoryModel | undefined, side: "local" | "platform", purpose: DirectoryFilter) {
   if (entry?.[side] == null) return false;
   if (purpose === "all") return true;
-  if (purpose in directoryOperations) return supportsOperation(entry[side], purpose as DirectoryOperation);
-  const traits = (side === "local" ? entry.localMedia : entry.platformMedia)
-    // Older combined directories only attribute modalities when there is a single source.
-    ?? (entry.local == null || entry.platform == null ? entry : undefined);
-  if (purpose === "imageInput") return !!traits?.imageInput;
-  return !!traits?.outputs?.includes(outputKinds[purpose as keyof typeof outputKinds]);
+  return supportsOperation(entry[side], purpose);
 }
 
-function matchesPurpose(entry: DirectoryModel | undefined, purpose: DirectoryFilter) {
-  if (purpose === "all") return true;
-  if (!entry) return false;
-  if (purpose === "imageInput") return entry.imageInput;
-  if (purpose in outputKinds) return entry.outputs?.includes(outputKinds[purpose as keyof typeof outputKinds]);
-  const key = purpose as DirectoryOperation;
-  return supportsOperation(entry.local, key) || supportsOperation(entry.platform, key);
-}
-
-export function capabilityLabels(entry: DirectoryModel | undefined, local: boolean, platform: boolean) {
-  if (!entry) return [];
-  const traits = (local && !platform ? entry.localMedia : platform && !local ? entry.platformMedia : undefined) ?? entry;
-  const operations = operationKeys.filter((op) =>
-    (local && supportsOperation(entry.local, op)) || (platform && supportsOperation(entry.platform, op)));
-  const impliedOutputs = new Set(operations.map((op) =>
-    op === "generate" || op === "edit" ? "image" : op === "video" ? "video" : "audio"));
-  return [
-    ...(traits.imageInput ? ["imageInput"] : []), ...operations,
-    ...outputKeys.filter((key) => traits.outputs?.includes(outputKinds[key]) && !impliedOutputs.has(outputKinds[key])),
-  ];
+export function modelCapabilities(entry: DirectoryModel | undefined, local: boolean, platform: boolean) {
+  const traits = entry && local !== platform ? sourceTraits(entry, local ? "local" : "platform") : entry;
+  return {
+    contextTokens: traits?.contextTokens,
+    operations: operationKeys.filter((op) =>
+      (local && supportsOperation(entry?.local, op)) || (platform && supportsOperation(entry?.platform, op))),
+    outputs: mediaOutputs.filter((kind) => traits?.outputs?.includes(kind)),
+  };
 }
 
 export type CatalogEntry = { id: string; market: boolean; directory?: DirectoryModel };
@@ -106,7 +86,8 @@ export function filterAvailableModels(
   }
   const needle = query.query?.trim().toLowerCase() ?? "";
   const matches = [...rows.values()].filter(({ id, directory }) =>
-    (!needle || id.toLowerCase().includes(needle)) && matchesPurpose(directory, purpose));
+    (!needle || id.toLowerCase().includes(needle)) &&
+    (purpose === "all" || sourceMatches(directory, "local", purpose) || sourceMatches(directory, "platform", purpose)));
   // Keep the server's price/rank order. Unquoted entries follow it. For an
   // explicit name sort, interleave local and market IDs across page boundaries.
   if (query.sort === "model" && query.order !== "default") {

@@ -31,6 +31,10 @@ describe("channel refresh and inference command boundaries", () => {
     vi.mocked(invoke).mockReset().mockImplementation(async (command, args) => {
       const input = args as Record<string, unknown> | undefined;
       if (command === "get_config") return structuredClone(wire);
+      if (command === "set_development_request_route") {
+        wire.development_request_route = input?.route as typeof wire.development_request_route;
+        return wire.development_request_route;
+      }
       if (command === "save_media_skill_tools") {
         wire = { ...wire, media_skill_tools: [...input?.tools as string[]].sort() };
         return wire.media_skill_tools;
@@ -45,8 +49,26 @@ describe("channel refresh and inference command boundaries", () => {
         return structuredClone(wire);
       }
       if (command === "save_supplier_config") {
-        wire = { ...wire, channels: input?.channels as typeof wire.channels };
+        const channels = input?.channels as typeof wire.channels;
+        const baseline = input?.baseChannels as typeof wire.channels;
+        wire = { ...wire, channels: channels.length === 1 && baseline.length === 1 && channels[0].id === baseline[0].id
+          ? wire.channels.map((item) => item.id === channels[0].id ? channels[0] : item)
+          : channels };
         return structuredClone(wire);
+      }
+      if (command === "save_supplier_channel") {
+        const incoming = input?.channel as typeof wire.channels[number];
+        const existing = wire.channels.find((item) => item.id === incoming.id);
+        if (!existing) throw new Error("fixture channel was removed");
+        const channel = input?.reuseModelEvidence ? { ...incoming, model_capability_evidence: existing.model_capability_evidence } : incoming;
+        wire.channels = wire.channels.map((item) => item.id === channel.id ? channel : item);
+        return structuredClone(channel);
+      }
+      if (command === "save_local_channel_priorities") {
+        const patch = input?.priorities as Record<string, number>;
+        wire.channels = wire.channels.map((c, i) => ({ ...c, local_priority: patch[c.id] ?? c.local_priority ?? i + 1 }))
+          .sort((a, b) => a.local_priority - b.local_priority);
+        return;
       }
       if (command === "refresh_channel_upstream") {
         if (failRefresh) throw new Error("catalog HTTP 401: fixture rejected");
@@ -75,6 +97,78 @@ describe("channel refresh and inference command boundaries", () => {
     });
   });
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  async function beginChannelDeletion({ lastChannel = false, pauseAt = "save_supplier_config" } = {}) {
+    const id = lastChannel ? "channel-1" : "delete-channel";
+    const target = { ...originalChannel(), id, name: "Channel to delete" };
+    wire.channels = lastChannel ? [target] : [...wire.channels, target];
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.config.channels.find((channel) => channel.id === id)?.name).toBe(target.name));
+    await act(async () => { await result.current.openSupplierChannel(id); });
+
+    let release!: (success: boolean) => void;
+    const pending = new Promise<boolean>((resolve) => { release = resolve; });
+    const pause = vi.fn(() => pending);
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === pauseAt && !(await pause())) throw new Error("fixture operation failed");
+      return base(command, args);
+    });
+    let deletion!: Promise<void>;
+    act(() => { deletion = result.current.removeSelectedChannel(id); });
+    await act(async () => { result.current.resolveConfirmDialog(true); });
+    await waitFor(() => expect(pause).toHaveBeenCalled());
+    return { result, id, finish: (success: boolean) => act(async () => { release(success); await deletion; }) };
+  }
+
+  it.each([true, false])("keeps the original detail until deletion is saved (save succeeds: %s)", async (success) => {
+    const { result, id, finish } = await beginChannelDeletion();
+    expect(result.current.supplierDetailOpen).toBe(true);
+    expect(result.current.selectedChannel.id).toBe(id);
+    await finish(success);
+    expect(result.current.supplierDetailOpen).toBe(!success);
+    expect(result.current.selectedChannelRowId).toBe(success ? "" : id);
+    expect(result.current.config.channels.some((channel) => channel.id === id)).toBe(!success);
+    if (!success) expect(result.current.selectedChannel.id).toBe(id);
+  });
+
+  it.each(["supplier_status", "save_supplier_config"])("preserves another channel's unsaved edits during deletion (%s)", async (pauseAt) => {
+    const { result, id, finish } = await beginChannelDeletion({ pauseAt });
+    await act(async () => { await result.current.closeSupplierDetail(); });
+    await act(async () => { await result.current.openSupplierChannel("refresh-channel"); });
+    act(() => { result.current.updateSupplier({ name: "Unsaved name" }); });
+    await finish(true);
+    expect(result.current.supplierDetailOpen).toBe(true);
+    expect(result.current.selectedChannelRowId).toBe("refresh-channel");
+    expect(result.current.selectedChannel.name).toBe("Unsaved name");
+    expect(result.current.selectedChannelHasChanges).toBe(true);
+    expect(result.current.config.channels.some((channel) => channel.id === id)).toBe(false);
+    expect(wire.channels.map((channel) => channel.name)).toEqual(["OpenRouter fixture"]);
+  });
+
+  it("closes the last channel even when the empty placeholder reuses its ID", async () => {
+    const { result, id, finish } = await beginChannelDeletion({ lastChannel: true });
+    await finish(true);
+    expect(result.current.supplierDetailOpen).toBe(false);
+    expect(result.current.selectedChannelRowId).toBe("");
+    expect(result.current.config.channels).toMatchObject([{ id, source_driver: "custom_endpoint" }]);
+  });
+
+  it("discards channel edits against the latest saved config if deletion finishes while confirming", async () => {
+    const { result, id, finish } = await beginChannelDeletion();
+    act(() => {
+      result.current.updateSupplier({ name: "Unsaved name" });
+      result.current.setConfig((config) => ({ ...config, listen: "127.0.0.1:39001" }));
+    });
+    let closing!: Promise<void>;
+    act(() => { closing = result.current.closeSupplierDetail(); });
+    expect(result.current.confirmDialog).not.toBeNull();
+    await finish(true);
+    await act(async () => { result.current.resolveConfirmDialog(true); await closing; });
+    expect(result.current.supplierDetailOpen).toBe(false);
+    expect(result.current.config.channels.some((channel) => channel.id === id)).toBe(false);
+    expect(result.current.config.listen).toBe("127.0.0.1:39001");
+  });
 
   it.each([true, false])("automatic OAuth exchange uses the chosen proxy setting %s", async (useSystemProxy) => {
     const { result } = renderHook(() => useAppController());
@@ -237,6 +331,20 @@ describe("channel refresh and inference command boundaries", () => {
     expect(result.current.config.configure_image_skill).toBe(false);
     expect(wire.tool_model_injection).toEqual(before);
     expect(invoke).not.toHaveBeenCalledWith("save_tool_model_injection_settings", expect.anything());
+  });
+
+  it("switches the Dev test route immediately without changing the normal preference", async () => {
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
+    const original = wire.prefer_local_supply;
+    for (const route of ["platform_only", "local_only", "auto"] as const) {
+      vi.mocked(invoke).mockClear();
+      await act(async () => { await result.current.saveRoutingPreference("development_request_route", route); });
+      expect(invoke).toHaveBeenCalledExactlyOnceWith("set_development_request_route", { route });
+      expect(result.current.config.development_request_route).toBe(route);
+      expect(wire.prefer_local_supply).toBe(original);
+      expect(result.current.hasChanges).toBe(false);
+    }
   });
 
   it.each(["prefer_local_supply", "allow_model_equivalence", "configure_image_skill"] as const)(
@@ -415,9 +523,7 @@ describe("channel refresh and inference command boundaries", () => {
       expect(await result.current.saveLocalChannelPriorities({ "priority-second": 1 })).toBe(true);
     });
     expect(result.current.displayChannels.map((c) => c.local_priority)).toEqual([1, 1]);
-    expect(invoke).toHaveBeenCalledWith("save_supplier_config", expect.objectContaining({
-      channels: expect.arrayContaining([expect.objectContaining({ id: "priority-second", local_priority: 1 })]),
-    }));
+    expect(invoke).toHaveBeenCalledWith("save_local_channel_priorities", { priorities: { "priority-second": 1 } });
     expect(vi.mocked(invoke).mock.calls.some(([command]) => ["validate_channel_upstream", "start_supplier", "stop_supplier", "start_proxy", "stop_proxy"].includes(command))).toBe(false);
     expect(result.current.selectedChannelHasChanges).toBe(false);
   });
@@ -425,7 +531,7 @@ describe("channel refresh and inference command boundaries", () => {
   it("rolls back failed priority persistence and leaves channel edits unsaved", async () => {
     const base = vi.mocked(invoke).getMockImplementation()!;
     vi.mocked(invoke).mockImplementation(async (command, args) => {
-      if (command === "save_supplier_config") throw new Error("fixture disk unavailable");
+      if (command === "save_local_channel_priorities") throw new Error("fixture disk unavailable");
       return base(command, args);
     });
     const { result } = renderHook(() => useAppController());
@@ -435,13 +541,165 @@ describe("channel refresh and inference command boundaries", () => {
     });
     expect(result.current.selectedChannel.local_priority).toBe(1);
     expect(result.current.toast?.text).toContain("fixture disk unavailable");
+    expect(invoke).not.toHaveBeenCalledWith("save_supplier_config", expect.anything());
     act(() => result.current.setConfig((current) => ({ ...current, channels: current.channels.map((c) => ({ ...c, name: "Unsaved draft" })) })));
     vi.mocked(invoke).mockClear();
     await act(async () => {
       expect(await result.current.saveLocalChannelPriorities({ "refresh-channel": 8 })).toBe(false);
     });
-    expect(invoke).not.toHaveBeenCalledWith("save_supplier_config", expect.anything());
+    expect(invoke).not.toHaveBeenCalledWith("save_local_channel_priorities", expect.anything());
     expect(result.current.selectedChannel.name).toBe("Unsaved draft");
+  });
+
+  it.each([true, false])("shows new priorities immediately and commits the latest moves when the first write succeeds=%s", async (firstSucceeds) => {
+    wire.channels.push({ ...originalChannel(), id: "second", name: "Second" });
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    let finishFirst!: () => void;
+    const first = new Promise<void>((resolve) => { finishFirst = resolve; });
+    const writes: unknown[] = [];
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "save_local_channel_priorities") {
+        writes.push(args);
+        if (writes.length === 1) {
+          await first;
+          if (!firstSucceeds) throw new Error("first write failed");
+        }
+      }
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
+    let done!: Promise<boolean>;
+    act(() => { done = result.current.saveLocalChannelPriorities({ second: 1 }); });
+    expect(result.current.displayChannels.map((c) => c.local_priority)).toEqual([1, 1]);
+    expect(result.current.priorityReorderDisabled).toBe(false);
+    act(() => { void result.current.saveLocalChannelPriorities({ "refresh-channel": 3 }); });
+    act(() => { void result.current.saveLocalChannelPriorities({ "refresh-channel": 2 }); });
+    expect(result.current.displayChannels.map((c) => c.id)).toEqual(["second", "refresh-channel"]);
+    expect(writes).toHaveLength(1);
+    await act(async () => { finishFirst(); expect(await done).toBe(true); });
+    expect(writes).toEqual([{ priorities: { second: 1 } }, { priorities: { second: 1, "refresh-channel": 2 } }]);
+    expect(wire.channels.map((c) => [c.id, c.local_priority])).toEqual([["second", 1], ["refresh-channel", 2]]);
+  });
+
+  it.each([true, false])("saves existing channels and priorities with an older native runtime=%s", async (olderNative) => {
+    const evidence = [{ protocol: "openai_chat", verification_state: "verified" }];
+    wire.channels[0].model_capability_evidence = evidence;
+    wire.channels.push({ ...originalChannel(), id: "second", name: "Independent" });
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (olderNative && ["save_local_channel_priorities", "save_supplier_channel"].includes(command)) {
+        throw `Command ${command} not found`;
+      }
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
+    act(() => result.current.updateSupplier({ name: "New label" }));
+    await act(async () => { await result.current.saveSupplierChanges(); });
+    expect(invoke).toHaveBeenCalledWith("save_supplier_channel", expect.objectContaining({
+      reuseModelEvidence: true,
+      channel: expect.objectContaining({ model_capability_evidence: [] }),
+      baseChannel: expect.objectContaining({ model_capability_evidence: [] }),
+    }));
+    expect(result.current.selectedChannel.model_capability_evidence).toEqual(evidence);
+    expect(result.current.selectedChannelHasChanges).toBe(false);
+    await act(async () => { expect(await result.current.saveLocalChannelPriorities({ second: 1 })).toBe(true); });
+    expect(wire.channels.map((c) => [c.name, c.local_priority])).toEqual([["New label", 1], ["Independent", 1]]);
+    expect(vi.mocked(invoke).mock.calls.filter(([name]) => name === "save_supplier_config")).toHaveLength(olderNative ? 2 : 0);
+  });
+
+  it("a detail save submitted during a failed reorder cannot commit the rejected priority", async () => {
+    let finish!: () => void;
+    const writing = new Promise<void>((resolve) => { finish = resolve; });
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "save_local_channel_priorities") {
+        await writing;
+        throw new Error("write failed");
+      }
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
+    act(() => { void result.current.saveLocalChannelPriorities({ "refresh-channel": 8 }); });
+    act(() => result.current.updateSupplier({ name: "Edited during reorder" }));
+    expect(result.current.selectedChannel.local_priority).toBe(8);
+    let saving!: Promise<void>;
+    act(() => { saving = result.current.saveSupplierChanges(); });
+    await act(async () => { finish(); await saving; });
+    expect(wire.channels[0]).toMatchObject({ name: "Edited during reorder", local_priority: 1 });
+    expect(result.current.selectedChannel.local_priority).toBe(1);
+    expect(result.current.selectedChannelHasChanges).toBe(false);
+  });
+
+  it.each([
+    ["start", true], ["start", false], ["stop", true], ["stop", false], ["refresh", true], ["refresh", false],
+  ] as const)("%s during a priority save keeps the persisted order (move succeeds=%s)", async (action, succeeds) => {
+    const id = "refresh-channel";
+    wire.channels[0] = { ...wire.channels[0], enabled: action === "stop", local_priority: 1 };
+    wire.channels.push({ ...originalChannel(), id: "second", local_priority: 2 });
+    let finish!: () => void;
+    const writing = new Promise<void>((resolve) => { finish = resolve; });
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "save_local_channel_priorities") {
+        await writing;
+        if (!succeeds) throw new Error("write failed");
+      }
+      if (command === "activate_supplier_channel") {
+        wire.channels.find((channel) => channel.id === id)!.enabled = true;
+        return { running: false, channels: [{ channel_id: id, status: "available" }] };
+      }
+      if (command === "stop_supplier_channel") return { running: false, channels: [] };
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.selectedChannel.id).toBe(id));
+    act(() => { void result.current.saveLocalChannelPriorities({ [id]: 2, second: 1 }); });
+    let operation!: Promise<void>;
+    act(() => {
+      if (action === "start") operation = result.current.startSupplier();
+      if (action === "stop") operation = result.current.stopSelectedChannel();
+      if (action === "refresh") operation = result.current.refreshSupplierModels({ throttle: false });
+    });
+    await act(async () => { finish(); await operation; });
+    const target = wire.channels.find((channel) => channel.id === id)!;
+    if (action === "refresh") expect(target.models).toContain("vendor/new");
+    else expect(target.enabled).toBe(action === "start");
+    expect(wire.channels.map((channel) => [channel.id, channel.local_priority]))
+      .toEqual(succeeds ? [["second", 1], [id, 2]] : [[id, 1], ["second", 2]]);
+  });
+
+  it("keeps a refreshed catalog when the user edits the name during validation and saves again", async () => {
+    const models = ["vendor/fresh"];
+    const evidence = [{ protocol: "openai_chat", model_pattern: models[0] }];
+    let finish!: () => void;
+    const validating = new Promise<void>((resolve) => { finish = resolve; });
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "validate_channel_upstream") {
+        await validating;
+        return {
+          channel: { ...wire.channels[0], models, default_model: models[0], model_capability_evidence: evidence },
+          health: { status: "available" },
+        };
+      }
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
+    let saving!: Promise<void>;
+    act(() => { saving = result.current.saveSupplierChanges(result.current.selectedChannel, true); });
+    act(() => result.current.updateSupplier({ name: "Edited during validation" }));
+    await act(async () => { finish(); await saving; });
+    expect(result.current.selectedChannelHasChanges).toBe(true);
+    expect(wire.channels[0].models).toEqual(models);
+    await act(async () => { await result.current.saveSupplierChanges(); });
+    expect(wire.channels[0]).toMatchObject({
+      name: "Edited during validation", models, default_model: models[0], model_capability_evidence: evidence,
+    });
+    expect(result.current.selectedChannelHasChanges).toBe(false);
   });
 
   it("restores account identity without waiting for unrelated configuration loading", async () => {
@@ -462,11 +720,12 @@ describe("channel refresh and inference command boundaries", () => {
     await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
   });
 
-  it.each([[true, true], [true, false], [false, true], [false, false]])("subscription import preserves proxy %s and sharing %s through activation", async (useSystemProxy, share) => {
+  it.each([true, false])("subscription import preserves proxy %s and activates with the default market sharing policy", async (useSystemProxy) => {
     const driver = sourceDriverById("openai_subscription");
     wire.channels[0] = sourceDriverInitialChannelV5(driver, {
       id: "refresh-channel", name: "Existing subscription", credentialRef: "old-managed.json",
     });
+    wire.channels[0].share_enabled = false;
     const existing = structuredClone(wire.channels[0]);
     const prepared = sourceDriverInitialChannelV5(driver, {
       id: "new-subscription", name: "New subscription", credentialRef: ".pending/new.json",
@@ -487,8 +746,6 @@ describe("channel refresh and inference command boundaries", () => {
     });
     const { result } = renderHook(() => useAppController());
     await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
-    act(() => { result.current.openSupplierAdd(); });
-    act(() => { result.current.setNewChannelMarketSharing(share); });
     act(() => { result.current.addSubscriptionPreset(driver); });
     act(() => { result.current.changeSubscriptionProxy(useSystemProxy); });
     vi.mocked(invoke).mockClear();
@@ -505,9 +762,98 @@ describe("channel refresh and inference command boundaries", () => {
     expect(wire.channels[0]).toMatchObject(existing);
     expect(wire.channels[1]).toMatchObject({
       id: "new-subscription", credential_ref: "new-managed.json", enabled: true,
-      use_system_proxy: useSystemProxy, share_enabled: share && sourceDriverAllowsMarketSharing(driver.id),
+      use_system_proxy: useSystemProxy, share_enabled: sourceDriverAllowsMarketSharing(driver.id),
     });
     expect(result.current.subscriptionWizardOpen).toBe(false);
+  });
+
+  function mockAntigravityImport(check: () => Promise<void>, saveDelayMs = 0) {
+    const driver = sourceDriverById("gemini_subscription");
+    const prepared = sourceDriverInitialChannelV5(driver, {
+      id: "new-agy", name: "Antigravity fixture", credentialRef: ".pending/fixture.json",
+    });
+    const finalized = { ...prepared, credential_ref: "managed-fixture.json" };
+    const status = { running: true, starting: false, channels: [{ channel_id: prepared.id, status: "available" }] };
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "create_subscription_oauth_session") return {
+        provider: "antigravity", state: "test", auth_url: "https://example.test", redirect_uri: "", auto_callback: false,
+      };
+      if (command === "open_external_url" || command === "cancel_subscription_oauth_callback") return null;
+      if (command === "exchange_subscription_oauth_code" || command === "import_subscription_token_json") return prepared;
+      if (command === "finalize_subscription_import") return finalized;
+      if (command === "save_supplier_config" && saveDelayMs) {
+        await new Promise((resolve) => window.setTimeout(resolve, saveDelayMs));
+      }
+      if (command === "activate_supplier_channel") {
+        await check();
+        wire.channels = wire.channels.map((channel) => channel.id === prepared.id
+          ? { ...channel, enabled: true, models: ["claude-opus-5-5"] }
+          : channel);
+        return status;
+      }
+      if (command === "supplier_status" && wire.channels.some((channel) => channel.id === prepared.id && channel.enabled)) return status;
+      return base(command, args);
+    });
+    return driver;
+  }
+
+  it.each(["OAuth", "JSON"])("waits for slow %s subscription activation and finishes on the first submission", async (entry) => {
+    const driver = mockAntigravityImport(() => new Promise((resolve) => window.setTimeout(resolve, 24_000)), 8_000);
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
+    act(() => result.current.addSubscriptionPreset(driver));
+    if (entry === "OAuth") {
+      await act(() => result.current.createSubscriptionOAuth());
+      act(() => result.current.setSubscriptionCallbackInput("test-code"));
+    }
+    vi.useFakeTimers();
+    const submit = () => entry === "OAuth"
+      ? result.current.exchangeSubscriptionOAuth()
+      : result.current.importSubscriptionJson('{"access_token":"fixture"}');
+    let importing!: Promise<void>;
+    act(() => { importing = submit(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_500); });
+    expect(result.current.subscriptionWizardBusy).toBe(true);
+    expect(result.current.subscriptionWizardProgress?.tone).toBe("info");
+    act(() => { void submit(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_500); await importing; });
+    expect(result.current.subscriptionWizardOpen).toBe(false);
+    expect(result.current.selectedChannel).toMatchObject({ id: "new-agy", enabled: true, models: ["claude-opus-5-5"] });
+    for (const name of ["finalize_subscription_import", "save_supplier_config", "activate_supplier_channel"]) {
+      expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === name)).toHaveLength(1);
+    }
+  });
+
+  it.each(["activation", "readback"])("retries a real subscription %s failure using the saved channel", async (stage) => {
+    let fail = true;
+    const check = vi.fn(async () => {
+      if (stage === "activation" && fail) throw new Error("fixture unavailable");
+    });
+    const driver = mockAntigravityImport(check);
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (stage === "readback" && fail && command === "get_config" && check.mock.calls.length) throw new Error("fixture unavailable");
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
+    act(() => result.current.addSubscriptionPreset(driver));
+    await act(() => result.current.createSubscriptionOAuth());
+    act(() => result.current.setSubscriptionCallbackInput("test-code"));
+    await act(() => result.current.exchangeSubscriptionOAuth());
+    expect(result.current.subscriptionWizardProgress).toMatchObject({ tone: "error", message: expect.stringContaining("fixture unavailable") });
+    expect(result.current.subscriptionImportCanRetry).toBe(true);
+    expect(wire.channels[1].enabled).toBe(stage === "readback");
+    fail = false;
+    await act(() => result.current.exchangeSubscriptionOAuth());
+    expect(result.current.subscriptionWizardOpen).toBe(false);
+    expect(wire.channels).toHaveLength(2);
+    expect(wire.channels[1].enabled).toBe(true);
+    expect(check).toHaveBeenCalledTimes(stage === "activation" ? 2 : 1);
+    for (const name of ["exchange_subscription_oauth_code", "save_supplier_config"]) {
+      expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === name)).toHaveLength(1);
+    }
   });
 
   it.each(["opendesign_subscription", "opencode_console"] as const)(
@@ -639,12 +985,33 @@ describe("channel refresh and inference command boundaries", () => {
       await act(async () => { await result.current.saveSupplierChanges(); });
       expect(wire.channels[0].max_concurrency).toBe(7);
       expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
-        "save_supplier_config",
+        "save_supplier_channel",
       ]);
       expect(invoke).not.toHaveBeenCalledWith("refresh_supplier_registration", expect.anything());
       expect(result.current.toast?.text).toContain("已保存");
     },
   );
+
+  it("saves the agy prompt choice on the selected channel without running a probe", async () => {
+    wire.channels = ["agy-a", "agy-b"].map((id) => {
+      const channel = sourceDriverInitialChannelV5(sourceDriverById("gemini_subscription"), {
+        id, name: id, credentialRef: "same-fixture-account",
+      });
+      return { ...channel, enabled: false, share_enabled: false, default_model: "model", models: ["model"] };
+    });
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.selectedChannel.id).toBe("agy-a"));
+    await act(async () => { await result.current.openSupplierChannel("agy-b"); });
+    act(() => result.current.updateSupplier({ subscription: {
+      ...result.current.selectedChannel.subscription, agy_forward_system: true,
+    } }));
+    expect(result.current.selectedChannelHasChanges).toBe(true);
+    vi.mocked(invoke).mockClear();
+    await act(async () => { await result.current.saveSupplierChanges(); });
+    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual(["save_supplier_channel"]);
+    expect(wire.channels.map((c) => c.subscription?.agy_forward_system ?? false)).toEqual([false, true]);
+    expect(result.current.selectedChannelHasChanges).toBe(false);
+  });
 
   it("a policy save keeps the existing check status while the local update is pending", async () => {
     wire.channels[0].enabled = true;
@@ -655,7 +1022,7 @@ describe("channel refresh and inference command boundaries", () => {
     const refresh = new Promise((resolve) => { finish = resolve; });
     vi.mocked(invoke).mockImplementation(async (command, args) => {
       if (command === "supplier_status") return runtime;
-      if (command === "save_supplier_config") await refresh;
+      if (command === "save_supplier_channel") await refresh;
       return base(command, args);
     });
     const { result } = renderHook(() => useAppController());
@@ -663,24 +1030,22 @@ describe("channel refresh and inference command boundaries", () => {
     act(() => result.current.updateSupplier({ name: "Renamed", price_ratio: 2, quota_reserve_percent: 10, default_model: "vendor/first" }));
     let saving!: Promise<unknown>;
     act(() => { saving = result.current.saveSupplierChanges(); });
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith("save_supplier_config", expect.anything()));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("save_supplier_channel", expect.anything()));
     expect(result.current.selectedChannelOperation).toBe("saving");
     expect(result.current.selectedChannelLifecycle.localLabel).toBe("检测：已通过");
     await act(async () => { finish(runtime); await saving; });
     expect(wire.channels[0]).toMatchObject({ name: "Renamed", price_ratio: 2, quota_reserve_percent: 10, default_model: "vendor/first" });
   });
 
-  it.each([true, false])("uses the sharing choice from the add dialog for a new channel (%s)", async (shared) => {
+  it("keeps a new LAN channel local and applies the market sharing default to the next API channel", async () => {
     const { result } = renderHook(() => useAppController());
     await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
-    act(() => result.current.openSupplierAdd());
-    expect(result.current.newChannelMarketSharing).toBe(true);
-    act(() => result.current.setNewChannelMarketSharing(shared));
+    await act(async () => { await result.current.addLanSharePresetChannel(sourceDriverById("lan_share")); });
+    expect(result.current.selectedChannel).toMatchObject({ source_driver: "lan_share", share_enabled: false });
     await act(async () => { await result.current.addPresetChannel(sourceDriverById("custom_endpoint")); });
-    expect(result.current.selectedChannel.source_driver).toBe("custom_endpoint");
-    expect(result.current.selectedChannel.share_enabled).toBe(shared && sourceDriverAllowsMarketSharing("custom_endpoint"));
-    act(() => result.current.openSupplierAdd());
-    expect(result.current.newChannelMarketSharing).toBe(true);
+    expect(result.current.selectedChannel).toMatchObject({
+      source_driver: "custom_endpoint", share_enabled: sourceDriverAllowsMarketSharing("custom_endpoint"),
+    });
   });
 
   it.each([true, false])("full check stays local for either stored sharing flag (%s)", async (shared) => {
@@ -718,7 +1083,7 @@ describe("channel refresh and inference command boundaries", () => {
     await act(async () => { await result.current.saveSupplierChanges(); });
     expect(wire.channels[0].max_concurrency).toBe(7);
     expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual([
-      "save_supplier_config",
+      "save_supplier_channel",
     ]);
     expect(result.current.toast?.text).toContain("已保存");
     expect(invoke).not.toHaveBeenCalledWith("refresh_supplier_registration", expect.anything());
@@ -795,11 +1160,15 @@ describe("channel refresh and inference command boundaries", () => {
   it("does not show a platform startup failure for Local channels", async () => {
     vi.useFakeTimers();
     wire.supplier_auto_start = true;
+    wire.endpoints = [{ name: "fixture", base_url: "http://127.0.0.1:28080", enabled: true }];
     wire.channels[0].enabled = true;
     wire.channels[0].share_enabled = true;
     const base = vi.mocked(invoke).getMockImplementation()!;
     let runtime = { running: false, starting: false, channels: [], route_statuses: [], last_error: "" };
     vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "account_status" || command === "account_refresh") {
+        return { ...emptyAccountStatus(), state: "signed_in", endpoint_state: "online" };
+      }
       if (command === "supplier_status") return runtime;
       if (command === "start_supplier") {
         runtime = { ...runtime, last_error: "no channel passed supplier validation" };
@@ -815,6 +1184,33 @@ describe("channel refresh and inference command boundaries", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
     expect(result.current.supplierStartupIssue).toBeUndefined();
     expect(result.current.applicationDiagnostics).toEqual([]);
+  });
+
+  it.each([
+    ["signed_out", "offline"], ["signed_in", "offline"], ["signed_in", "online"],
+  ])("keeps local access when the market session is unavailable (%s, %s)", async (state, endpointState) => {
+    vi.useFakeTimers();
+    wire.proxy_auto_start = true;
+    wire.supplier_auto_start = true;
+    wire.channels[0].enabled = true;
+    wire.channels[0].share_enabled = true;
+    wire.endpoints = [{ name: "fixture", base_url: "http://127.0.0.1:28080", enabled: true }];
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    let running = false;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "account_refresh" && endpointState === "online") throw new Error("invalid_session");
+      if (command === "account_status" || command === "account_refresh") {
+        return { ...emptyAccountStatus(), state, endpoint_state: endpointState };
+      }
+      if (command === "start_proxy") running = true;
+      if (command === "start_proxy" || command === "proxy_status") return { running, listen: wire.listen };
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(result.current.status.running).toBe(true);
+    expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "start_supplier")).toBe(false);
+    expect(result.current.supplierStartupIssue).toBeUndefined();
   });
 
   it("still reports a real startup failure immediately", async () => {

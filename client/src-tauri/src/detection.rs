@@ -209,7 +209,7 @@ static OPENAI_MODEL_ETAG_HINTS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, (String, Instant)>>,
 > = std::sync::OnceLock::new();
 
-fn subscription_refresh_lock(path: &Path) -> Result<SubscriptionRefreshLock> {
+pub(crate) fn subscription_refresh_lock(path: &Path) -> Result<SubscriptionRefreshLock> {
     let mut locks = SUBSCRIPTION_REFRESH_LOCKS
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
@@ -366,6 +366,7 @@ pub(crate) fn surface_probe_contexts(
     let subscription = is_subscription.then(|| channel.subscription.clone().into());
     let default_target = channel.v2.default_target.clone();
     let mut contexts = Vec::new();
+    let default_model = pick_primary_model(&channel.models, &channel);
     for binding in bindings {
         for protocol in &binding.protocols {
             let parsed = crate::protocol::kind::ProtocolKind::parse(&protocol.protocol)?;
@@ -391,7 +392,7 @@ pub(crate) fn surface_probe_contexts(
                     && driver.creation.advanced_conversational
                         == crate::source_driver::AdvancedVerificationPolicy::DriverPreferredOnly,
                 models: channel.models.clone(),
-                default_model: channel.default_model_from(&channel.models),
+                default_model: default_model.clone(),
                 subscription: subscription.clone(),
             });
         }
@@ -427,13 +428,29 @@ pub(crate) async fn detect_channel(channel: ChannelConfig) -> Result<ChannelDete
     let report = crate::supplier::availability::check(&inspected)
         .boxed()
         .await;
+    let suggested_test_model = report
+        .test
+        .as_ref()
+        .map(|test| test.model.clone())
+        .or_else(|| metadata.suggested_test_model.clone());
     let mut result = if crate::supplier::availability::is_automatic_recheck() {
         // An already verified route needs only the due basic representative, not
         // repeated protocol/tool probes or unrelated successful model groups.
         metadata
+    } else if report.groups.is_empty()
+        && crate::supplier::channel_has_only_non_text_models(&inspected)
+    {
+        check_deadline::scope(
+            Duration::from_secs(120),
+            confirm_media_catalogs(inspected, &mut metadata),
+        )
+        .await?;
+        metadata
     } else if report.groups.is_empty() {
-        // No text representatives: retain the existing dedicated operation check.
-        detect_channel_protocols(inspected).await?
+        // An unclassified or selector-only directory can still require a protocol check.
+        crate::upstream_transport::with_probe_budget(12, detect_channel_protocols(inspected))
+            .await
+            .0?
     } else if let Some(test) = report
         .test
         .as_ref()
@@ -495,8 +512,60 @@ pub(crate) async fn detect_channel(channel: ChannelConfig) -> Result<ChannelDete
                 ..Default::default()
             });
     }
+    result.suggested_test_model = suggested_test_model;
     result.availability = Some(report);
     Ok(result)
+}
+
+// A fresh directory proves discovery. A conversational probe sent to a
+// media-only model (e.g. Gemini generateContent) can buy an actual generation.
+async fn confirm_media_catalogs(
+    channel: ChannelConfig,
+    result: &mut ChannelDetectionResult,
+) -> Result<()> {
+    let client = crate::http_client::channel_short_client(channel.v2.use_system_proxy)?;
+    let contexts = surface_probe_contexts(channel, SurfaceProbeMode::Creation)?;
+    let mut checked = std::collections::HashSet::new();
+    for context in contexts {
+        let protocol = probe_protocol(&context)?;
+        let Some(surface) = result.surface_results.iter_mut().find(|surface| {
+            surface.surface == context.binding.surface && surface.protocol == protocol
+        }) else {
+            continue;
+        };
+        if surface.models.is_empty() {
+            continue;
+        }
+        surface.surface_verification = SurfaceVerification {
+            state: "verified".into(),
+            checked_at_unix: now_unix(),
+            summary: "model catalog verified".into(),
+        };
+        if checked.insert(surface.surface) {
+            match check_deadline::observe(surface_operation_family_evidence(&client, &context))
+                .await
+            {
+                Ok(checks) => {
+                    for check in checks {
+                        crate::supplier::merge_detection_check(
+                            &mut result.detection_evidence,
+                            &check,
+                        );
+                        crate::supplier::merge_detection_check(
+                            &mut surface.detection_evidence,
+                            &check,
+                        );
+                    }
+                }
+                Err(error) => {
+                    let warning = error.to_string();
+                    surface.warnings.push(warning.clone());
+                    result.warnings.push(warning);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn detect_channel_protocols(channel: ChannelConfig) -> Result<ChannelDetectionResult> {
@@ -1190,6 +1259,7 @@ fn merge_surface_detection_results(
     }
     Ok(ChannelDetectionResult {
         availability: None,
+        suggested_test_model: None,
         models,
         surface_results,
         model_capability_evidence,
@@ -1221,6 +1291,8 @@ pub(crate) async fn refresh_channel(channel: ChannelConfig) -> Result<ChannelDet
                 .any(|surface| surface.protocol.as_str() == profile.protocol)
     });
     crate::supplier::merge_channel_detection_result(&mut preserved, &result);
+    result.suggested_test_model =
+        crate::supplier::availability::preferred_probe_model(&preserved, &result.models);
     result.model_capability_evidence = preserved.capability_profiles;
     result.detection_evidence = preserved.detection_checks;
     Ok(result)
@@ -2138,6 +2210,7 @@ fn model_observations_from_tool_catalog(
             output_tokens: None,
             supported_parameters: None,
             supported_endpoints: None,
+            gemini_generate_content: false,
             image_operations: None,
             opencode_image_api: None,
             media_operations: Default::default(),
@@ -2268,17 +2341,24 @@ fn antigravity_model_observations(
         &serde_json::json!({"data": data}),
         "antigravity_catalog",
     );
-    // fetchAvailableModels may supply quota/identity without modality fields.
-    // Enrich only models this account actually advertised, and only known
-    // Gemini image generators using the existing generateContent transport.
-    // Veo/Omni video job APIs cannot be inferred from this endpoint.
-    let catalog = crate::tool_model_metadata::active_tool_catalog_models();
-    for model in &mut observations {
-        let Some(metadata) = catalog.iter().find(|entry| {
-            entry.id == model.id
-                && entry.id.starts_with("gemini-")
-                && entry.output_modalities.iter().any(|m| m == "image")
-        }) else {
+    enrich_google_image_modalities(observations.iter_mut());
+    observations
+}
+
+// Google ListModels and Antigravity can both omit modalities. An exact,
+// account-listed Gemini model can use its active catalog description. These
+// endpoints cannot establish video-job or third-party gateway contracts.
+fn enrich_google_image_modalities<'a>(
+    models: impl Iterator<Item = &'a mut crate::model_catalog::ModelObservation>,
+) {
+    let mut catalog = crate::tool_model_metadata::active_tool_catalog_models();
+    catalog.retain(|entry| {
+        entry.vendor == "google"
+            && entry.id.starts_with("gemini-")
+            && entry.output_modalities.iter().any(|m| m == "image")
+    });
+    for model in models {
+        let Some(metadata) = catalog.iter().find(|entry| entry.id == model.id) else {
             continue;
         };
         if model.output_modalities.is_empty() {
@@ -2288,7 +2368,6 @@ fn antigravity_model_observations(
             model.input_modalities = metadata.input_modalities.clone();
         }
     }
-    observations
 }
 
 fn apply_subscription_driver_capabilities(
@@ -3272,6 +3351,7 @@ mod stream_probe_tests {
                 output_tokens: None,
                 supported_parameters: None,
                 supported_endpoints: None,
+                gemini_generate_content: false,
                 image_operations: None,
                 opencode_image_api: None,
                 media_operations: Default::default(),
@@ -3317,6 +3397,7 @@ mod stream_probe_tests {
                 output_tokens: None,
                 supported_parameters: None,
                 supported_endpoints: None,
+                gemini_generate_content: false,
                 image_operations: None,
                 opencode_image_api: None,
                 media_operations: Default::default(),
@@ -3383,6 +3464,7 @@ mod stream_probe_tests {
                 output_tokens: None,
                 supported_parameters: None,
                 supported_endpoints: None,
+                gemini_generate_content: false,
                 image_operations: None,
                 opencode_image_api: None,
                 media_operations: Default::default(),
@@ -3403,6 +3485,7 @@ mod stream_probe_tests {
                 output_tokens: None,
                 supported_parameters: None,
                 supported_endpoints: None,
+                gemini_generate_content: false,
                 image_operations: None,
                 opencode_image_api: None,
                 media_operations: Default::default(),
@@ -3854,8 +3937,8 @@ async fn fetch_opencode_console_catalog(
     .await?;
     // The Console config is the same authenticated, workspace-scoped source
     // used by OpenCode itself for per-model cost metadata. Treat it as an
-    // optional advisory overlay: the public inference directory remains the
-    // callable model source, and failures here must not hide usable models.
+    // optional price overlay. A typed refusal from this workspace still
+    // applies even when the public inference directory was available.
     if let Ok(response) = client
         .get(OPENCODE_CONSOLE_CONFIG_URL)
         .headers(headers)
@@ -3864,8 +3947,14 @@ async fn fetch_opencode_console_catalog(
         .await
     {
         crate::http_client::observe_response(&response);
-        if response.status().is_success() {
-            if let Ok(config) = response.json::<serde_json::Value>().await {
+        let status = response.status();
+        if (status.is_success() || matches!(status.as_u16(), 401 | 403))
+            && let Ok(config) = response.json::<serde_json::Value>().await
+        {
+            if let Some(message) = crate::opencode::config_access_error(status, &config) {
+                anyhow::bail!(message);
+            }
+            if status.is_success() {
                 crate::model_catalog::apply_opencode_console_costs(&mut models, &config);
             }
         }
@@ -4373,6 +4462,58 @@ fn supplement_codex_image_tool_model(
 #[cfg(test)]
 mod openai_subscription_catalog_cache_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gemini_account_catalog_keeps_native_generators_and_respects_custom_declarations() {
+        use crate::source_driver::SourceDriverId;
+        use warp::Filter;
+        let models = serde_json::json!({"models":[
+            {"name":"models/gemini-3-pro-image","supportedGenerationMethods":["generateContent"]},
+            {"name":"models/gemini-2.5-flash-image","supportedGenerationMethods":["generateContent"],"outputModalities":["text"]},
+            {"name":"models/explicit-canvas","supportedGenerationMethods":["generateContent"],"outputModalities":["image"]},
+            {"name":"models/unknown-canvas","outputModalities":["image"]},
+            {"name":"models/prediction","supportedGenerationMethods":["predict"],"outputModalities":["image"]}
+        ]});
+        let route = warp::get()
+            .and(warp::path!("v1beta" / "models"))
+            .map(move || warp::reply::json(&models));
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(warp::serve(route).incoming(listener).run());
+        let http = Client::builder().no_proxy().build().unwrap();
+        for driver in [SourceDriverId::GeminiApi, SourceDriverId::CustomEndpoint] {
+            let mut channel =
+                crate::channel_from_supplier("test".into(), &crate::default_supplier_config());
+            channel.set_source_driver(driver);
+            let rows = fetch_gemini_native_catalog(&http, &channel, &origin, "")
+                .await
+                .unwrap();
+            let profiles = model_modality_capability_profiles(
+                &basic_protocol_capability("gemini_native", "declared"),
+                &rows,
+                false,
+            );
+            let declares = |id: &str| {
+                profiles.iter().any(|p| {
+                    p.model_pattern == id
+                        && crate::media_models::catalog_declares_gemini_image(driver, p)
+                })
+            };
+            assert_eq!(
+                declares("gemini-3-pro-image"),
+                driver == SourceDriverId::GeminiApi
+            );
+            assert!(!declares("gemini-2.5-flash-image"));
+            assert!(declares("explicit-canvas"));
+            if driver == SourceDriverId::CustomEndpoint {
+                assert!(!declares("unknown-canvas"));
+            }
+            assert!(!rows.iter().any(|m| m.id == "prediction"));
+        }
+        server.abort();
+    }
 
     #[test]
     fn antigravity_image_discovery_enriches_only_advertised_models() {
@@ -5686,6 +5827,66 @@ async fn check_antigravity_subscription_with_policy(
     channel: &ChannelConfig,
     policy: SubscriptionCatalogPolicy,
 ) -> Result<AntigravitySubscriptionHealth> {
+    if channel.subscription.antigravity_agy {
+        let key = format!("agy-acp\0{}", subscription_catalog_cache_identity(channel)?);
+        let slot = antigravity_subscription_catalog_cache_slot(&key)?;
+        let mut cached = slot.lock().await;
+        if policy == SubscriptionCatalogPolicy::Fresh
+            || cached
+                .as_ref()
+                .is_none_or(|entry| entry.refresh_after <= Instant::now())
+        {
+            let catalog = crate::antigravity_cli::catalog(channel).await?;
+            let models = catalog.keys().cloned().collect();
+            *cached = Some(AntigravitySubscriptionCatalogCacheEntry {
+                catalog: serde_json::Value::Object(catalog),
+                models,
+                checked_at_unix: now_unix(),
+                refresh_after: Instant::now() + ANTIGRAVITY_MODEL_CATALOG_REFRESH_INTERVAL,
+            });
+        }
+        let entry = cached.as_ref().expect("loaded agy catalog");
+        let names = entry.catalog.clone();
+        let models = entry.models.clone();
+        drop(cached);
+        let mut warnings = Vec::new();
+        let quota_windows = match refresh_subscription_quota(
+            channel,
+            policy,
+            crate::antigravity_cli::quota_windows(channel, &names),
+        )
+        .await
+        {
+            Ok(windows) => windows,
+            Err(error) => {
+                warnings.push(format!("agy /usage: {error}"));
+                Vec::new()
+            }
+        };
+        let (remaining_ratio, quota_status) =
+            quota_snapshot_from_windows(&quota_windows).unwrap_or((0.0, "unknown".into()));
+        return Ok(AntigravitySubscriptionHealth {
+            model_observations: models
+                .iter()
+                .map(|id| ModelObservation {
+                    id: id.clone(),
+                    source: "antigravity_agy_acp".into(),
+                    output_modalities: vec!["text".into()],
+                    ..Default::default()
+                })
+                .collect(),
+            summary: format!("agy ACP session offered {} models", models.len()),
+            models,
+            oauth_type: "agy_acp".into(),
+            project_id: String::new(),
+            tier_id: String::new(),
+            remaining_ratio,
+            quota_status,
+            quota_windows,
+            warnings,
+            refreshed: false,
+        });
+    }
     check_antigravity_subscription_with_endpoints_and_policy(
         client,
         channel,
@@ -6953,9 +7154,13 @@ pub(crate) fn subscription_credential_path(channel: &ChannelConfig) -> Result<Pa
     let cli_proxy_dir = home_dir().join(".cli-proxy-api");
     if !path_is_within_directory(&source_path, &cli_proxy_dir) {
         // Explicit legacy paths remain caller-owned. New imports are always copied into the
-        // managed store, while known scanned tool paths are migrated below without write-back.
+        // managed store. Scanned paths use a managed copy for rotations.
         return Ok(source_path);
     }
+    managed_subscription_credential_path(channel)
+}
+
+pub(crate) fn managed_subscription_credential_path(channel: &ChannelConfig) -> Result<PathBuf> {
     subscription_credential_path_in_dir(channel, &primary_subscription_credential_dir())
 }
 

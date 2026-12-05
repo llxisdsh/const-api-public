@@ -62,7 +62,7 @@ pub(crate) fn gemini_native_body_to_antigravity_body_with_cache_identity(
         // Antigravity's internal request schema rejects an OpenAI-style body flag.
         request.remove("stream");
         request.remove("safetySettings");
-        normalize_antigravity_function_schemas(request);
+        crate::supplier::normalize_antigravity_function_schemas(request)?;
         if let Some(session_id) = session_id {
             request.insert(
                 "sessionId".to_string(),
@@ -86,32 +86,6 @@ pub(crate) fn gemini_native_body_to_antigravity_body_with_cache_identity(
         payload["project"] = serde_json::json!(project_id.trim());
     }
     serde_json::to_string(&payload).map_err(Into::into)
-}
-
-fn normalize_antigravity_function_schemas(
-    request: &mut serde_json::Map<String, serde_json::Value>,
-) {
-    let Some(tools) = request
-        .get_mut("tools")
-        .and_then(serde_json::Value::as_array_mut)
-    else {
-        return;
-    };
-    for declaration in tools.iter_mut().filter_map(|tool| {
-        tool.get_mut("functionDeclarations")
-            .and_then(serde_json::Value::as_array_mut)
-    }).flatten() {
-        let Some(declaration) = declaration.as_object_mut() else {
-            continue;
-        };
-        if !declaration.contains_key("parameters") {
-            if let Some(schema) = declaration.remove("parametersJsonSchema") {
-                declaration.insert("parameters".to_string(), schema);
-            } else if let Some(schema) = declaration.remove("parameters_json_schema") {
-                declaration.insert("parameters".to_string(), schema);
-            }
-        }
-    }
 }
 
 fn antigravity_stable_session_id(
@@ -235,13 +209,13 @@ impl AntigravitySseConverter {
             self.done = true;
             return "data: [DONE]\n\n".to_string();
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&data) else {
             return String::new();
         };
-        let mut response = value.get("response").cloned().unwrap_or(value);
         // Image data and usage may share a large SSE event. Reuse this parse
         // rather than retain a second copy in the bounded usage-line reader.
-        observe(&response);
+        observe(&value);
+        let mut response = value.get_mut("response").map(serde_json::Value::take).unwrap_or(value);
         if let Some(canonical_model) = self.canonical_model.as_deref() {
             crate::antigravity_models::canonicalize_native_response_value(
                 &mut response,

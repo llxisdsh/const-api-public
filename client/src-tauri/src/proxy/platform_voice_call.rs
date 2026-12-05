@@ -73,7 +73,7 @@ async fn try_platform_voice_call(
 ) -> Result<Option<warp::reply::Response>> {
     let ready = shared.ready_local_channel_ids();
     let model = openai_realtime_call_model_hint(body);
-    let local_ready = shared
+    let local_ready = !config.development_request_route.skips_local(headers) && shared
         .local_model_quota_routes
         .lock()
         .ok()
@@ -84,12 +84,7 @@ async fn try_platform_voice_call(
             })
             .is_some()
         });
-    let explicit_local = headers
-        .get(USE_LOCAL_SHORT_CIRCUIT_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| matches!(value, "1" | "true" | "yes"));
-    if (explicit_local && local_ready) || !should_use_platform_native(shared, headers, local_ready)
-    {
+    if !should_use_platform_native(shared, config, headers, local_ready) {
         return Ok(None);
     }
     let mut payload = match parse_openai_realtime_call_payload(headers, body.clone()).await {
@@ -119,13 +114,12 @@ async fn try_platform_voice_call(
     payload["sdp"] = serde_json::Value::Null;
     let body = serde_json::to_vec(&payload)?;
     let opened =
-        connect_platform_duplex_with_call(shared, headers, Some((path, raw_query)), Some(&body))
+        connect_platform_duplex_with_call(shared, headers, Some((path, raw_query)), Some(&body), PlatformModelRouteMode::Configured)
             .await;
     let (session, endpoint, transport) = match opened {
         Ok(opened) => opened,
         Err(error)
             if local_ready
-                && native_local_fallback_allowed(headers)
                 && crate::supplier::platform_duplex_error_is_safe_to_replay(&error) =>
         {
             // An older/unavailable platform rejected before dispatch. Keep
@@ -154,7 +148,6 @@ async fn try_platform_voice_call(
                     })
                     .await;
                 if local_ready
-                    && native_local_fallback_allowed(headers)
                     && platform_native_error_allows_fallback(&text)
                 {
                     return Ok(None);
@@ -326,6 +319,10 @@ async fn relay_platform_voice_sideband(
     mut receiver: futures_util::stream::SplitStream<warp::ws::WebSocket>,
 ) {
     use crate::supplier::PlatformDuplexFrame as Frame;
+    if shared.config_snapshot().development_request_route == DevRequestRoute::LocalOnly {
+        let _ = sender.send(warp::ws::Message::text(r#"{"type":"error","error":{"code":"resource_owner_unavailable","message":"this call belongs to the platform; the test route is local only"}}"#)).await;
+        return;
+    }
     let call = shared.platform_voice_calls.lock().await.get(id).cloned();
     let Some(call) = call.filter(|call| {
         call.native_live == native_live && call.owner.as_ref() == voice_call_owner(headers).as_ref()

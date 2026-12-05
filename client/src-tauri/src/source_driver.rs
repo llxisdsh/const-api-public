@@ -781,7 +781,7 @@ fn validate_subscription_capability(
     Ok(())
 }
 
-fn is_generation_operation(operation: ApiOperation) -> bool {
+pub(crate) fn is_generation_operation(operation: ApiOperation) -> bool {
     matches!(
         operation,
         ApiOperation::ChatCompletions

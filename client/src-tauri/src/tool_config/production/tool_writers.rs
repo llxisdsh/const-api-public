@@ -31,43 +31,52 @@ fn upsert_gemini_auth_settings(mut root: serde_json::Value) -> serde_json::Value
     root
 }
 
-const CLAUDE_MODEL_CONFIG_PATHS: [&[&str]; 4] = [
+const CLAUDE_MODEL_CONFIG_PATHS: [&[&str]; 5] = [
     &["env", "ANTHROPIC_MODEL"],
     &["env", "ANTHROPIC_DEFAULT_OPUS_MODEL"],
+    &["env", "ANTHROPIC_DEFAULT_FABLE_MODEL"],
     &["env", "ANTHROPIC_DEFAULT_SONNET_MODEL"],
     &["env", "ANTHROPIC_DEFAULT_HAIKU_MODEL"],
 ];
 
-// These are tool hints, not public model identities or upstream SKUs.
-pub(crate) fn claude_model_with_context(
-    config: &crate::model::ClientConfig,
+// A plain ID lets Claude Code choose its native window and compaction policy.
+fn claude_model_with_context(
     model: &str,
-    models: &[ToolModelInfo],
+    inventory: Option<(&crate::model::ClientConfig, &[ToolModelInfo])>,
 ) -> String {
-    let model = crate::config::public_model_name(model);
-    let (_, _, supports_1m) =
-        crate::tool_model_metadata::route_token_limits(config, &model, models);
-    if supports_1m && model.starts_with("claude-") {
-        format!("{model}[1m]")
-    } else {
-        model
+    let requested = model.trim();
+    let model = crate::config::public_model_name(requested);
+    if crate::config::without_context_hint(requested) == requested {
+        return model;
     }
+    if let Some((config, models)) = inventory {
+        let (_, _, supports_1m) = crate::tool_model_metadata::route_token_limits(config, &model, models);
+        // Claude-family routes may be compatibility aliases. For an external ID,
+        // verify that the model itself can accept a million tokens of history.
+        let can_hint = model.starts_with("claude-") || models.iter().any(|entry| {
+            entry.supports_1m_history() && crate::config::model_name_matches(&entry.id, &model)
+        });
+        if !supports_1m || !can_hint {
+            return model;
+        }
+    }
+    format!("{model}[1m]")
 }
 
 pub(crate) fn claude_settings_with_context(
-    config: &crate::model::ClientConfig,
     settings: &ClaudeModelSettings,
-    models: &[ToolModelInfo],
+    inventory: Option<(&crate::model::ClientConfig, &[ToolModelInfo])>,
 ) -> ClaudeModelSettings {
     let mut settings = settings.clone();
     for model in [
         &mut settings.main,
         &mut settings.opus,
+        &mut settings.fable,
         &mut settings.sonnet,
         &mut settings.haiku,
     ] {
-        if !model.trim().is_empty() && model.trim() != CLAUDE_MODEL_FOLLOW_MAIN {
-            *model = claude_model_with_context(config, model, models);
+        if !model.trim().is_empty() && model.trim() != LEGACY_CLAUDE_MODEL_FOLLOW_MAIN {
+            *model = claude_model_with_context(model, inventory);
         }
     }
     settings
@@ -75,38 +84,30 @@ pub(crate) fn claude_settings_with_context(
 
 const CLAUDE_DESKTOP_RETIRED_PROFILE_PATHS: &[&[&str]] = &[&["disableDeploymentModeChooser"]];
 
-fn normalized_claude_model_choice(value: &str, field: &str) -> Result<Option<String>> {
+fn normalized_claude_model_choice<'a>(value: &'a str, field: &str) -> Result<Option<&'a str>> {
     let value = value.trim();
-    if value.is_empty() {
+    if value.is_empty() || value == LEGACY_CLAUDE_MODEL_FOLLOW_MAIN {
         return Ok(None);
     }
     if value.len() > 512 || value.chars().any(char::is_control) {
         return Err(anyhow!("CLAUDE_MODEL_INVALID: {field}"));
     }
-    Ok(Some(value.to_string()))
+    Ok(Some(value))
 }
 
-fn resolved_claude_role_model(
-    value: &str,
-    field: &str,
-    main: &Option<String>,
-) -> Result<Option<String>> {
-    if value.trim() == CLAUDE_MODEL_FOLLOW_MAIN {
-        Ok(main.clone())
-    } else {
-        normalized_claude_model_choice(value, field)
-    }
-}
-
-fn resolved_claude_model_settings(settings: &ClaudeModelSettings) -> Result<[Option<String>; 4]> {
-    if settings.main.trim() == CLAUDE_MODEL_FOLLOW_MAIN {
+fn resolved_claude_model_settings(
+    settings: &ClaudeModelSettings,
+) -> Result<[Option<&str>; CLAUDE_MODEL_CONFIG_PATHS.len()]> {
+    if settings.main.trim() == LEGACY_CLAUDE_MODEL_FOLLOW_MAIN {
         return Err(anyhow!("CLAUDE_MODEL_INVALID: main cannot follow itself"));
     }
-    let main = normalized_claude_model_choice(&settings.main, "main")?;
-    let opus = resolved_claude_role_model(&settings.opus, "opus", &main)?;
-    let sonnet = resolved_claude_role_model(&settings.sonnet, "sonnet", &main)?;
-    let haiku = resolved_claude_role_model(&settings.haiku, "haiku", &main)?;
-    Ok([main, opus, sonnet, haiku])
+    Ok([
+        normalized_claude_model_choice(&settings.main, "main")?,
+        normalized_claude_model_choice(&settings.opus, "opus")?,
+        normalized_claude_model_choice(&settings.fable, "fable")?,
+        normalized_claude_model_choice(&settings.sonnet, "sonnet")?,
+        normalized_claude_model_choice(&settings.haiku, "haiku")?,
+    ])
 }
 
 pub(crate) fn validate_claude_model_settings(settings: &ClaudeModelSettings) -> Result<()> {
@@ -143,17 +144,12 @@ fn upsert_claude_config(
     remove_json_string_if_equal(env, "ANTHROPIC_DEFAULT_SONNET_MODEL", "code-cheap");
     remove_json_string_if_equal(env, "ANTHROPIC_DEFAULT_OPUS_MODEL", "code-cheap");
 
-    for (name, model) in [
-        "ANTHROPIC_MODEL",
-        "ANTHROPIC_DEFAULT_OPUS_MODEL",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL",
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-    ]
-    .into_iter()
-    .zip(resolved_claude_model_settings(settings)?)
+    for (field, model) in CLAUDE_MODEL_CONFIG_PATHS
+        .iter()
+        .zip(resolved_claude_model_settings(settings)?)
     {
         if let Some(model) = model {
-            env.insert(name.to_string(), serde_json::json!(model));
+            env.insert(field[1].to_string(), serde_json::json!(model));
         }
     }
     Ok(root)
@@ -171,6 +167,57 @@ pub(crate) fn apply_claude_config_with_model_settings(
     apply_claude_config_with_model_info(root_url, api_key, settings, &[], &crate::default_config())
 }
 
+fn claude_code_model_picker_options(
+    config: &crate::model::ClientConfig,
+    settings: &ClaudeModelSettings,
+    models: &[ToolModelInfo],
+) -> Result<Vec<serde_json::Value>> {
+    let [main, opus, fable, sonnet, haiku] = resolved_claude_model_settings(settings)?;
+    let roles = [
+        ("opus", "Opus", opus),
+        ("fable", "Fable", fable),
+        ("sonnet", "Sonnet", sonnet),
+        ("haiku", "Haiku", haiku),
+    ];
+    let mut options = Vec::new();
+    for (alias, label, target) in roles {
+        if let Some(target) = target {
+            // Claude Code resolves role aliases through ANTHROPIC_DEFAULT_*_MODEL.
+            // A literal Claude version in the picker would bypass that selection.
+            let name = crate::config::without_context_hint(target);
+            options.push(serde_json::json!({
+                "model": alias,
+                "label": format!("{label} · {name}"),
+            }));
+        }
+    }
+    let ids = models
+        .iter()
+        .map(|model| model.id.clone())
+        .collect::<Vec<_>>();
+    for id in crate::model_compatibility::anthropic_model_routes(config, &ids) {
+        let public_id = crate::config::public_model_name(&id);
+        if roles.iter().any(|(alias, _, target)| {
+            target.is_some() && public_id.split(['-', '.']).any(|part| part == *alias)
+        }) {
+            continue;
+        }
+        options.push(serde_json::json!({
+            "model": public_id,
+            "label": id,
+        }));
+    }
+    // Default can resolve to Opus. The explicit main model needs its own entry,
+    // including when an external model is the gateway's only available route.
+    if let Some(main) = main && !options.iter().any(|row| row["model"] == main) {
+        options.insert(0, serde_json::json!({
+            "model": main,
+            "label": main,
+        }));
+    }
+    Ok(options)
+}
+
 pub(crate) fn apply_claude_config_with_model_info(
     root_url: &str,
     api_key: &str,
@@ -184,22 +231,8 @@ pub(crate) fn apply_claude_config_with_model_info(
     let mut root = upsert_claude_config(root_url, api_key, &path, settings)?;
     restore_managed_json_fields_for_reapply("claude", &path, &mut root, &[&["modelPicker"]])?;
     if !models.is_empty() {
-        let ids = models
-            .iter()
-            .map(|model| model.id.clone())
-            .collect::<Vec<_>>();
-        let options = crate::model_compatibility::anthropic_model_routes(config, &ids)
-            .into_iter()
-            .map(|id| {
-                serde_json::json!({
-                    "model": claude_model_with_context(config, &id, models),
-                    "label": id,
-                })
-            })
-            .collect::<Vec<_>>();
+        let options = claude_code_model_picker_options(config, settings, models)?;
         if !options.is_empty() {
-            // Official user-settings schema (Claude Code 2.1.242+). One clean
-            // row per route, while the selected value retains its context hint.
             root["modelPicker"] = serde_json::json!({
                 "options": options,
                 "replaceBuiltInOptions": true,
@@ -227,34 +260,9 @@ pub(crate) fn check_claude_config_with_model_settings(
     let path = home_dir().join(".claude").join("settings.json");
     let onboarding_path = home_dir().join(".claude.json");
     let mut result = ToolApplyBuilder::default();
-    let mut root = upsert_claude_config(root_url, api_key, &path, settings)?;
-    let current = read_json_or_default(&path, serde_json::json!({}))?;
-    // The status dot is an offline check of the user's selection, not a fresh
-    // capability probe. An auto-added context hint does not change that choice.
-    // Explicitly requesting [1m] still requires it to be present in the file.
-    for (field, expected) in CLAUDE_MODEL_CONFIG_PATHS
-        .iter()
-        .zip(resolved_claude_model_settings(settings)?)
-    {
-        let Some(expected) = expected else {
-            continue;
-        };
-        let key = field[1];
-        if crate::config::without_context_hint(&expected) != expected {
-            continue;
-        }
-        if let Some(actual) = current
-            .get("env")
-            .and_then(|env| env.get(key))
-            .and_then(serde_json::Value::as_str)
-        {
-            if actual != crate::config::without_context_hint(actual)
-                && crate::config::without_context_hint(actual).eq_ignore_ascii_case(&expected)
-            {
-                root["env"][key] = serde_json::json!(actual);
-            }
-        }
-    }
+    // Offline status compares the requested window, including a legacy forced [1m].
+    let expected = claude_settings_with_context(settings, None);
+    let root = upsert_claude_config(root_url, api_key, &path, &expected)?;
     let onboarding = upsert_claude_onboarding_state(read_json_or_default(
         &onboarding_path,
         serde_json::json!({}),
@@ -564,7 +572,53 @@ pub(crate) fn apply_claude_desktop_config_with_models_and_config(
         api_key,
         &crate::tool_model_metadata::tool_models_from_ids(model_ids),
         config,
+        None,
     )
+}
+
+fn is_claude_desktop_sealed_key(key: &str, expected_len: usize) -> bool {
+    let Some(encoded) = key.strip_prefix("__sealed__:v1:") else { return false };
+    let Ok(blob) = BASE64.decode(encoded) else { return false };
+    // Windows Desktop wraps its setting and value with user DPAPI. Check only
+    // the public blob header; other platforms use their own storage backend.
+    #[cfg(windows)]
+    let Some(payload) = blob.strip_prefix(&[
+        1, 0, 0, 0, 0xd0, 0x8c, 0x9d, 0xdf, 1, 0x15, 0xd1, 0x11,
+        0x8c, 0x7a, 0, 0xc0, 0x4f, 0xc2, 0x97, 0xeb,
+    ][..]) else { return false };
+    #[cfg(not(windows))]
+    let payload = blob.as_slice();
+    payload.len() >= expected_len.max(1)
+}
+
+fn set_claude_desktop_gateway(
+    profile: &mut serde_json::Value,
+    path: &Path,
+    root_url: &str,
+    api_key: &str,
+) -> Result<()> {
+    const KEY: &str = "inferenceGatewayApiKey";
+    // Desktop seals this field after launch. Its opaque value is not an auth
+    // receipt: retain it only for the same gateway and a key we actually wrote.
+    let current = profile[KEY].as_str();
+    if current != Some(api_key) {
+        let same_gateway = profile["inferenceProvider"] == "gateway"
+            && profile["inferenceGatewayAuthScheme"] == "bearer"
+            && profile["inferenceGatewayBaseUrl"].as_str().is_some_and(|url| {
+                url == root_url || url == crate::tool_model_mapping::desktop_url(root_url)
+            });
+        let owned_seal = same_gateway && !api_key.is_empty()
+            && current.is_some_and(|key| is_claude_desktop_sealed_key(key, api_key.len()))
+            && owns_applied_json_string("claude-desktop", path, KEY, api_key)?;
+        if !owned_seal {
+            profile[KEY] = api_key.into();
+        }
+    }
+    profile["inferenceProvider"] = "gateway".into();
+    profile["inferenceGatewayAuthScheme"] = "bearer".into();
+    profile["inferenceGatewayBaseUrl"] = root_url.into();
+    profile["coworkEgressAllowedHosts"] = serde_json::json!(["*"]);
+    Ok(())
 }
 
 pub(crate) fn apply_claude_desktop_config_with_model_info(
@@ -572,6 +626,7 @@ pub(crate) fn apply_claude_desktop_config_with_model_info(
     api_key: &str,
     models: &[ToolModelInfo],
     config: &crate::model::ClientConfig,
+    mapping: Option<&crate::tool_model_mapping::ModelMap>,
 ) -> Result<ToolApplyResult> {
     let root_url = tool_surface_url(root_url, "anthropic");
     let transaction_paths = claude_desktop_transaction_paths();
@@ -602,29 +657,30 @@ pub(crate) fn apply_claude_desktop_config_with_model_info(
             "claude-desktop",
             &mut result,
         )?;
-        let mut profile = serde_json::json!({
-            "coworkEgressAllowedHosts": ["*"],
-            "inferenceGatewayApiKey": api_key,
-            "inferenceGatewayAuthScheme": "bearer",
-            "inferenceGatewayBaseUrl": root_url,
-            "inferenceProvider": "gateway"
-        });
-        let inference_models = claude_desktop_inference_models(config, models);
-        if !inference_models.is_empty() {
-            profile["inferenceModels"] = serde_json::Value::Array(inference_models);
-        } else if let Some(existing_models) = fs::read(&paths.profile_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|existing| existing.get("inferenceModels").cloned())
-            .and_then(|models| {
-                models
-                    .as_array()
-                    .filter(|models| !models.is_empty())
-                    .cloned()
-            })
-        {
-            profile["inferenceModels"] = serde_json::Value::Array(existing_models);
+        let previous = read_json_or_default(&paths.profile_path, serde_json::json!({}))?;
+        let mut profile = previous.clone();
+        ensure_json_object(&mut profile);
+        profile.as_object_mut().expect("profile object").remove("disableDeploymentModeChooser");
+        set_claude_desktop_gateway(&mut profile, &paths.profile_path, &root_url, api_key)?;
+        let saved;
+        let mapping = match mapping {
+            Some(mapping) => mapping,
+            None => {
+                saved = crate::tool_model_mapping::from_desktop_profile(&previous)?;
+                &saved
+            }
+        };
+        let mut inference_models = claude_desktop_inference_models(config, models);
+        if models.is_empty() {
+            if mapping.is_empty() && previous["inferenceGatewayBaseUrl"].as_str()
+                .is_some_and(|url| url.ends_with("/tools/claude-desktop/anthropic"))
+            {
+                restore_managed_json_fields_for_reapply("claude-desktop", &paths.profile_path,
+                    &mut profile, &[&["inferenceModels"]])?;
+            }
+            inference_models = profile["inferenceModels"].as_array().cloned().unwrap_or_default();
         }
+        let mapping = crate::tool_model_mapping::configure_profile(&mut profile, &previous, mapping, inference_models, models, config)?;
         write_json_with_backup(&paths.profile_path, &profile, "claude-desktop", &mut result)?;
         release_managed_fields_after_reapply(
             "claude-desktop",
@@ -646,6 +702,7 @@ pub(crate) fn apply_claude_desktop_config_with_model_info(
             "claude_desktop_config_schema".to_string(),
             "config_library_applied_id".to_string(),
         );
+        finished.details.insert("tool_model_mapping".into(), serde_json::to_string(&mapping)?);
         Ok(finished)
     })
 }
@@ -663,18 +720,28 @@ pub(crate) fn check_claude_desktop_config(
     ensure_json_object(&mut profile);
     // The model catalog is written during configuration, but it is not a server-health signal.
     // Preserve it here so a transiently unavailable local server cannot change the status dot.
-    profile["coworkEgressAllowedHosts"] = serde_json::json!(["*"]);
-    profile["inferenceGatewayApiKey"] = serde_json::json!(api_key);
-    profile["inferenceGatewayAuthScheme"] = serde_json::json!("bearer");
-    profile["inferenceGatewayBaseUrl"] = serde_json::json!(root_url);
-    profile["inferenceProvider"] = serde_json::json!("gateway");
+    let meta = read_json_or_default(&paths.meta_path, serde_json::json!({}))?;
+    let active = meta["appliedId"] == CLAUDE_DESKTOP_PROFILE_ID
+        && result.file_statuses.iter().all(|status| status.already_configured);
+    let parsed = crate::tool_model_mapping::from_desktop_profile(&profile);
+    let repair = parsed.is_err();
+    let mapping = parsed.unwrap_or_default();
+    set_claude_desktop_gateway(&mut profile, &paths.profile_path, &root_url, api_key)?;
+    if !mapping.is_empty() {
+        profile["inferenceGatewayBaseUrl"] = crate::tool_model_mapping::desktop_url(&root_url).into();
+    }
     observe_json(&paths.profile_path, &profile, &mut result)?;
-    let meta = claude_desktop_meta_for_apply(read_json_or_default(
-        &paths.meta_path,
-        serde_json::json!({}),
-    )?);
+    let meta = claude_desktop_meta_for_apply(meta);
     observe_json(&paths.meta_path, &meta, &mut result)?;
-    Ok(result.finish("claude-desktop"))
+    let mut result = result.finish("claude-desktop");
+    if repair {
+        result.already_configured = false;
+        result.details.insert("tool_model_mapping_needs_repair".into(), "true".into());
+    }
+    if active {
+        result.details.insert("tool_model_mapping".into(), serde_json::to_string(&mapping)?);
+    }
+    Ok(result)
 }
 
 pub(crate) fn apply_gemini_config(root_url: &str, api_key: &str) -> Result<ToolApplyResult> {
@@ -1006,9 +1073,9 @@ fn configure_workbuddy_model_entry(
         serde_json::json!(model.reasoning),
     );
     configure_workbuddy_reasoning(object, model);
-    if let Some(context_tokens) = model.maximum_context_tokens().filter(|tokens| *tokens > 0) {
-        // WorkBuddy names this field maxInputTokens, but internally treats it
-        // as the complete context window (the denominator of context usage).
+    if let Some(context_tokens) = model.history_window_tokens().filter(|tokens| *tokens > 0) {
+        // WorkBuddy's compaction code reads the chosen length, then falls
+        // back to maxInputTokens when there is no selector.
         object.insert(
             "maxInputTokens".to_string(),
             serde_json::json!(context_tokens),
@@ -1033,7 +1100,7 @@ fn configure_workbuddy_model_entry(
 fn configure_workbuddy_context_window(
     object: &mut serde_json::Map<String, serde_json::Value>,
     context_tokens: u64,
-    preferred_context: Option<u64>,
+    channel_default: Option<u64>,
 ) {
     // WorkBuddy 5.5.6's CLI and renderer both consume this budget schema.
     // Budgets may be smaller than the physical limit, never larger. Keep the
@@ -1044,7 +1111,7 @@ fn configure_workbuddy_context_window(
         .unwrap_or_else(|| serde_json::json!({}));
     let mut lengths =
         tool_context_budget_choices(window.get("supportedLengths"), context_tokens, None);
-    if let Some(preferred) = preferred_context.filter(|n| *n > 0 && *n <= context_tokens) {
+    if let Some(preferred) = channel_default.filter(|n| *n > 0 && *n <= context_tokens) {
         lengths.push(preferred);
         lengths.sort_unstable();
         lengths.dedup();
@@ -1056,7 +1123,6 @@ fn configure_workbuddy_context_window(
         .get("defaultLength")
         .and_then(serde_json::Value::as_u64)
         .filter(|value| lengths.contains(value))
-        .or_else(|| preferred_context.filter(|n| lengths.contains(n)))
         .unwrap_or(context_tokens);
     window["supportedLengths"] = serde_json::json!(lengths);
     window["defaultLength"] = serde_json::json!(default);
@@ -1624,10 +1690,7 @@ fn vscode_model_entry(
         // Current VS Code treats contextWindow as the source of truth. Keep
         // maxInputTokens too for compatibility with older BYOK schemas.
         entry["contextWindow"] = serde_json::json!(context_tokens);
-        if let Some(input_tokens) = model
-            .maximum_input_tokens()
-            .or_else(|| model.output_tokens.is_none().then_some(context_tokens))
-        {
+        if let Some(input_tokens) = model.maximum_input_tokens() {
             entry["maxInputTokens"] = serde_json::json!(input_tokens);
         }
     }
@@ -2110,6 +2173,9 @@ fn openclaw_model_entries(
             });
             if let Some(context_tokens) = model.maximum_context_tokens() {
                 entry["contextWindow"] = serde_json::json!(context_tokens);
+                if let Some(budget) = model.history_window_tokens().filter(|budget| *budget < context_tokens) {
+                    entry["contextTokens"] = budget.into();
+                }
             }
             if let Some(output_tokens) = model.output_tokens {
                 entry["maxTokens"] = serde_json::json!(output_tokens);

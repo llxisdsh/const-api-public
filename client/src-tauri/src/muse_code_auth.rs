@@ -10,6 +10,11 @@ const TOKEN_URL: &str = "https://auth.meta.com/oidc/device/token/";
 const KEY_URL: &str = "https://api.meta.ai/muse-code/key";
 const CLIENT_ID: &str = "1031625952748946";
 const API_BASE: &str = "https://api.meta.ai/v1";
+pub(crate) const USER_AGENT: &str = concat!(
+    "const-api/",
+    env!("CARGO_PKG_VERSION"),
+    " (Muse Code adapter)"
+);
 static DIRECT: OnceLock<crate::http_client::HttpClient> = OnceLock::new();
 static PROXY: OnceLock<crate::http_client::HttpClient> = OnceLock::new();
 
@@ -70,10 +75,7 @@ fn client(selected: Option<bool>) -> Result<Client, AuthError> {
 async fn json_response(request: RequestBuilder) -> Result<(StatusCode, Value, u64), AuthError> {
     let response = request
         .header("Accept", "application/json")
-        .header(
-            "User-Agent",
-            concat!("const-api/", env!("CARGO_PKG_VERSION")),
-        )
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
         .send()
         .await
         .map_err(|error| {
@@ -338,6 +340,7 @@ mod tests {
         let seen = minted.clone();
         let routes = warp::post().and(warp::path::full()).and(warp::header::headers_cloned())
             .and(warp::body::bytes()).map(move |path: warp::path::FullPath, headers: warp::http::HeaderMap, body: bytes::Bytes| {
+                assert_eq!(headers["user-agent"], USER_AGENT);
                 let (status, body) = match path.as_str() {
                     "/start" => (200, serde_json::json!({"device_code":"test-device", "user_code":"AB-CD", "verification_uri":"https://auth.meta.com/device", "expires_in":600, "interval":5})),
                     "/invalid-url" => (200, serde_json::json!({"device_code":"test-device", "user_code":"AB-CD", "verification_uri":"https://meta.com.evil.example/device", "expires_in":600})),

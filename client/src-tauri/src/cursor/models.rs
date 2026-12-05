@@ -253,29 +253,43 @@ pub(super) fn resolve<'a>(
         .map(|(_, v)| v.public.clone())
         .collect();
     let public = variant(requested).public_in(&standard);
-    if public != requested.to_ascii_lowercase()
-        && let Some(exact) = ids.iter().find(|id| id.eq_ignore_ascii_case(requested))
-    {
-        // Older clients can still deliberately request an exact private route.
-        return Ok(exact);
+    // Keep deliberate private wire IDs exact, including Fast variants.
+    let exact = if public != requested.to_ascii_lowercase() {
+        ids.iter().find(|id| id.eq_ignore_ascii_case(requested))
+    } else {
+        None
+    };
+    let disabled = reasoning.is_explicitly_disabled();
+    // Cursor exposes independent thinking and effort switches for Claude. A
+    // matching thinking twin on this account identifies the non-thinking SKU.
+    // Effort-only families still need an explicit none or neutral route.
+    let mut thinking_twins = HashSet::new();
+    if disabled {
+        for (_, v) in &variants {
+            if v.thinking && v.public_in(&standard) == public {
+                thinking_twins.insert((v.effort.map(depth), v.fast));
+            }
+        }
     }
     let wants_thinking = reasoning.mode != ReasoningMode::Disabled;
     let selected = variants
         .iter()
         .filter_map(|(id, v)| {
-            if v.public_in(&standard) != public {
+            if v.public_in(&standard) != public || exact.is_some_and(|exact| exact != *id) {
                 return None;
             }
             // Never upgrade ordinary requests to a paid speed variant. Fast
             // intent can fall back to the ordinary SKU when no Fast route exists.
             let fast_mode = v.fast && standard.contains(&v.public);
-            if fast_mode && !fast {
+            if fast_mode && !fast && exact.is_none() {
                 return None;
             }
-            if reasoning.is_explicitly_disabled()
-                && (v.thinking || v.effort.is_some_and(|e| e != ReasoningEffort::None))
-            {
-                return None;
+            if disabled {
+                let effort_requires_thinking = v.effort.is_some_and(|e| e != ReasoningEffort::None)
+                    && !thinking_twins.contains(&(v.effort.map(depth), v.fast));
+                if v.thinking || effort_requires_thinking {
+                    return None;
+                }
             }
             let score = match reasoning.effort {
                 Some(desired) => v
@@ -710,8 +724,55 @@ mod tests {
             resolve(&ids, "gpt-5.6-sol", &disabled, false).unwrap(),
             "gpt-5.6-sol-none"
         );
-        assert!(resolve(&ids, "claude-haiku-5-5", &disabled, false).is_err());
+        assert_eq!(
+            resolve(&ids, "claude-haiku-5-5", &disabled, false).unwrap(),
+            "claude-haiku-5-5-low"
+        );
         assert!(resolve(&ids, "invented-model", &high, false).is_err());
+    }
+
+    #[test]
+    fn sonnet_messages_with_disabled_thinking_use_the_advertised_non_thinking_route() {
+        use crate::{
+            cursor::{request, wire as w},
+            protocol::kind::ProtocolKind,
+        };
+        let body = serde_json::json!({
+            "model":"claude-sonnet-5", "thinking":{"type":"disabled"}, "max_tokens":32,
+            "messages":[{"role":"user","content":"hello"}]
+        });
+        let model = "claude-sonnet-5";
+        let ids = fixture();
+        let prepared = request::prepare_with_models(
+            ProtocolKind::AnthropicMessages,
+            &body,
+            model,
+            "caller",
+            &ids,
+        )
+        .unwrap();
+        let run = w::fields(w::data(&w::fields(&prepared.run).unwrap(), 1).unwrap()).unwrap();
+        let requested = w::fields(w::data(&run, 9).unwrap()).unwrap();
+        assert_eq!(w::string(&requested, 1).unwrap(), "claude-sonnet-5-low");
+        assert!(w::data(&requested, 3).is_none());
+        let disabled = ReasoningConfig {
+            effort: Some(ReasoningEffort::None),
+            ..Default::default()
+        };
+        for ids in [
+            vec!["claude-sonnet-5-thinking-low".into()],
+            vec![
+                "claude-sonnet-5-low".into(),
+                "claude-sonnet-5-thinking-high".into(),
+            ],
+            vec![
+                "claude-sonnet-5-low".into(),
+                "claude-sonnet-5-thinking-low-fast".into(),
+            ],
+        ] {
+            assert!(resolve(&ids, model, &disabled, false).is_err());
+        }
+        assert!(resolve(&ids, "claude-sonnet-5-thinking-low", &disabled, false).is_err());
     }
 
     #[test]
@@ -749,6 +810,7 @@ mod tests {
         refreshed.capability_profiles.clear();
         let detection = crate::model::ChannelDetectionResult {
             availability: None,
+            suggested_test_model: None,
             models: restored.models.clone(),
             model_capability_evidence: restored.capability_profiles.clone(),
             surface_results: Vec::new(),

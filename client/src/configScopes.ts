@@ -20,8 +20,18 @@ export function overlayAccessConfig(
   };
 }
 
-function structurallyEqual(left: unknown, right: unknown) {
-  return JSON.stringify(left) === JSON.stringify(right);
+/** Config drafts share most of their tree, including large model catalogs. */
+export function configValuesEqual(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (left === null || right === null || typeof left !== "object" || typeof right !== "object") return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right) && left.length === right.length
+      && left.every((value, index) => configValuesEqual(value, right[index]));
+  }
+  const a = left as Record<string, unknown>;
+  const b = right as Record<string, unknown>;
+  return Object.keys(a).every((key) => configValuesEqual(a[key], b[key]))
+    && Object.keys(b).every((key) => b[key] === undefined || Object.prototype.hasOwnProperty.call(a, key));
 }
 
 function mergeSupplierChannelDraft(
@@ -37,7 +47,7 @@ function mergeSupplierChannelDraft(
 
   for (const draftChannel of draft) {
     const baselineChannel = baseline.find((channel) => channel.id === draftChannel.id);
-    if (baselineChannel && structurallyEqual(draftChannel, baselineChannel)) continue;
+    if (baselineChannel && configValuesEqual(draftChannel, baselineChannel)) continue;
     const index = merged.findIndex((channel) => channel.id === draftChannel.id);
     if (index >= 0) merged[index] = draftChannel;
     else merged.push(draftChannel);
@@ -61,7 +71,7 @@ export function overlaySupplierConfig(
       draft.channels,
       baseline.channels,
     ),
-    supplier: !structurallyEqual(draft.supplier, baseline.supplier)
+    supplier: !configValuesEqual(draft.supplier, baseline.supplier)
       ? draft.supplier
       : authoritative.supplier,
   };

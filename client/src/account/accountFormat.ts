@@ -1,8 +1,16 @@
 import { currentAppLanguage, tr } from "../i18n";
 import type { BillingRecord } from "./accountTypes";
 
-function formatMoneyNumber(value: number) {
-  return value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+const detailedMoney = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 });
+// Ledger columns pad to the full six-decimal precision so right-aligned amounts line up.
+const ledgerMoney = new Intl.NumberFormat("en-US", { minimumFractionDigits: 6, maximumFractionDigits: 6 });
+const cents = new Intl.NumberFormat("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const subCent = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 2 });
+
+// Summary figures: cents, except sub-cent amounts keep two significant digits
+// so a real but tiny movement never reads as zero.
+function formatCompactMoneyNumber(value: number) {
+  return (value > 0 && value < 0.01 ? subCent : cents).format(value);
 }
 
 export const DEFAULT_DISPLAY_CNY_PER_USD = 7;
@@ -36,19 +44,35 @@ export function parseCNYMinor(value: string): number | null {
   return Number.isSafeInteger(minor) ? minor : null;
 }
 
-export function formatAccountMoney(value?: number, cnyPerUSD?: number) {
+function formatMoney(
+  value: number | undefined,
+  cnyPerUSD: number | undefined,
+  signDisplay: "auto" | "exceptZero",
+  formatNumber: (value: number) => string,
+) {
   if (value === undefined || !Number.isFinite(value)) return "-";
   const currency = accountDisplayCurrency(cnyPerUSD);
   const displayed = accountDisplayAmountFromUSD(Math.abs(value), cnyPerUSD);
-  const sign = value > 0 ? "+" : value < 0 ? "−" : "";
-  return `${sign}${currency === "CNY" ? "¥" : "$"}${formatMoneyNumber(displayed)}`;
+  const sign = value < 0 ? "−" : value > 0 && signDisplay === "exceptZero" ? "+" : "";
+  return `${sign}${currency === "CNY" ? "¥" : "$"}${formatNumber(displayed)}`;
+}
+
+export function formatAccountMoney(value?: number, cnyPerUSD?: number, signDisplay: "auto" | "exceptZero" = "auto") {
+  return formatMoney(value, cnyPerUSD, signDisplay, detailedMoney.format);
+}
+
+/** Glanceable summaries; pair with formatAccountMoney where the exact value matters. */
+export function formatAccountCompactMoney(value?: number, cnyPerUSD?: number) {
+  return formatMoney(value, cnyPerUSD, "auto", formatCompactMoneyNumber);
 }
 
 export function formatAccountUnsignedMoney(value?: number, cnyPerUSD?: number) {
-  if (value === undefined || !Number.isFinite(value)) return "-";
-  const currency = accountDisplayCurrency(cnyPerUSD);
-  const displayed = accountDisplayAmountFromUSD(Math.abs(value), cnyPerUSD);
-  return `${currency === "CNY" ? "¥" : "$"}${formatMoneyNumber(displayed)}`;
+  return formatAccountMoney(value === undefined ? undefined : Math.abs(value), cnyPerUSD);
+}
+
+/** Amounts in right-aligned ledger columns: always six decimals. */
+export function formatAccountLedgerMoney(value?: number, cnyPerUSD?: number, signDisplay: "auto" | "exceptZero" = "auto") {
+  return formatMoney(value, cnyPerUSD, signDisplay, ledgerMoney.format);
 }
 
 export function accountEntryTypeLabel(value?: string) {
@@ -88,9 +112,9 @@ export function formatAccountBillingAmount(
 ) {
   if (record.flow === "transfer" || record.flow === "hold" ||
     record.flow === "release" || record.flow === "payout") {
-    return formatAccountUnsignedMoney(record.amount, cnyPerUSD);
+    return formatAccountLedgerMoney(Math.abs(record.amount), cnyPerUSD);
   }
-  return formatAccountMoney(record.amount, cnyPerUSD);
+  return formatAccountLedgerMoney(record.amount, cnyPerUSD, "exceptZero");
 }
 
 const accountDateTimeFormatter = new Intl.DateTimeFormat("zh-CN", {

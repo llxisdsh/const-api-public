@@ -137,6 +137,18 @@
   line-height: 1.4;
 }
 
+.dev-request-route {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-top: 6px;
+}
+
+.dev-request-route select {
+  width: auto;
+}
+
 .inline-text-link {
   display: inline-flex;
   align-items: center;

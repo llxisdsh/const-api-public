@@ -214,13 +214,21 @@ pub(crate) fn prepare_probe_channel(channel: &mut ChannelConfig) {
 }
 
 pub(crate) fn request_body<'a>(channel: Option<&ChannelConfig>, body: &'a str) -> Cow<'a, str> {
+    request_body_for_model(channel, body, None)
+}
+
+pub(crate) fn request_body_for_model<'a>(
+    channel: Option<&ChannelConfig>,
+    body: &'a str,
+    selected_model: Option<&str>,
+) -> Cow<'a, str> {
     let Some(channel) = channel.filter(|c| c.source_driver() == SourceDriverId::Openrouter) else {
         return Cow::Borrowed(body);
     };
     let Some(model) = crate::supplier::top_level_json_string(body.as_bytes(), "model") else {
         return Cow::Borrowed(body);
     };
-    let upstream = upstream_model(channel, &model);
+    let upstream = upstream_model(channel, selected_model.unwrap_or(&model));
     if model == upstream {
         return Cow::Borrowed(body);
     }

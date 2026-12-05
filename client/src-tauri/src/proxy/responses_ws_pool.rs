@@ -1717,7 +1717,7 @@ fn responses_ws_pool_shared_headers(
     route: &ResponsesWebsocketNativeRoute,
     headers: &warp::http::HeaderMap,
 ) -> warp::http::HeaderMap {
-    if responses_websocket_route_is_official_openai_api(route) {
+    let mut shared = if responses_websocket_route_is_official_openai_api(route) {
         let mut shared = warp::http::HeaderMap::new();
         for name in RESPONSES_WS_PUBLIC_SHARED_HANDSHAKE_HEADERS {
             for value in headers.get_all(*name).iter() {
@@ -1726,10 +1726,8 @@ fn responses_ws_pool_shared_headers(
                 }
             }
         }
-        return shared;
-    }
-    if matches!(route, ResponsesWebsocketNativeRoute::OpenAiSubscription { .. }) {
-        // The adapter keeps only a native caller's beta negotiation, as over HTTP.
+        shared
+    } else if matches!(route, ResponsesWebsocketNativeRoute::OpenAiSubscription { .. }) {
         let mut shared = codex_subscription_model_request_context_headers(
             Some(headers),
             &crate::codex_identity::codex_identity_for_channel(route.channel()),
@@ -1739,17 +1737,19 @@ fn responses_ws_pool_shared_headers(
             crate::subscription_transport_policy::HeaderOperation::ResponsesWebsocket,
             &mut shared,
         );
-        return shared;
-    }
-    // A generic gateway keeps its existing compatibility fallback. The
-    // subscription's Desktop default must not change other channel identities.
-    let mut shared = codex_model_request_context_headers(
-        Some(headers),
-        &crate::codex_identity::CodexProfile::Tui.identity(),
-    );
-    if let Some(beta) = headers.get("openai-beta") {
-        shared.insert("openai-beta", beta.clone());
-    }
+        shared
+    } else {
+        // Generic gateways use the TUI compatibility fallback.
+        let mut shared = codex_model_request_context_headers(
+            Some(headers),
+            &crate::codex_identity::CodexProfile::Tui.identity(),
+        );
+        if let Some(beta) = headers.get("openai-beta") {
+            shared.insert("openai-beta", beta.clone());
+        }
+        shared
+    };
+    crate::codex_identity::copy_response_exclusions(headers, &mut shared);
     shared
 }
 
@@ -2275,6 +2275,12 @@ mod responses_ws_pool_tests {
         assert_eq!(shared["x-responsesapi-include-timing-metrics"], "true");
 
         let baseline = responses_ws_pool_header_fingerprint(&shared);
+        assert!(!shared.contains_key("x-codex-exclude"));
+        input.insert("x-codex-exclude", "tools".parse().unwrap());
+        let omit_tools = responses_ws_pool_shared_headers(&route, &input);
+        assert_eq!(omit_tools["x-codex-exclude"], "tools");
+        assert_ne!(baseline, responses_ws_pool_header_fingerprint(&omit_tools));
+        input.remove("x-codex-exclude");
         input.insert("user-agent", "codex_vscode/9.9.9".parse().unwrap());
         input.insert("version", "9.9.9".parse().unwrap());
         assert_eq!(baseline, responses_ws_pool_header_fingerprint(&responses_ws_pool_shared_headers(&route, &input)));

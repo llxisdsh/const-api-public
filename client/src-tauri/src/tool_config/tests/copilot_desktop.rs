@@ -57,7 +57,9 @@ fn models() -> Vec<DesktopModel> {
         id: id.into(),
         display_name: format!("Display {id}"),
         native_protocols: vec![protocol.into()],
-        context_tokens: Some(128_000),
+        context_tokens: Some(64_000),
+        max_context_tokens: Some(160_000),
+        input_tokens: Some(128_000),
         output_tokens: Some(4096),
         reasoning_efforts: vec!["low".into(), "high".into()],
         ..Default::default()

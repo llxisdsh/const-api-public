@@ -67,6 +67,15 @@ impl LocalResourceOwnerRegistry {
             .cloned()
     }
 
+    fn owns_request_resource(&self, route: &crate::surface::ApiRoute, path: &str, body: &[u8]) -> bool {
+        if self.owners.read().unwrap_or_else(|error| error.into_inner()).is_empty() {
+            return false;
+        }
+        local_resource_references(route, path, body).iter().any(|reference| {
+            self.get(reference.surface, reference.resource_type, &reference.resource_id).is_some()
+        })
+    }
+
     async fn bind_many(&self, owners: Vec<LocalResourceOwner>) -> Result<()> {
         let owners = owners
             .into_iter()

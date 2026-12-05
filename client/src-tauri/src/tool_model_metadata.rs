@@ -39,19 +39,28 @@ impl ToolModelInfo {
             .or(self.context_tokens)
     }
 
+    // For tools that budget conversation history with a single window. The tool
+    // applies its own headroom; an explicit prompt ceiling must still be honored.
+    pub(crate) fn history_window_tokens(&self) -> Option<u64> {
+        ModelTokenLimits::from_model(self).history_window_tokens()
+    }
+
+    pub(crate) fn supports_1m_history(&self) -> bool {
+        self.supports_1m && ModelTokenLimits::from_model(self).supports_1m_history()
+    }
+
+    pub(crate) fn declared_input_tokens(&self) -> Option<u64> {
+        ModelTokenLimits::from_model(self).input_tokens
+    }
+
     pub(crate) fn maximum_input_tokens(&self) -> Option<u64> {
         // Only a joint window needs an output reserve. A provider's explicit
         // input limit already describes how much input the model accepts.
-        self.input_tokens
-            .map(|input| {
-                self.maximum_context_tokens()
-                    .map_or(input, |context| input.min(context))
-            })
-            .or_else(|| {
-                self.maximum_context_tokens()?
-                    .checked_sub(self.output_tokens?)
-                    .filter(|tokens| *tokens > 0)
-            })
+        self.declared_input_tokens().or_else(|| {
+            self.maximum_context_tokens()?
+                .checked_sub(self.output_tokens.unwrap_or_default())
+                .filter(|tokens| *tokens > 0)
+        })
     }
 }
 
@@ -68,6 +77,15 @@ impl ModelTokenLimits {
         self.max_context_tokens
             .or(self.input_tokens)
             .or(self.context_tokens)
+    }
+
+    pub(crate) fn history_window_tokens(self) -> Option<u64> {
+        let window = self.maximum_context_tokens()?;
+        Some(self.input_tokens.map_or(window, |input| input.min(window)))
+    }
+
+    pub(crate) fn supports_1m_history(self) -> bool {
+        self.history_window_tokens().is_some_and(|n| n >= 1_000_000)
     }
 
     fn complete(mut self) -> Self {
@@ -96,28 +114,6 @@ impl ModelTokenLimits {
         .complete()
     }
 
-    // Keep the legacy/default budget conservative. Routing now checks each
-    // request, so the largest declared window/input can be offered as an option.
-    // Unknown limits stay unknown instead of borrowing an unrelated maximum.
-    pub(crate) fn merge_routes(&mut self, other: Self) {
-        self.context_tokens = self
-            .context_tokens
-            .zip(other.context_tokens)
-            .map(|(a, b)| a.min(b));
-        self.max_context_tokens = self
-            .max_context_tokens
-            .zip(other.max_context_tokens)
-            .map(|(a, b)| a.max(b));
-        self.input_tokens = self
-            .input_tokens
-            .zip(other.input_tokens)
-            .map(|(a, b)| a.max(b));
-        self.output_tokens = self
-            .output_tokens
-            .zip(other.output_tokens)
-            .map(|(a, b)| a.min(b));
-    }
-
     fn from_model(model: &ToolModelInfo) -> Self {
         Self {
             context_tokens: model.context_tokens,
@@ -126,6 +122,74 @@ impl ModelTokenLimits {
             output_tokens: model.output_tokens,
         }
         .complete()
+    }
+}
+
+// Retain both kinds of capacity until all routes have been considered. A
+// Gemini or Kiro input ceiling can be the largest option without a joint window.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RouteTokenLimits {
+    limits: ModelTokenLimits,
+    smallest_capacity: Option<u64>,
+    smallest_input_bound: Option<u64>,
+    largest_joint_only: Option<u64>,
+    largest_joint_only_prompt: Option<u64>,
+}
+
+impl RouteTokenLimits {
+    pub(crate) fn new(limits: ModelTokenLimits) -> Self {
+        let capacity = limits.maximum_context_tokens();
+        let joint_only = capacity.filter(|_| limits.input_tokens.is_none());
+        Self {
+            smallest_capacity: capacity,
+            smallest_input_bound: limits.input_tokens.or(capacity),
+            largest_joint_only: joint_only,
+            largest_joint_only_prompt: joint_only
+                .and_then(|window| window.checked_sub(limits.output_tokens?)),
+            limits,
+        }
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.smallest_capacity = self.smallest_capacity.min(other.smallest_capacity);
+        self.smallest_input_bound = self.smallest_input_bound.min(other.smallest_input_bound);
+        self.largest_joint_only = self.largest_joint_only.max(other.largest_joint_only);
+        self.largest_joint_only_prompt = self
+            .largest_joint_only_prompt
+            .max(other.largest_joint_only_prompt);
+        // Option::min propagates an unknown default or output limit.
+        self.limits.context_tokens = self.limits.context_tokens.min(other.limits.context_tokens);
+        self.limits.output_tokens = self.limits.output_tokens.min(other.limits.output_tokens);
+        self.limits.max_context_tokens = self
+            .limits
+            .max_context_tokens
+            .max(other.limits.max_context_tokens);
+        self.limits.input_tokens = self.limits.input_tokens.max(other.limits.input_tokens);
+    }
+
+    pub(crate) fn advertised(self, capacity_aware: bool) -> ModelTokenLimits {
+        let mut limits = self.limits;
+        if self.smallest_capacity.is_none() || !capacity_aware {
+            limits.max_context_tokens = self.smallest_capacity;
+            // An older platform cannot reselect by size. A narrower explicit
+            // input cap still applies even if another route only reports a window.
+            limits.input_tokens = self.smallest_input_bound.filter(|bound| {
+                limits.input_tokens.is_some()
+                    && (Some(*bound) < self.smallest_capacity || self.largest_joint_only.is_none())
+            });
+        } else if limits.input_tokens > limits.max_context_tokens {
+            limits.max_context_tokens = None;
+        } else if self.largest_joint_only == limits.max_context_tokens
+            && self.largest_joint_only > limits.input_tokens
+        {
+            // The widest route has no independent input ceiling.
+            limits.input_tokens = None;
+        } else if limits.input_tokens.is_some() {
+            // A smaller joint-only route cannot erase a wider route's prompt
+            // limit. It can improve the prompt budget if its own output fits.
+            limits.input_tokens = limits.input_tokens.max(self.largest_joint_only_prompt);
+        }
+        limits.complete()
     }
 }
 
@@ -480,6 +544,15 @@ pub(crate) fn route_model_token_limits(
     id: &str,
     models: &[ToolModelInfo],
 ) -> (ModelTokenLimits, bool) {
+    available_route_token_limits(config, id, models).unwrap_or_default()
+}
+
+// A route with unknown capacity is still present in the model directory.
+pub(crate) fn available_route_token_limits(
+    config: &crate::model::ClientConfig,
+    id: &str,
+    models: &[ToolModelInfo],
+) -> Option<(ModelTokenLimits, bool)> {
     let id = crate::config::public_model_name(id);
     let mut candidates = vec![id.clone()];
     if config.allow_model_equivalence {
@@ -487,6 +560,12 @@ pub(crate) fn route_model_token_limits(
             config, &id,
         ));
     }
+    let mut matching = models.iter().filter(|model| {
+        candidates
+            .iter()
+            .any(|candidate| crate::config::model_name_matches(&model.id, candidate))
+    });
+    let first = matching.next()?;
     // Hidden models remain callable. If a hidden compatibility candidate's
     // observed capacity is absent from the tool list, do not enlarge the route
     // window based only on the remaining (possibly larger) visible models.
@@ -500,40 +579,29 @@ pub(crate) fn route_model_token_limits(
                     .iter()
                     .any(|model| crate::config::model_name_matches(&model.id, candidate))
         }) {
-            return (ModelTokenLimits::default(), false);
+            return Some((ModelTokenLimits::default(), false));
         }
     }
-    let mut matching = models.iter().filter(|model| {
-        candidates
-            .iter()
-            .any(|candidate| crate::config::model_name_matches(&model.id, candidate))
-    });
-    let Some(first) = matching.next() else {
-        return (ModelTokenLimits::default(), false);
-    };
-    let mut limits = ModelTokenLimits::from_model(first);
-    let mut supports_1m = first.supports_1m;
-    let mut capacity_aware = first.max_context_tokens.is_some();
+    let mut pool = RouteTokenLimits::new(ModelTokenLimits::from_model(first));
+    let mut any_million = first.supports_1m_history();
+    let mut all_million = any_million;
+    let mut capacity_aware = first.max_context_tokens.is_some() || first.input_tokens.is_some();
     for model in matching {
-        let next = ModelTokenLimits::from_model(model);
-        let legacy_maximum = limits
-            .maximum_context_tokens()
-            .zip(next.maximum_context_tokens())
-            .map(|(a, b)| a.min(b));
-        capacity_aware &= model.max_context_tokens.is_some();
-        limits.merge_routes(next);
-        if !capacity_aware {
-            limits.max_context_tokens = legacy_maximum;
-        }
-        supports_1m |= model.supports_1m;
+        capacity_aware &= model.max_context_tokens.is_some() || model.input_tokens.is_some();
+        pool.merge(RouteTokenLimits::new(ModelTokenLimits::from_model(model)));
+        let million = model.supports_1m_history();
+        any_million |= million;
+        all_million &= million;
     }
-    (
-        limits,
-        supports_1m
-            && limits
-                .maximum_context_tokens()
-                .is_some_and(|limit| limit >= 1_000_000),
-    )
+    let limits = pool.advertised(capacity_aware);
+    // Keep the option attached to a route that can actually accept that much
+    // history. Legacy pools must be safe on every matching route.
+    let supports_1m = if capacity_aware {
+        any_million
+    } else {
+        all_million
+    };
+    Some((limits, supports_1m && limits.supports_1m_history()))
 }
 
 fn tool_model_from_entry(
@@ -609,8 +677,9 @@ fn tool_model_from_entry(
     );
     // A legacy server's explicit window still constrains its routes. New
     // packaged metadata must not silently enlarge those old-server claims.
-    let has_route_window =
-        metadata.get("context_tokens").is_some() || metadata.get("max_context_tokens").is_some();
+    let has_route_window = ["context_tokens", "max_context_tokens", "input_tokens"]
+        .iter()
+        .any(|field| metadata.get(*field).is_some());
     let max_context_tokens = metadata_token_limit(
         metadata.get("max_context_tokens"),
         if has_route_window {
@@ -1167,6 +1236,11 @@ mod tests {
             &serde_json::json!({"data":[{"id":"input-only","const_api":{"context_tokens":1000,"input_tokens":1000,"output_tokens":100,"max_context_tokens":null}}]}),
         );
         assert_eq!(model[0].maximum_input_tokens(), Some(1000));
+        let partial = tool_models_from_response(
+            &serde_json::json!({"data":[{"id":"gpt-6-astra","const_api":{"input_tokens":96000}}]}),
+        );
+        assert_eq!(partial[0].max_context_tokens, None);
+        assert_eq!(partial[0].maximum_context_tokens(), Some(96000));
     }
 
     #[test]
@@ -1181,19 +1255,69 @@ mod tests {
         assert_eq!(model.context_tokens, Some(272000));
         assert_eq!(model.maximum_context_tokens(), Some(1050000));
         assert_eq!(model.maximum_input_tokens(), Some(922000));
-        let mut limits = ModelTokenLimits::from_model(model);
-        limits.merge_routes(ModelTokenLimits::from_metadata(
+        let large = RouteTokenLimits::new(ModelTokenLimits::from_model(model));
+        let default_only = RouteTokenLimits::new(ModelTokenLimits::from_metadata(
             &serde_json::json!({"context_tokens": 500000, "output_tokens": 128000}),
             (None, None),
         ));
+        let mut pool = large;
+        pool.merge(default_only);
+        let limits = pool.advertised(true);
         assert_eq!(limits.context_tokens, Some(272000));
         assert_eq!(limits.maximum_context_tokens(), Some(1050000));
-        assert_eq!(limits.input_tokens, None);
-        limits.merge_routes(ModelTokenLimits::from_metadata(
+        assert_eq!(limits.input_tokens, Some(922000));
+        let input_only = |input| {
+            RouteTokenLimits::new(ModelTokenLimits {
+                context_tokens: Some(input),
+                input_tokens: Some(input),
+                ..Default::default()
+            })
+        };
+        for (first, second) in [(large, default_only), (default_only, large)] {
+            let mut pool = input_only(200000);
+            pool.merge(first);
+            pool.merge(second);
+            assert_eq!(pool.advertised(true).max_context_tokens, Some(1050000));
+            assert_eq!(pool.advertised(true).input_tokens, Some(922000));
+            assert_eq!(
+                pool.advertised(false).maximum_context_tokens(),
+                Some(200000)
+            );
+        }
+        pool.merge(input_only(1200000));
+        assert_eq!(pool.advertised(true).max_context_tokens, None);
+        assert_eq!(pool.advertised(true).input_tokens, Some(1200000));
+        pool.merge(RouteTokenLimits::new(ModelTokenLimits::from_metadata(
             &serde_json::json!({"context_tokens": null}),
             (Some(2000000), None),
-        ));
-        assert_eq!(limits.maximum_context_tokens(), None);
+        )));
+        assert_eq!(pool.advertised(true).maximum_context_tokens(), None);
+    }
+
+    #[test]
+    fn mixed_window_pool_keeps_prompt_budgets_attached_to_their_route() {
+        let limited = RouteTokenLimits::new(ModelTokenLimits {
+            max_context_tokens: Some(1000),
+            input_tokens: Some(400),
+            output_tokens: Some(20),
+            ..Default::default()
+        });
+        for (joint, expected_input) in [(500, Some(400)), (800, Some(700)), (1200, None)] {
+            let window_only = RouteTokenLimits::new(ModelTokenLimits {
+                max_context_tokens: Some(joint),
+                output_tokens: Some(100),
+                ..Default::default()
+            });
+            for (mut pool, other) in [(limited, window_only), (window_only, limited)] {
+                pool.merge(other);
+                assert_eq!(pool.advertised(true).input_tokens, expected_input);
+                assert_eq!(
+                    pool.advertised(true).max_context_tokens,
+                    Some(joint.max(1000))
+                );
+                assert_eq!(pool.advertised(false).input_tokens, Some(400));
+            }
+        }
     }
 
     #[test]
@@ -1275,6 +1399,17 @@ mod tests {
         assert_eq!(limits.context_tokens, Some(200000));
         assert_eq!(limits.maximum_context_tokens(), Some(1000000));
         assert!(supports_1m);
+        let split_evidence = tool_models_from_response(&serde_json::json!({"data":[
+            {"id":"claude-sonnet-4-6","const_api":{"max_context_tokens":1050000,"input_tokens":922000,"supports_1m":true}},
+            {"id":"claude-haiku-4-5","const_api":{"max_context_tokens":1000000,"input_tokens":1000000,"supports_1m":false}}
+        ]}));
+        let (limits, million) =
+            route_model_token_limits(&cfg, "claude-sonnet-4-6", &split_evidence);
+        assert_eq!(limits.history_window_tokens(), Some(1_000_000));
+        assert!(
+            !million,
+            "the route offering the option cannot carry a million input tokens"
+        );
         assert_eq!(
             crate::model_compatibility::model_compatibility_candidates(
                 &cfg,

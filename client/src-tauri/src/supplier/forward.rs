@@ -263,6 +263,33 @@ fn channel_stream_start_payload(
     Ok(payload)
 }
 
+fn supplier_sse_read_result(
+    read: Result<SupplierStreamRead>,
+    observer: &SupplierUpstreamUsageAccumulator,
+    started: bool,
+    output: bool,
+) -> Result<SupplierStreamRead> {
+    match read {
+        // The complete provider error has already been forwarded. Finish with its
+        // normal stream_end metadata even if the HTTP entity then breaks.
+        Err(_) if observer.usage.terminal_error.is_some() => Ok(SupplierStreamRead::End),
+        Err(error) => Err(upstream_stream_read_failure(&error, started, output)),
+        other => other,
+    }
+}
+
+fn attach_channel_stream_failure(
+    payload: &mut serde_json::Map<String, serde_json::Value>,
+    failure: Option<crate::upstream_failure::Failure>,
+    started: bool,
+    output: bool,
+) {
+    if let Some(failure) = failure {
+        failure.attach(payload);
+        attach_failed_stream_delivery(payload, started, output);
+    }
+}
+
 async fn send_supplier_execution_failure(
     outbound: &SupplierOutbound,
     request_id: &str,
@@ -472,19 +499,22 @@ pub(crate) async fn forward_supplier_request(
         let headers = wire.header_map()?;
         let operation = openai_subscription_image_operation(&resolved.canonical_path)
             .expect("image route was classified above");
+        let inbound_bytes = body.len();
         let mut payload = normalize_openai_subscription_image_payload(operation, &headers, body).await?;
+        let requested_model = std::str::from_utf8(&payload.body).ok()
+            .and_then(|raw| requested_model_from_body_or_path(raw, &resolved.canonical_path)).unwrap_or_default();
         if let Some(model) = target_upstream_model {
             let raw = std::str::from_utf8(&payload.body)?;
             payload.body = bytes::Bytes::from(rewrite_supplier_body_model(raw, model));
         }
-        let model = requested_model_from_body_or_path(
-            std::str::from_utf8(&payload.body)?, &resolved.canonical_path,
-        ).unwrap_or_default();
+        let model = target_upstream_model.unwrap_or(&requested_model).to_owned();
         let base = retained_subscription_upstream_override("openai").unwrap_or_else(codex_responses_url);
         let url = codex_image_url_from_responses_url(&base, operation);
-        let mut response = send_openai_subscription_image_request(
+        let call = http_usage::Call::start(&channel, &resolved.canonical_path, &requested_model, &model,
+            "openai_responses", Some(inbound_bytes), Some(payload.body.len()), stream_requested, true);
+        let mut response = http_usage::Call::response(call, send_openai_subscription_image_request(
             client, &channel, &url, &headers, payload,
-        ).await?;
+        ).await)?;
         response.headers_mut().remove(reqwest::header::SET_COOKIE);
         crate::channel_executor::ChannelExecution {
             response: guard.hold_response(response),
@@ -561,12 +591,12 @@ pub(crate) async fn forward_supplier_request(
                 .is_some_and(|value| value.to_ascii_lowercase().contains("json"));
         if cross_protocol_json_error {
             if let Ok(raw) = std::str::from_utf8(&body) {
-                match response_body_from_target_as_inbound_with_report_with_tools(
+                match crate::proxy::upstream_http_error_for_inbound(
                     raw,
+                    status,
                     &inbound_protocol,
                     &target_protocol,
                     &upstream_model,
-                    &tool_mapping,
                 ) {
                     Ok(converted) => {
                         improvement_faults.extend(converted.faults);
@@ -623,8 +653,10 @@ pub(crate) async fn forward_supplier_request(
         let mut upstream_usage = SupplierUpstreamUsageAccumulator::new(usage_protocol);
         let mut image_usage = image_operation.then(ImageUsageObserver::new);
         let mut started = false;
+        let mut output = crate::protocol::stream::DeliveredStreamOutput::new(&inbound_protocol);
         loop {
-            let chunk = match stream.next().await? {
+            let observer = image_usage.as_ref().map_or(&upstream_usage, |image| &image.usage);
+            let chunk = match supplier_sse_read_result(stream.next().await, observer, started, output.produced)? {
                 SupplierStreamRead::Chunk(batch) => batch.bytes,
                 SupplierStreamRead::End => {
                     if !started {
@@ -675,6 +707,7 @@ pub(crate) async fn forward_supplier_request(
                 payload: crate::surface_wire::stream_chunk_payload(chunk.as_slice())?,
             };
             send_supplier_message(outbound, message).await?;
+            output.observe(&chunk);
         }
         send_supplier_message(
             outbound,
@@ -689,7 +722,7 @@ pub(crate) async fn forward_supplier_request(
                         None => upstream_usage.finish_observed(Some(&upstream_model)),
                     };
                     attach_upstream_usage(&mut payload, usage.as_ref());
-                    if let Some(failure) = failure { failure.attach(&mut payload); }
+                    attach_channel_stream_failure(&mut payload, failure, started, output.produced);
                     if let Some(diagnostics) = &diagnostics { diagnostics.attach(&mut payload); }
                     payload
                 },
@@ -804,12 +837,12 @@ pub(crate) async fn forward_supplier_request(
         let mut upstream_usage = SupplierUpstreamUsageAccumulator::new(usage_protocol);
         let mut utf8 = crate::protocol::stream::Utf8ChunkDecoder::new();
         let mut started = false;
+        let mut output = crate::protocol::stream::DeliveredStreamOutput::new(&inbound_protocol);
         loop {
-            let chunk = match stream.next().await? {
+            let chunk = match supplier_sse_read_result(stream.next().await, &upstream_usage, started, output.produced)? {
                 SupplierStreamRead::Chunk(batch) => batch.bytes,
                 SupplierStreamRead::End => break,
                 SupplierStreamRead::InactivityTimeout => {
-                    let usable_output_produced = started;
                     if !started {
                         return Err(upstream_stream_failure(
                             false,
@@ -833,7 +866,7 @@ pub(crate) async fn forward_supplier_request(
                     }
                     let error = upstream_stream_failure(
                         true,
-                        usable_output_produced,
+                        output.produced,
                         "upstream stream inactivity timeout",
                     );
                     send_supplier_execution_failure(outbound, &msg.id, &error).await?;
@@ -841,7 +874,6 @@ pub(crate) async fn forward_supplier_request(
                 }
             };
             upstream_usage.push(&chunk);
-            let usable_output_before_chunk = started;
             let converted = converter.push(&chunk);
             let conversion_failure = converter.failure();
             if let Some(failure) = conversion_failure.as_deref() {
@@ -851,7 +883,7 @@ pub(crate) async fn forward_supplier_request(
             }
             if converted.is_empty() {
                 if let Some(failure) = conversion_failure.as_deref() {
-                    let error = response_conversion_failure(true, true, failure);
+                    let error = response_conversion_failure(true, output.produced, failure);
                     send_supplier_execution_failure(outbound, &msg.id, &error).await?;
                     return Ok(None);
                 }
@@ -886,8 +918,9 @@ pub(crate) async fn forward_supplier_request(
                 payload: crate::surface_wire::stream_chunk_payload(text.as_bytes())?,
             };
             send_supplier_message(outbound, stream_msg).await?;
+            output.observe(text.as_bytes());
             if let Some(failure) = conversion_failure.as_deref() {
-                let error = response_conversion_failure(true, usable_output_before_chunk, failure);
+                let error = response_conversion_failure(true, output.produced, failure);
                 send_supplier_execution_failure(outbound, &request_id, &error).await?;
                 return Ok(None);
             }
@@ -926,9 +959,10 @@ pub(crate) async fn forward_supplier_request(
                 payload: crate::surface_wire::stream_chunk_payload(tail.as_bytes())?,
             };
             send_supplier_message(outbound, msg).await?;
+            output.observe(tail.as_bytes());
         }
         if let Some(failure) = finish_failure.as_deref() {
-            let error = response_conversion_failure(true, true, failure);
+            let error = response_conversion_failure(started, output.produced, failure);
             send_supplier_execution_failure(outbound, &msg.id, &error).await?;
             return Ok(None);
         }
@@ -963,7 +997,7 @@ pub(crate) async fn forward_supplier_request(
                 attach_improvement_faults(&mut payload, &response_faults);
                 let (upstream_usage, failure) = upstream_usage.finish_observed(Some(&upstream_model));
                 attach_upstream_usage(&mut payload, upstream_usage.as_ref());
-                if let Some(failure) = failure { failure.attach(&mut payload); }
+                attach_channel_stream_failure(&mut payload, failure, started, output.produced);
                 if let Some(diagnostics) = &diagnostics { diagnostics.attach(&mut payload); }
                 payload
             },
@@ -1014,7 +1048,7 @@ static RETAINED_SUBSCRIPTION_UPSTREAM_OVERRIDES: OnceLock<StdMutex<HashMap<Strin
     OnceLock::new();
 
 #[cfg(test)]
-fn set_retained_subscription_upstream_override(provider: &str, endpoint: Option<&str>) {
+pub(crate) fn set_retained_subscription_upstream_override(provider: &str, endpoint: Option<&str>) {
     let mut overrides = RETAINED_SUBSCRIPTION_UPSTREAM_OVERRIDES
         .get_or_init(|| StdMutex::new(HashMap::new()))
         .lock()
@@ -1219,16 +1253,18 @@ mod opaque_subscription_tests {
         use crate::channel_executor::ChannelExecutionBackend;
         use crate::source_driver::SourceDriverId::*;
         let client = Client::new();
-        for driver in [
-            OpenAiSubscription,
-            ClaudeSubscription,
-            GeminiSubscription,
-            GrokSubscription,
-            KiroSubscription,
-            CursorSubscription,
+        for (driver, use_agy) in [
+            (OpenAiSubscription, false),
+            (ClaudeSubscription, false),
+            (GeminiSubscription, false),
+            (GeminiSubscription, true),
+            (GrokSubscription, false),
+            (KiroSubscription, false),
+            (CursorSubscription, false),
         ] {
             let mut config = typed_subscription_config(driver);
-            config.channel_id = format!("count-{driver:?}");
+            config.channel_id = format!("count-{driver:?}-{use_agy}");
+            config.subscription.antigravity_agy = use_agy;
             config.use_system_proxy = false;
             // A retained adapter cannot authenticate or generate with this
             // fixture. Estimated counts must succeed without loading it.
@@ -1256,7 +1292,7 @@ mod opaque_subscription_tests {
                     crate::channel_executor::channel_execution_backend(&channel, &route).unwrap();
                 let native = (driver == ClaudeSubscription
                     && route.surface == ApiSurface::Anthropic)
-                    || (driver == GeminiSubscription && route.surface == ApiSurface::Gemini);
+                    || (driver == GeminiSubscription && !use_agy && route.surface == ApiSurface::Gemini);
                 if native {
                     assert!(
                         matches!(
@@ -1339,6 +1375,72 @@ mod opaque_subscription_tests {
             id: id.to_string(),
             kind: "request".to_string(),
             payload: crate::surface_wire::wire_payload(wire).expect("surface envelope"),
+        }
+    }
+
+    #[tokio::test]
+    async fn platform_forward_uses_the_supplier_subscription_identity() {
+        use crate::source_driver::SourceDriverId::{CopilotSubscription, MuseCode, OpenDesignSubscription};
+        use warp::Filter;
+
+        for (driver, model, agent) in [
+            (CopilotSubscription, "chat-test", crate::copilot::USER_AGENT),
+            (MuseCode, "muse-spark-1.3", crate::muse_code_auth::USER_AGENT),
+            (OpenDesignSubscription, "deepseek-v4.1-flash", crate::opendesign::USER_AGENT),
+        ] {
+            let upstream = warp::post()
+                .and(warp::header::exact("user-agent", agent))
+                .map(|| warp::reply::json(&serde_json::json!({
+                    "choices":[{"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":1,"completion_tokens":1}
+                })));
+            let (addr, server) = crate::bind_ephemeral!(upstream, ([127, 0, 0, 1], 0));
+            let server = tokio::spawn(server);
+            let origin = format!("http://{addr}");
+            let dir = tempfile::tempdir().unwrap();
+            let mut channel = if driver == CopilotSubscription {
+                crate::copilot::tests::loopback_channel(&origin).await
+            } else {
+                crate::coding_gateway::tests::channel(driver, &format!("{origin}/v1"))
+            };
+            if driver == OpenDesignSubscription {
+                crate::opendesign::tests::attach_credential(&mut channel, dir.path());
+            }
+            channel.v2.use_system_proxy = false;
+            channel.models = vec![model.into()];
+            channel.capability_profiles.push(crate::model::ChannelCapabilityProfile {
+                protocol: "openai_chat".into(),
+                model_pattern: model.into(),
+                catalog_metadata: true,
+                catalog_protocol_supported: Some(true),
+                ..Default::default()
+            });
+            let body = serde_json::json!({"model":model,"messages":[{"role":"user","content":"hi"}]});
+            let message = supplier_message(
+                "subscription-identity",
+                SurfaceEnvelope {
+                    surface: Some(ApiSurface::OpenAi),
+                    operation: Some(ApiOperation::ChatCompletions),
+                    protocol: Some("openai_chat".into()),
+                    method: "POST".into(),
+                    path: "/v1/chat/completions".into(),
+                    headers: vec![WireHeader {
+                        name: "user-agent".into(),
+                        value: WireBody::from_bytes(b"consumer-editor/1"),
+                    }],
+                    body: WireBody::from_bytes(&serde_json::to_vec(&body).unwrap()),
+                    ..SurfaceEnvelope::default()
+                },
+            );
+            let config = crate::supplier_from_channel(&channel);
+            let (outbound, _rx) = mpsc::channel(1);
+            let payload = forward_supplier_request(&Client::new(), &config, &message, false, &outbound)
+                .await
+                .unwrap()
+                .unwrap();
+            let response = SurfaceEnvelope::from_payload(&payload).unwrap();
+            assert_eq!(response.status, Some(200), "{driver:?}");
+            server.abort();
         }
     }
 

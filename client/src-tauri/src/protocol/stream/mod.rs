@@ -17,6 +17,61 @@ pub(crate) use parser::StreamParser;
 pub(crate) use renderer::StreamRenderer;
 pub(crate) use sse::{SseDecoder, SseFrame, Utf8ChunkDecoder};
 
+/// Observe the bytes handed to the caller until the first content or tool event.
+/// A protocol extension the observer cannot parse must still pass through.
+pub(crate) struct DeliveredStreamOutput {
+    parser: Option<Box<StreamParser>>,
+    pub(crate) produced: bool,
+}
+
+impl DeliveredStreamOutput {
+    pub(crate) fn new(protocol: &str) -> Self {
+        Self {
+            parser: ProtocolKind::parse(protocol)
+                .ok()
+                .map(|kind| Box::new(StreamParser::new(kind, ""))),
+            produced: false,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, bytes: &[u8]) {
+        let Some(parser) = self.parser.as_mut() else {
+            return;
+        };
+        if let Ok(events) = parser.push(bytes) {
+            self.observe_events(&events);
+        }
+    }
+
+    pub(crate) fn observe_responses_frame(&mut self, value: &serde_json::Value) {
+        let Some(parser) = self.parser.as_mut() else {
+            return;
+        };
+        let mut events = Vec::new();
+        parser.parse_responses(None, value, &mut events);
+        self.observe_events(&events);
+    }
+
+    fn observe_events(&mut self, events: &[CanonicalStreamEvent]) {
+        self.produced = events.iter().any(|event| match event {
+            CanonicalStreamEvent::TextDelta { text, .. }
+            | CanonicalStreamEvent::ReasoningDelta { text, .. }
+            | CanonicalStreamEvent::ReasoningSummaryDelta { text, .. }
+            | CanonicalStreamEvent::RefusalDelta { text, .. } => !text.is_empty(),
+            CanonicalStreamEvent::ToolArgumentsDelta { data, .. }
+            | CanonicalStreamEvent::ArtifactDelta { data, .. } => !data.is_empty(),
+            CanonicalStreamEvent::BlockStart { block, .. } => {
+                block.kind == crate::protocol::ir::ContentBlockKind::ToolCall
+                    && block.name.as_ref().is_some_and(|name| !name.is_empty())
+            }
+            _ => false,
+        });
+        if self.produced {
+            self.parser = None;
+        }
+    }
+}
+
 pub(crate) const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 // Long reasoning can legitimately produce no SSE event for several minutes.
 // Keep pass-through inactivity and bounded full-buffer conversion explicit so
@@ -419,6 +474,7 @@ fn block_has_annotations(block: &crate::protocol::ir::ContentBlock) -> bool {
 pub(crate) fn stream_rendering_notices(
     events: &[CanonicalStreamEvent],
     target: ProtocolKind,
+    previous: Option<&StreamRenderer>,
 ) -> Vec<StreamConversionNotice> {
     use std::collections::HashMap;
 
@@ -458,7 +514,7 @@ pub(crate) fn stream_rendering_notices(
                     code: "stream_reasoning_summary_approximated",
                     path: format!("$.stream.blocks[{index}].summary[{part}]"),
                     summary:
-                        "Target stream protocol has no reasoning-summary event; the main response continues without that summary"
+                        "The target stream represents a public reasoning summary in its reasoning field without separate summary-part indices."
                             .to_string(),
                 })
             }
@@ -468,6 +524,7 @@ pub(crate) fn stream_rendering_notices(
                     block_kinds
                         .get(index)
                         .copied()
+                        .or_else(|| previous.and_then(|renderer| renderer.block_kind(*index)))
                         .unwrap_or(crate::protocol::ir::ContentBlockKind::Reasoning),
                     kind,
                 ) =>
@@ -510,6 +567,14 @@ fn stream_target_supports_artifact(
 ) -> bool {
     use crate::protocol::ir::{ArtifactKind, ContentBlockKind};
 
+    // Messages has no signature field on streamed text. A trailing synthetic thinking block
+    // hides the answer in Claude Code. Gemini only requires signatures on function calls.
+    if target == ProtocolKind::AnthropicMessages
+        && owner == ContentBlockKind::Text
+        && *kind == ArtifactKind::GeminiThoughtSignature
+    {
+        return false;
+    }
     if crate::protocol::continuation::is_portable_artifact(kind) {
         return true;
     }
@@ -655,7 +720,7 @@ impl StreamConverter {
         } else {
             events
         };
-        for notice in stream_rendering_notices(events, self.target_protocol) {
+        for notice in stream_rendering_notices(events, self.target_protocol, Some(&self.renderer)) {
             push_unique_notice(&mut self.notices, notice);
         }
         let mut output = Vec::new();

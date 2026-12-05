@@ -5776,6 +5776,7 @@ exports[`source drivers > round-trips every source driver through the V5-only ch
     "source_driver": "gemini_subscription",
     "subscription": {
       "account_label": "",
+      "antigravity_agy": true,
       "audit_enabled": false,
       "claude_fast_enabled": false,
       "cooldown_until_unix": 0,
@@ -6112,7 +6113,7 @@ exports[`source drivers > round-trips every source driver through the V5-only ch
     "max_concurrency": 20,
     "model_capability_evidence": [],
     "models": [],
-    "name": "Cursor 账号订阅",
+    "name": "Grok Build 账号订阅（原 Cursor）",
     "node_id": "node-cursor_subscription",
     "price_ratio": 1,
     "quota_reserve_percent": 0,

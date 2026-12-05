@@ -17,6 +17,10 @@ pub(crate) struct ExecutionFailureDiagnostics {
     pub(crate) cause_codes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) os_error: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) http2_peer_reset_code: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) encoded_request_bytes: Option<u64>,
     pub(crate) chain_depth: usize,
     pub(crate) chain_fingerprint: String,
 }
@@ -142,6 +146,22 @@ pub(crate) fn response_conversion_failure(
 }
 
 pub(crate) fn request_conversion_failure(error: impl std::fmt::Display) -> anyhow::Error {
+    let message = error.to_string();
+    // A classified route mismatch is also the wire payload for local callers.
+    // Prefixing its JSON would turn a retryable 422 into a generic 502.
+    if structured_capability_mismatch(&message).is_some() {
+        return anyhow::anyhow!(message);
+    }
+    // Cursor and Kiro validate their private wire routes before dispatch. This
+    // marker is interpreted here only, never on an upstream response.
+    if let Some(detail) = message.strip_prefix("capability_mismatch: ") {
+        return anyhow::anyhow!(serde_json::json!({
+            "error_kind": "capability_mismatch",
+            "issue_code": "unsupported_required_feature",
+            "error": detail,
+            "safe_to_retry_other_channel": true,
+        }).to_string());
+    }
     execution_failure(
         "request_protocol_convert",
         "platform",
@@ -151,7 +171,7 @@ pub(crate) fn request_conversion_failure(error: impl std::fmt::Display) -> anyho
         false,
         false,
         recommendation("deny", "deny", "none", "ineligible", "other_channel"),
-        error,
+        message,
     )
 }
 
@@ -226,6 +246,41 @@ pub(crate) fn upstream_stream_failure(
         recommendation("deny", "review", "none", "eligible", "other_channel"),
         error,
     )
+}
+
+fn attach_failed_stream_delivery(payload: &mut serde_json::Map<String, serde_json::Value>, started: bool, output: bool) {
+    payload.insert("upstream_response_received".into(), true.into());
+    payload.insert("response_started".into(), started.into());
+    payload.insert("usable_output_produced".into(), output.into());
+    if started {
+        payload.insert("safe_to_retry_other_channel".into(), false.into());
+    }
+}
+
+fn upstream_stream_read_failure(
+    cause: &anyhow::Error,
+    response_started: bool,
+    usable_output_produced: bool,
+) -> anyhow::Error {
+    let mut diagnostics = execution_failure_diagnostics(cause);
+    diagnostics.phase = "upstream_response_body".into();
+    SupplierExecutionFailure {
+        evidence: ExecutionEvidence {
+            version: 1,
+            outcome: "failure".into(),
+            stage: "upstream_stream".into(),
+            fault_domain_hint: "transport".into(),
+            error_code: "upstream_stream_read_failed".into(),
+            upstream_attempted: true,
+            upstream_response_received: true,
+            response_started,
+            usable_output_produced,
+            recommendation: recommendation("deny", "review", "none", "review", "none"),
+            diagnostics: Some(diagnostics),
+        },
+        message: "upstream response body was interrupted".into(),
+    }
+    .into()
 }
 
 fn channel_error_evidence(error: &anyhow::Error) -> Option<ExecutionEvidence> {
@@ -317,7 +372,7 @@ fn ambiguous_transport_evidence() -> ExecutionEvidence {
 
 pub(crate) fn execution_evidence_for_error(error: &anyhow::Error) -> ExecutionEvidence {
     let mut evidence = classify_execution_evidence_for_error(error);
-    evidence.diagnostics = Some(execution_failure_diagnostics(error));
+    evidence.diagnostics.get_or_insert_with(|| execution_failure_diagnostics(error));
     evidence
 }
 
@@ -331,20 +386,12 @@ fn classify_execution_evidence_for_error(error: &anyhow::Error) -> ExecutionEvid
     if crate::upstream_transport::is_ambiguous_transport_error(error) {
         return ambiguous_transport_evidence();
     }
-    let structured_error = error.chain().find_map(|cause| {
-        let value = serde_json::from_str::<serde_json::Value>(&cause.to_string()).ok()?;
-        (value.get("error_kind").and_then(serde_json::Value::as_str) == Some("capability_mismatch"))
-            .then_some(value)
-    });
-    if structured_error
-        .as_ref()
-        .and_then(|value| value.get("error_kind"))
-        .and_then(serde_json::Value::as_str)
-        == Some("capability_mismatch")
+    if let Some(mismatch) = error
+        .chain()
+        .find_map(|cause| structured_capability_mismatch(&cause.to_string()))
     {
-        let error_code = structured_error
-            .as_ref()
-            .and_then(|value| value.get("issue_code"))
+        let error_code = mismatch
+            .get("issue_code")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("unsupported_required_feature")
             .to_string();
@@ -402,11 +449,15 @@ fn classify_execution_evidence_for_error(error: &anyhow::Error) -> ExecutionEvid
 }
 
 fn execution_failure_diagnostics(error: &anyhow::Error) -> ExecutionFailureDiagnostics {
+    use crate::upstream_transport::UpstreamTransportError;
+
     let mut diagnostics = ExecutionFailureDiagnostics {
         error_class: "unknown".to_string(),
         phase: "unknown".to_string(),
         cause_codes: Vec::new(),
         os_error: None,
+        http2_peer_reset_code: None,
+        encoded_request_bytes: None,
         chain_depth: 0,
         chain_fingerprint: String::new(),
     };
@@ -417,8 +468,24 @@ fn execution_failure_diagnostics(error: &anyhow::Error) -> ExecutionFailureDiagn
         // strings, URLs, headers, local paths, or provider response bodies.
         fingerprint.update(cause.to_string().as_bytes());
         fingerprint.update([0]);
-        if cause.is::<crate::upstream_transport::UpstreamTransportError>() {
-            diagnostics.phase = "upstream_send".to_string();
+        if let Some(transport) = cause.downcast_ref::<UpstreamTransportError>() {
+            diagnostics.phase = match transport {
+                UpstreamTransportError::AmbiguousResponseBody(_) => "upstream_response_body",
+                UpstreamTransportError::AmbiguousRequest {
+                    encoded_request_bytes, ..
+                } => {
+                    diagnostics.encoded_request_bytes = *encoded_request_bytes;
+                    "upstream_send"
+                }
+                _ => "upstream_send",
+            }
+            .to_string();
+        }
+        if let Some(h2) = cause.downcast_ref::<h2::Error>()
+            && h2.is_remote()
+            && h2.is_reset()
+        {
+            diagnostics.http2_peer_reset_code = h2.reason().map(u32::from);
         }
         if let Some(request) = cause.downcast_ref::<reqwest::Error>() {
             diagnostics.error_class = if request.is_builder() {
@@ -531,6 +598,71 @@ mod execution_evidence_tests {
     }
 
     #[tokio::test]
+    async fn accepted_subscription_response_keeps_body_read_failure_separate_from_send() {
+        let chunks = futures_util::stream::iter([
+            Ok(bytes::Bytes::from_static(b"{")),
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ]);
+        let response = http::Response::builder()
+            .status(200)
+            .body(reqwest::Body::wrap_stream(chunks))
+            .unwrap();
+        let error = read_subscription_response_body(response.into())
+            .await
+            .unwrap_err();
+        let evidence = execution_evidence_for_error(&error);
+        assert_eq!(evidence.error_code, "ambiguous_transport");
+        assert_eq!(evidence.recommendation.retry, "none");
+        assert_eq!(evidence.recommendation.consumer_charge, "deny");
+        let diagnostics = evidence.diagnostics.unwrap();
+        assert_eq!(diagnostics.phase, "upstream_response_body");
+        assert_eq!(diagnostics.encoded_request_bytes, None);
+    }
+
+    #[tokio::test]
+    async fn http2_peer_resets_preserve_the_wire_reason_and_do_not_grant_replay() {
+        let encoded = zstd::encode_all(&b"synthetic request body"[..], 1).unwrap();
+        for reason in [h2::Reason::PROTOCOL_ERROR, h2::Reason::CANCEL] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut connection = h2::server::handshake(socket).await.unwrap();
+                let mut count = 0;
+                while let Some(Ok((request, mut response))) = connection.accept().await {
+                    assert_eq!(request.method(), http::Method::POST);
+                    count += 1;
+                    response.send_reset(reason);
+                }
+                count
+            });
+            let client = Client::builder()
+                .no_proxy()
+                .http2_prior_knowledge()
+                .retry(reqwest::retry::never())
+                .timeout(Duration::from_secs(3))
+                .build()
+                .unwrap();
+            let request = client
+                .post(format!("http://{address}/"))
+                .header("content-encoding", "zstd")
+                .body(encoded.clone());
+            let error = crate::upstream_transport::send(request).await.unwrap_err().into();
+            let evidence = execution_evidence_for_error(&error);
+            assert_eq!(evidence.error_code, "ambiguous_transport");
+            assert_eq!(evidence.recommendation.retry, "none");
+            let diagnostics = evidence.diagnostics.unwrap();
+            assert_eq!(diagnostics.http2_peer_reset_code, Some(u32::from(reason)));
+            assert_eq!(diagnostics.encoded_request_bytes, Some(encoded.len() as u64));
+            let payload = serde_json::to_string(&supplier_execution_error_payload(&error)).unwrap();
+            assert!(payload.contains(&format!("http2_peer_reset={reason:?}")));
+            drop(client);
+            let received = tokio::time::timeout(Duration::from_secs(3), peer).await.unwrap().unwrap();
+            assert_eq!(received, 1);
+        }
+    }
+
+    #[tokio::test]
     async fn transport_error_after_post_keeps_typed_diagnostics_and_refuses_replay() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -556,10 +688,10 @@ mod execution_evidence_tests {
         assert_eq!(evidence.error_code, "ambiguous_transport");
         assert!(evidence.upstream_attempted);
         assert_eq!(evidence.recommendation.retry, "none");
-        assert_eq!(
-            evidence.diagnostics.as_ref().unwrap().phase,
-            "upstream_send"
-        );
+        let diagnostics = evidence.diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostics.phase, "upstream_send");
+        assert_eq!(diagnostics.http2_peer_reset_code, None);
+        assert_eq!(diagnostics.encoded_request_bytes, Some(5));
         let payload = serde_json::to_string(&supplier_execution_error_payload(&error)).unwrap();
         assert!(!payload.contains("must-not-leak"));
         assert!(!payload.contains("api_key"));

@@ -286,7 +286,6 @@ pub(crate) fn default_user_agent(driver: SourceDriverId) -> Option<&'static str>
             | SourceDriverId::GlmCodingPlan
             | SourceDriverId::MinimaxTokenPlan
             | SourceDriverId::OllamaCloud
-            | SourceDriverId::MuseCode
     )
     .then_some(concat!("const-api/", env!("CARGO_PKG_VERSION")))
 }
@@ -298,6 +297,7 @@ pub(crate) fn shares_catalog(driver: SourceDriverId) -> bool {
 
 pub(crate) fn catalog_supports_protocol(model: &ModelObservation, protocol: &str) -> Option<bool> {
     let path = match protocol {
+        "gemini_native" => return model.gemini_generate_content.then_some(true),
         "openai_chat" => "/chat/completions",
         "openai_responses" => "/responses",
         "anthropic_messages" => "/messages",

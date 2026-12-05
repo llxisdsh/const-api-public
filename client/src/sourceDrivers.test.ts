@@ -21,6 +21,30 @@ import {
 } from "./sourceDrivers";
 
 describe("source drivers", () => {
+  test("Antigravity always uses agy and only keeps verification from the active transport", () => {
+    const channel = sourceDriverInitialChannelV5(sourceDriverById("gemini_subscription"), {
+      id: "agy-account", name: "Antigravity", credentialRef: "credential://fixture",
+    });
+    expect(channel.subscription?.antigravity_agy).toBe(true);
+    channel.use_system_proxy = false;
+    channel.models = ["gemini-4-neon"];
+    channel.model_capability_evidence = [{ protocol: "gemini_native" }];
+    channel.detection_evidence = [{ name: "stream", status: "ok" }];
+    const saved = serializeChannelV5(channel);
+    expect(reloadChannelV5(saved)).toMatchObject({
+      model_capability_evidence: channel.model_capability_evidence, detection_evidence: channel.detection_evidence,
+    });
+    for (const setting of [false, undefined]) {
+      const legacy = { ...saved, subscription: { ...saved.subscription!, antigravity_agy: setting } };
+      const upgraded = reloadChannelV5(JSON.parse(JSON.stringify(legacy)));
+      expect(serializeChannelV5(upgraded)).toMatchObject({
+        subscription: { platform: "antigravity", antigravity_agy: true }, credential_ref: channel.credential_ref,
+        use_system_proxy: false, models: channel.models, model_capability_evidence: [], detection_evidence: [],
+      });
+    }
+    expect(reloadChannelV5({ ...saved, subscription: undefined }).subscription?.antigravity_agy).toBe(true);
+  });
+
   test("new OpenAI subscriptions use the proxy preset without migrating existing choices", () => {
     const channel = sourceDriverInitialChannelV5(sourceDriverById("openai_subscription"), {
       id: "openai-profile", name: "OpenAI", credentialRef: "credential://test",
@@ -306,7 +330,7 @@ describe("source drivers", () => {
         },
         {
           "category": "subscription",
-          "iconKey": "gemini",
+          "iconKey": "antigravity",
           "id": "gemini_subscription",
           "order": 30,
         },

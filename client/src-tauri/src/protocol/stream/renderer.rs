@@ -24,11 +24,15 @@ pub(crate) struct StreamRenderer {
     done: bool,
     failed: bool,
     interrupted: bool,
+    anthropic_active_block: Option<u32>,
+    anthropic_pending: BTreeMap<u32, (usize, Vec<CanonicalStreamEvent>)>,
+    anthropic_pending_bytes: usize,
     blocks: HashMap<u32, BlockHeader>,
     chat_tool_indices: HashMap<u32, u32>,
     next_chat_tool_index: u32,
     tool_arguments: BTreeMap<u32, String>,
     block_text: BTreeMap<u32, String>,
+    reasoning_summaries: BTreeMap<u32, BTreeMap<u32, String>>,
     block_artifacts: BTreeMap<u32, Vec<(ArtifactKind, Value)>>,
     done_blocks: HashSet<u32>,
     response_output: BTreeMap<u32, Value>,
@@ -44,16 +48,20 @@ impl StreamRenderer {
             protocol,
             source_protocol: None,
             model: model.into(),
-            response_id: "resp_const_api_stream".to_string(),
+            response_id: String::new(),
             started: false,
             done: false,
             failed: false,
             interrupted: false,
+            anthropic_active_block: None,
+            anthropic_pending: BTreeMap::new(),
+            anthropic_pending_bytes: 0,
             blocks: HashMap::new(),
             chat_tool_indices: HashMap::new(),
             next_chat_tool_index: 0,
             tool_arguments: BTreeMap::new(),
             block_text: BTreeMap::new(),
+            reasoning_summaries: BTreeMap::new(),
             block_artifacts: BTreeMap::new(),
             done_blocks: HashSet::new(),
             response_output: BTreeMap::new(),
@@ -74,6 +82,10 @@ impl StreamRenderer {
     pub(crate) fn with_source_protocol(mut self, source: ProtocolKind) -> Self {
         self.source_protocol = Some(source);
         self
+    }
+
+    pub(super) fn block_kind(&self, index: u32) -> Option<ContentBlockKind> {
+        self.blocks.get(&index).map(|block| block.kind)
     }
 
     pub(crate) fn set_estimated_token_usage(&mut self, estimated: bool) {
@@ -98,44 +110,93 @@ impl StreamRenderer {
             return Ok(Bytes::new());
         }
         let mut output = Vec::new();
+        if self.protocol == ProtocolKind::AnthropicMessages
+            && let Some(index) = block_event_index(event)
+        {
+            // Chat may interleave tool arguments. Messages requires one open block at a time.
+            if self.anthropic_active_block.get_or_insert(index) != &index {
+                let bytes = super::accumulator::event_size(event)
+                    .saturating_add(std::mem::size_of_val(event));
+                if self.anthropic_pending_bytes.saturating_add(bytes) > super::MAX_STREAM_BYTES {
+                    return Err(StreamError::new(
+                        "stream_buffer_limit",
+                        "interleaved Messages blocks exceeded the stream buffer limit",
+                    ));
+                }
+                // BlockDone's optional snapshot is unused by the wire renderer.
+                let buffered = match event {
+                    CanonicalStreamEvent::BlockDone { .. } => {
+                        CanonicalStreamEvent::BlockDone { index, block: None }
+                    }
+                    event => event.clone(),
+                };
+                self.anthropic_pending_bytes += bytes;
+                let (size, queue) = self.anthropic_pending.entry(index).or_default();
+                *size += bytes;
+                queue.push(buffered);
+                return Ok(Bytes::new());
+            }
+            self.render_event(event, &mut output);
+            if matches!(event, CanonicalStreamEvent::BlockDone { .. }) {
+                self.anthropic_active_block = None;
+                while let Some((next, (size, queue))) = self.anthropic_pending.pop_first() {
+                    self.anthropic_pending_bytes -= size;
+                    let closed =
+                        matches!(queue.last(), Some(CanonicalStreamEvent::BlockDone { .. }));
+                    for deferred in &queue {
+                        self.render_event(deferred, &mut output);
+                    }
+                    if !closed {
+                        self.anthropic_active_block = Some(next);
+                        break;
+                    }
+                }
+            }
+        } else {
+            self.render_event(event, &mut output);
+        }
+        Ok(Bytes::from(output))
+    }
+
+    fn render_event(&mut self, event: &CanonicalStreamEvent, output: &mut Vec<u8>) {
         match event {
-            CanonicalStreamEvent::ResponseStart(meta) => self.start(meta, &mut output),
+            CanonicalStreamEvent::ResponseStart(meta) => self.start(meta, output),
             CanonicalStreamEvent::BlockStart { index, block } => {
-                self.ensure_started(&mut output);
+                self.ensure_started(output);
                 self.blocks.insert(*index, block.clone());
-                self.block_start(*index, block, &mut output);
+                self.block_start(*index, block, output);
             }
             CanonicalStreamEvent::TextDelta { index, text } => {
-                self.ensure_block(*index, ContentBlockKind::Text, &mut output);
-                self.text_delta(*index, text, &mut output);
+                self.ensure_block(*index, ContentBlockKind::Text, output);
+                self.text_delta(*index, text, output);
             }
             CanonicalStreamEvent::ReasoningDelta { index, text } => {
-                self.ensure_block(*index, ContentBlockKind::Reasoning, &mut output);
-                self.reasoning_delta(*index, text, &mut output);
+                self.ensure_block(*index, ContentBlockKind::Reasoning, output);
+                self.reasoning_delta(*index, text, output);
             }
             CanonicalStreamEvent::ReasoningSummaryDelta { index, part, text } => {
-                self.ensure_block(*index, ContentBlockKind::Reasoning, &mut output);
-                self.reasoning_summary_delta(*index, *part, text, &mut output);
+                self.ensure_block(*index, ContentBlockKind::Reasoning, output);
+                self.reasoning_summary_delta(*index, *part, text, output);
             }
             CanonicalStreamEvent::ArtifactDelta { index, kind, data } => {
                 if !self.blocks.contains_key(index) {
-                    self.ensure_block(*index, ContentBlockKind::Reasoning, &mut output);
+                    self.ensure_block(*index, ContentBlockKind::Reasoning, output);
                 }
-                self.artifact_delta(*index, kind, data, &mut output);
+                self.artifact_delta(*index, kind, data, output);
             }
             CanonicalStreamEvent::ToolArgumentsDelta { index, data } => {
-                self.ensure_block(*index, ContentBlockKind::ToolCall, &mut output);
+                self.ensure_block(*index, ContentBlockKind::ToolCall, output);
                 self.tool_arguments
                     .entry(*index)
                     .or_default()
                     .push_str(data);
-                self.tool_delta(*index, data, &mut output);
+                self.tool_delta(*index, data, output);
             }
             CanonicalStreamEvent::RefusalDelta { index, text } => {
-                self.ensure_block(*index, ContentBlockKind::Refusal, &mut output);
-                self.refusal_delta(*index, text, &mut output);
+                self.ensure_block(*index, ContentBlockKind::Refusal, output);
+                self.refusal_delta(*index, text, output);
             }
-            CanonicalStreamEvent::BlockDone { index, .. } => self.block_done(*index, &mut output),
+            CanonicalStreamEvent::BlockDone { index, .. } => self.block_done(*index, output),
             CanonicalStreamEvent::UsageUpdate(usage) => merge_usage(&mut self.usage, usage),
             CanonicalStreamEvent::StatusUpdate(status) => {
                 self.interrupted = matches!(
@@ -147,14 +208,13 @@ impl StreamRenderer {
                 );
             }
             CanonicalStreamEvent::Error(error) => {
-                self.ensure_started(&mut output);
-                self.render_error(error, &mut output);
+                self.ensure_started(output);
+                self.render_error(error, output);
                 self.failed = true;
                 self.done = true;
             }
-            CanonicalStreamEvent::ResponseDone(finish) => self.response_done(finish, &mut output),
+            CanonicalStreamEvent::ResponseDone(finish) => self.response_done(finish, output),
         }
-        Ok(Bytes::from(output))
     }
 
     pub(crate) fn finish(&mut self) -> Result<Bytes, StreamError> {
@@ -181,6 +241,9 @@ impl StreamRenderer {
     fn ensure_started(&mut self, output: &mut Vec<u8>) {
         if self.started {
             return;
+        }
+        if self.response_id.is_empty() {
+            self.response_id = crate::protocol::new_response_id();
         }
         self.started = true;
         match self.protocol {
@@ -522,8 +585,14 @@ impl StreamRenderer {
         }
     }
 
-    fn reasoning_summary_delta(&self, index: u32, part: u32, text: &str, output: &mut Vec<u8>) {
+    fn reasoning_summary_delta(&mut self, index: u32, part: u32, text: &str, output: &mut Vec<u8>) {
         if self.protocol == ProtocolKind::OpenAiResponses {
+            self.reasoning_summaries
+                .entry(index)
+                .or_default()
+                .entry(part)
+                .or_default()
+                .push_str(text);
             let wire_index = self.wire_index(index);
             named_event(
                 output,
@@ -533,6 +602,8 @@ impl StreamRenderer {
                     "summary_index":part,"delta":text
                 }),
             );
+        } else {
+            self.reasoning_delta(index, text, output);
         }
     }
 
@@ -544,7 +615,7 @@ impl StreamRenderer {
         output: &mut Vec<u8>,
     ) {
         append_artifact_delta(&mut self.block_artifacts, index, kind, data);
-        let owner = self.blocks.get(&index).map(|header| header.kind);
+        let owner = self.block_kind(index);
         let wire_index = self.wire_index(index);
         match self.protocol {
             ProtocolKind::AnthropicMessages
@@ -781,10 +852,12 @@ impl StreamRenderer {
                 ContentBlockKind::Reasoning => {
                     let mut item = json!({
                         "id":item_id,"type":"reasoning","status":"completed",
-                        "summary":if text.is_empty() { Vec::<Value>::new() } else {
-                            vec![json!({"type":"summary_text","text":text})]
-                        }
+                        "summary":self.reasoning_summaries.remove(&index).unwrap_or_default()
+                            .into_values().map(|text| json!({"type":"summary_text","text":text})).collect::<Vec<_>>()
                     });
+                    if !text.is_empty() {
+                        item["content"] = json!([{"type":"reasoning_text","text":text}]);
+                    }
                     let artifacts = self.stream_artifacts(index, ContentBlockKind::Reasoning);
                     let native = artifacts
                         .iter()
@@ -874,6 +947,7 @@ impl StreamRenderer {
             .get(&index)
             .into_iter()
             .flatten()
+            .filter(|(kind, _)| super::stream_target_supports_artifact(self.protocol, owner, kind))
             .map(|(kind, payload)| {
                 stream_artifact(kind.clone(), payload.clone(), owner, Some(&self.model))
             })
@@ -949,7 +1023,7 @@ impl StreamRenderer {
     }
 
     fn flush_previous_part_carrier(&mut self, index: u32, output: &mut Vec<u8>) {
-        let Some(owner) = self.blocks.get(&index).map(|block| block.kind) else {
+        let Some(owner) = self.block_kind(index) else {
             return;
         };
         if matches!(
@@ -1069,7 +1143,15 @@ impl StreamRenderer {
                 "error",
                 json!({"type":"error","error":{"type":error.code,"message":error.message}}),
             ),
-            ProtocolKind::OpenAiChat | ProtocolKind::GeminiNative => data_event(output, payload),
+            ProtocolKind::OpenAiChat => data_event(output, payload),
+            ProtocolKind::GeminiNative => data_event(
+                output,
+                json!({"error":{
+                    "code":error.details.as_ref().and_then(|v| v.get("http_code")).and_then(Value::as_u64).unwrap_or(500),
+                    "status":error.provider_code.as_ref().unwrap_or(&error.code),
+                    "message":error.message
+                }}),
+            ),
         }
     }
 
@@ -1078,7 +1160,20 @@ impl StreamRenderer {
             return;
         }
         self.ensure_started(output);
-        if self.failed || finish.reason == FinishReason::Error {
+        if finish.reason == FinishReason::Error && !self.failed {
+            self.render_error(
+                &CanonicalError {
+                    code: "upstream_error".to_string(),
+                    message: "Upstream generation failed".to_string(),
+                    provider_code: finish.original_reason.clone(),
+                    details: None,
+                    retryable: false,
+                },
+                output,
+            );
+            self.failed = true;
+        }
+        if self.failed {
             self.done = true;
             return;
         }
@@ -1100,7 +1195,7 @@ impl StreamRenderer {
                     json!({
                         "id":chat_id(&self.response_id),"object":"chat.completion.chunk","model":self.model,
                         "choices":[{"index":0,"delta":{},"finish_reason":chat_finish(finish.reason)}],
-                        "usage":self.wire_usage(chat_usage(&usage))
+                        "usage":self.wire_usage(crate::protocol::adapters::encode_chat_usage(&usage))
                     }),
                 );
                 output.extend_from_slice(b"data: [DONE]\n\n");
@@ -1135,7 +1230,7 @@ impl StreamRenderer {
                 json!({
                     "modelVersion":self.model,
                     "candidates":[{"finishReason":gemini_finish(finish.reason)}],
-                    "usageMetadata":self.wire_usage(gemini_usage(&usage))
+                    "usageMetadata":self.wire_usage(crate::protocol::adapters::encode_gemini_usage(&usage))
                 }),
             ),
         }
@@ -1214,6 +1309,20 @@ fn data_event(output: &mut Vec<u8>, value: Value) {
     output.extend_from_slice(b"\n\n");
 }
 
+fn block_event_index(event: &CanonicalStreamEvent) -> Option<u32> {
+    match event {
+        CanonicalStreamEvent::BlockStart { index, .. }
+        | CanonicalStreamEvent::TextDelta { index, .. }
+        | CanonicalStreamEvent::ReasoningDelta { index, .. }
+        | CanonicalStreamEvent::ReasoningSummaryDelta { index, .. }
+        | CanonicalStreamEvent::RefusalDelta { index, .. }
+        | CanonicalStreamEvent::ToolArgumentsDelta { index, .. }
+        | CanonicalStreamEvent::ArtifactDelta { index, .. }
+        | CanonicalStreamEvent::BlockDone { index, .. } => Some(*index),
+        _ => None,
+    }
+}
+
 fn usage_value(value: &UsageValue) -> u64 {
     value.value.unwrap_or(0)
 }
@@ -1276,19 +1385,6 @@ fn anthropic_delta_usage(usage: &Usage) -> Value {
     Value::Object(value)
 }
 
-fn chat_usage(usage: &Usage) -> Value {
-    json!({
-        "prompt_tokens":usage_value(&usage.input_tokens),
-        "completion_tokens":usage_value(&usage.output_tokens),
-        "total_tokens":usage_value(&usage.total_tokens),
-        "prompt_tokens_details":{
-            "cached_tokens":usage.cache_read_tokens.value,
-            "cache_write_tokens":usage.cache_write_tokens.value.or(usage.cache_creation_tokens.value)
-        },
-        "completion_tokens_details":{"reasoning_tokens":usage.reasoning_tokens.value}
-    })
-}
-
 fn responses_usage(usage: &Usage) -> Value {
     json!({
         "input_tokens":usage_value(&usage.input_tokens),
@@ -1299,16 +1395,6 @@ fn responses_usage(usage: &Usage) -> Value {
             "cache_write_tokens":usage_value(&usage.cache_write_tokens)
         },
         "output_tokens_details":{"reasoning_tokens":usage_value(&usage.reasoning_tokens)}
-    })
-}
-
-fn gemini_usage(usage: &Usage) -> Value {
-    json!({
-        "promptTokenCount":usage_value(&usage.input_tokens),
-        "candidatesTokenCount":usage_value(&usage.non_reasoning_output()),
-        "totalTokenCount":usage_value(&usage.total_tokens),
-        "cachedContentTokenCount":usage.cache_read_tokens.value,
-        "thoughtsTokenCount":usage.reasoning_tokens.value
     })
 }
 

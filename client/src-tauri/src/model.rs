@@ -118,6 +118,15 @@ pub(crate) struct LanShareMember {
     pub(crate) weekly_token_limit: u64,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DevRequestRoute {
+    #[default]
+    Auto,
+    PlatformOnly,
+    LocalOnly,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ClientConfig {
     #[serde(default)]
@@ -160,6 +169,9 @@ pub(crate) struct ClientConfig {
     pub(crate) registry_version: i64,
     #[serde(default = "crate::default_development_endpoint")]
     pub(crate) development_endpoint: String,
+    #[cfg_attr(debug_assertions, serde(default))]
+    #[cfg_attr(not(debug_assertions), serde(skip))]
+    pub(crate) development_request_route: DevRequestRoute,
     #[serde(default = "crate::default_allow_model_equivalence")]
     pub(crate) allow_model_equivalence: bool,
     #[serde(default)]
@@ -287,6 +299,10 @@ impl SupplierConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct SubscriptionAdapterConfig {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) antigravity_agy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agy_forward_system: Option<bool>,
     #[serde(default)]
     pub(crate) claude_fast_enabled: bool,
     #[serde(default = "crate::default_subscription_platform")]
@@ -624,6 +640,13 @@ pub(crate) struct ChannelConfigV2 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SubscriptionConfigV2 {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) antigravity_agy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agy_forward_system: Option<bool>,
+    #[cfg(debug_assertions)]
+    #[serde(default, skip_serializing)]
+    dev_agy_forward_system: Option<bool>,
     #[serde(default)]
     pub(crate) claude_fast_enabled: bool,
     pub(crate) platform: String,
@@ -645,6 +668,18 @@ pub(crate) struct SubscriptionConfigV2 {
 impl ChannelConfig {
     pub(crate) fn source_driver(&self) -> crate::source_driver::SourceDriverId {
         self.v2.source_driver
+    }
+
+    pub(crate) fn upgrade_antigravity_transport(&mut self) {
+        if self.source_driver() == crate::source_driver::SourceDriverId::GeminiSubscription
+            && !self.subscription.antigravity_agy
+        {
+            self.subscription.platform = "antigravity".into();
+            self.subscription.antigravity_agy = true;
+            // Checks made over the old HTTP transport do not verify the ACP session.
+            self.capability_profiles.clear();
+            self.detection_checks.clear();
+        }
     }
 
     pub(crate) fn max_concurrency(&self) -> u32 {
@@ -975,6 +1010,10 @@ fn observed_default_model(configured: &str, models: &[String]) -> String {
 impl From<SubscriptionAdapterConfig> for SubscriptionConfigV2 {
     fn from(value: SubscriptionAdapterConfig) -> Self {
         Self {
+            antigravity_agy: value.antigravity_agy,
+            agy_forward_system: value.agy_forward_system,
+            #[cfg(debug_assertions)]
+            dev_agy_forward_system: None,
             claude_fast_enabled: value.claude_fast_enabled,
             platform: value.platform,
             account_label: value.account_label,
@@ -994,7 +1033,16 @@ impl From<SubscriptionAdapterConfig> for SubscriptionConfigV2 {
 
 impl From<SubscriptionConfigV2> for SubscriptionAdapterConfig {
     fn from(value: SubscriptionConfigV2) -> Self {
+        let agy_forward_system = value.agy_forward_system;
+        #[cfg(debug_assertions)]
+        let agy_forward_system = agy_forward_system.or_else(|| {
+            value
+                .dev_agy_forward_system
+                .filter(|_| crate::config::dev_request_route_available())
+        });
         Self {
+            antigravity_agy: value.antigravity_agy,
+            agy_forward_system,
             claude_fast_enabled: value.claude_fast_enabled,
             platform: value.platform,
             account_label: value.account_label,
@@ -1046,6 +1094,7 @@ impl<'de> Deserialize<'de> for ChannelConfig {
         D: serde::Deserializer<'de>,
     {
         let mut channel = ChannelConfig::from(ChannelConfigV2::deserialize(deserializer)?);
+        channel.upgrade_antigravity_transport();
         crate::coding_gateway::upgrade_legacy_zen_surfaces(&mut channel);
         crate::coding_gateway::upgrade_legacy_go_surfaces(&mut channel);
         crate::channel_surface::repair_channel_surface_contract(&mut channel);
@@ -1409,6 +1458,8 @@ pub(crate) struct SurfaceProbeResult {
 pub(crate) struct ChannelDetectionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) availability: Option<crate::supplier::availability::Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) suggested_test_model: Option<String>,
     pub(crate) models: ModelSnapshot,
     pub(crate) surface_results: Vec<SurfaceProbeResult>,
     pub(crate) model_capability_evidence: Vec<ChannelCapabilityProfile>,

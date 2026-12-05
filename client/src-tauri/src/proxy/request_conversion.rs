@@ -80,6 +80,39 @@ fn upstream_request_for_api_format_with_capability_profile(
             .to_string()
         ));
     }
+    // A count can wrap an entire conversation. Unpack a continuation using the normal
+    // Gemini history converter, but always keep the caller's count action and envelope.
+    if inbound == target
+        && target == crate::protocol::kind::ProtocolKind::GeminiNative
+        && special_operation_for_path(path) == Some("count_tokens")
+        && crate::protocol::continuation::raw_contains_carrier(body)
+    {
+        let count: serde_json::Value = serde_json::from_str(body)?;
+        let field = ["generateContentRequest", "generate_content_request"]
+            .into_iter()
+            .find(|key| count.get(*key).is_some());
+        let history = field.map_or(&count, |key| &count[key]);
+        let generation_path = target.path(upstream_model, false);
+        let mut conversion = upstream_request_for_api_format_with_capability_profile(
+            api_format,
+            &generation_path,
+            &serde_json::to_string(history)?,
+            upstream_model,
+            target_profile,
+        )?;
+        if let Some(key) = field {
+            let model = format!("models/{}", upstream_model.trim_start_matches("models/"));
+            let nested = rewrite_supplier_body_model(&conversion.body, &model);
+            conversion.body =
+                crate::supplier::rewrite_top_level_json_field(body, key, &nested, false)?;
+        }
+        conversion.path = supplier_upstream_path_for_format(
+            api_format,
+            crate::surface::provider_relative_path(path),
+            upstream_model,
+        );
+        return Ok(conversion);
+    }
     let stream_requested = crate::supplier::top_level_json_bool(body.as_bytes(), "stream")
         .unwrap_or_else(|| path.contains(":streamGenerateContent"));
     if inbound == target && !crate::protocol::continuation::raw_contains_carrier(body) {
@@ -124,7 +157,7 @@ fn upstream_request_for_api_format_with_capability_profile(
             rewrite_supplier_body_model(&serde_json::to_string(&value)?, upstream_model)
         };
         if target == crate::protocol::kind::ProtocolKind::GeminiNative
-            && path.ends_with(":countTokens")
+            && special_operation_for_path(path) == Some("count_tokens")
         {
             // The count endpoint can embed a full generation request. Its model
             // must follow the selected wire model too; preserve all other bytes,
@@ -203,6 +236,7 @@ fn upstream_request_for_api_format_with_capability_profile(
                         | "artifact_required_missing"
                         | "required_artifact_incompatible"
                         | "conversation_state_incompatible"
+                        | "provider_extension_not_portable"
                 )
             })
         });
@@ -220,18 +254,40 @@ fn upstream_request_for_api_format_with_capability_profile(
             } else {
                 "capability_mismatch"
             };
-            return anyhow!(serde_json::json!({
-                "error": format!("{}: {error}", error.code()),
-                "error_kind": error_kind,
-                "issue_code": issue.code.clone(),
-                "feature": feature,
-                "protocol": inbound.as_str(),
-                "target_protocol": target.as_str(),
-                "model": requested_model,
-                "safe_to_retry_other_channel": true
-            })
-            .to_string());
+            return anyhow!(
+                serde_json::json!({
+                    "error": format!("{}: {error}", error.code()),
+                    "error_kind": error_kind,
+                    "issue_code": issue.code.clone(),
+                    "feature": feature,
+                    "protocol": inbound.as_str(),
+                    "target_protocol": target.as_str(),
+                    "model": requested_model,
+                    "safe_to_retry_other_channel": true
+                })
+                .to_string()
+            );
         }
+        if matches!(
+            error.code(),
+            "provider_file_incompatible" | "remote_url_not_gemini_file"
+        ) {
+            return anyhow!(
+                serde_json::json!({
+                    "error": error.to_string(), "error_kind": "capability_mismatch",
+                    "issue_code": error.code(), "feature": "file_input",
+                    "protocol": inbound.as_str(), "target_protocol": target.as_str(),
+                    "model": requested_model, "safe_to_retry_other_channel": true
+                })
+                .to_string()
+            );
+        }
+        // Codes are static adapter identifiers. Preserve the failure category
+        // in local diagnostics without logging instructions or tool arguments.
+        log::warn!(
+            "[const-api][protocol] request_conversion_failed code={} source={} target={}",
+            error.code(), inbound.as_str(), target.as_str()
+        );
         anyhow!("{}: {error}", error.code())
     })?;
     debug_assert!(conversion.plan.is_executable());
@@ -679,29 +735,23 @@ pub(crate) fn improvement_faults_from_conversion_plan(
     target_protocol: &str,
     model: &str,
 ) -> Vec<crate::supplier::ImprovementFault> {
-    // Only presentation is aggregated. Keep every structured issue, its exact
-    // path, and the executable conversion plan unchanged.
-    for group in
-        conversion_warning_log_groups(&plan.report().issues, |level| log::log_enabled!(level))
-    {
-        log::log!(
-            group.level,
-            "[const-api][protocol] conversion warning code={} source={} target={} model={} path={} occurrences={} sample_path={} summary={}",
-            group.issue.code, source_protocol, target_protocol, model, group.path, group.count,
-            group.issue.path, group.issue.summary,
-        );
-    }
-    plan.report()
-        .issues
-        .iter()
-        .filter(|issue| issue.severity == crate::protocol::conversion::IssueSeverity::Warning)
-        .map(|issue| {
+    // Keep every executable action in the plan. The server accepts only the
+    // first 20 diagnostic items, so repeated fields share a single report.
+    conversion_warning_groups(&plan.report().issues).into_iter()
+        .map(|group| {
+            let issue = group.issue;
+            log::log!(
+                group.level,
+                "[const-api][protocol] conversion warning code={} source={} target={} model={} path={} occurrences={} sample_path={} summary={}",
+                issue.code, source_protocol, target_protocol, model, group.path, group.count,
+                issue.path, issue.summary,
+            );
             crate::supplier::ImprovementFault::conversion_warning(
                 &issue.code,
                 source_protocol,
                 target_protocol,
                 model,
-                &issue.path,
+                if group.count > 1 { &group.path } else { &issue.path },
                 &issue.summary,
             )
         })
@@ -730,10 +780,7 @@ fn conversion_warning_log_level(
     }
 }
 
-fn conversion_warning_log_groups(
-    issues: &[crate::protocol::conversion::ConversionIssue],
-    enabled: impl Fn(log::Level) -> bool,
-) -> Vec<ConversionWarningLogGroup<'_>> {
+fn conversion_warning_groups(issues: &[crate::protocol::conversion::ConversionIssue]) -> Vec<ConversionWarningLogGroup<'_>> {
     let mut groups: Vec<ConversionWarningLogGroup<'_>> = Vec::new();
     let mut indices: HashMap<
         (
@@ -749,9 +796,6 @@ fn conversion_warning_log_groups(
         .filter(|issue| issue.severity == crate::protocol::conversion::IssueSeverity::Warning)
     {
         let level = conversion_warning_log_level(issue);
-        if !enabled(level) {
-            continue;
-        }
         let path = conversion_log_field_pattern(&issue.path);
         let key = (issue.code.as_str(), path.clone(), issue.feature, level);
         if let Some(&index) = indices.get(&key) {
@@ -797,6 +841,26 @@ mod conversion_advisory_log_tests {
     use crate::protocol::conversion::{ConversionIssue, IssueAction, IssueSeverity};
 
     #[test]
+    fn repeated_tool_cache_controls_send_one_diagnostic_and_keep_all_functions() {
+        let tools: Vec<_> = (0..48).map(|n| serde_json::json!({
+            "name":format!("tool_{n}"), "input_schema":{"type":"object","properties":{}},
+            "cache_control":{"type":"ephemeral"}
+        })).collect();
+        let body = serde_json::json!({"model":"model", "max_tokens":64, "tools":tools,
+            "messages":[{"role":"user","content":"hello"}]});
+        let converted = upstream_request_for_api_format_with_profiles_report(
+            "openai_chat", "/v1/messages", &body.to_string(), "model", &[]
+        ).unwrap();
+        let output: serde_json::Value = serde_json::from_str(&converted.body).unwrap();
+        assert_eq!(output["tools"].as_array().unwrap().len(), 48);
+        let faults = serde_json::to_value(converted.faults).unwrap();
+        let paths: Vec<_> = faults.as_array().unwrap().iter()
+            .filter_map(|fault| fault["field_path"].as_str())
+            .filter(|path| path.ends_with(".cache_policy")).collect();
+        assert_eq!(paths, ["tools[*].cache_policy"]);
+    }
+
+    #[test]
     fn long_history_logs_are_bounded_and_keep_unknown_warnings() {
         let mut issues: Vec<_> = (0..2000)
             .map(|index| ConversionIssue {
@@ -810,7 +874,7 @@ mod conversion_advisory_log_tests {
             })
             .collect();
         let original = issues.clone();
-        let groups = conversion_warning_log_groups(&issues, |level| level <= log::Level::Info);
+        let groups = conversion_warning_groups(&issues);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].count, 2000);
         assert_eq!(groups[0].level, log::Level::Warn);
@@ -825,14 +889,11 @@ mod conversion_advisory_log_tests {
         issues[0].code = "future_warning_kind".into();
         assert_eq!(conversion_warning_log_level(&issues[0]), log::Level::Warn);
         issues[0].code = "provider_extension_omitted".into();
-        assert!(
-            conversion_warning_log_groups(&issues[..1], |level| level <= log::Level::Info)
-                .is_empty()
-        );
+        assert_eq!(conversion_warning_groups(&issues[..1])[0].level, log::Level::Debug);
     }
 
     #[test]
-    fn conversion_logs_group_array_indices_without_changing_structured_faults() {
+    fn conversion_warnings_group_array_indices_without_changing_the_plan() {
         let issue = |code: &str, path: &str| ConversionIssue {
             code: code.into(),
             path: path.into(),
@@ -849,7 +910,7 @@ mod conversion_advisory_log_tests {
             issue("reasoning_history_omitted", "$.messages[43].reasoning"),
         ];
         let original = issues.clone();
-        let groups = conversion_warning_log_groups(&issues, |_| true);
+        let groups = conversion_warning_groups(&issues);
         assert_eq!(groups.len(), 3);
         assert_eq!(groups[0].path, "$.messages[*].traceId");
         assert_eq!(groups[0].issue.path, "$.messages[1].traceId");

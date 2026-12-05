@@ -1377,6 +1377,85 @@
     }
 
     #[test]
+    fn antigravity_hydrogen_accepts_workbuddy_tool_schemas() {
+        use serde_json::json;
+        let model = "gemini-4-hydrogen";
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "$schema": {"type": "string"},
+                "options": {"type":"object", "default":{"$schema":"application data","exclusiveMinimum":7}},
+                "count": {"type":"integer","exclusiveMinimum":0,"exclusiveMaximum":6.5},
+                "exposure": {"type":"number","exclusiveMinimum":0.5,"exclusiveMaximum":1},
+                "layers": {"type": "array", "items": {"anyOf": [
+                    {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string"},
+                    {"type": "integer", "minimum": 1}
+                ]}}
+            },
+            "required": ["$schema", "layers"]
+        });
+        let tools = ["list_media", "generate_image"].map(|name| json!({
+            "type":"function","function":{"name":name,"parameters":schema}
+        }));
+        for stream in [false, true] {
+            let body = json!({
+                "model": model, "stream": stream, "messages": [{"role":"user","content":"Make a picture"}],
+                "tools": tools
+            }).to_string();
+            let (_, native, _, _) = upstream_request_for_api_format(
+                "gemini_native", "/v1/chat/completions", &body, model,
+            ).unwrap();
+            let public: serde_json::Value = serde_json::from_str(&native).unwrap();
+            assert_eq!(public["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["$schema"], schema["$schema"]);
+            assert_eq!(public["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"]["count"], schema["properties"]["count"]);
+            let prepared = crate::antigravity_models::prepare_subscription_request(
+                &json!({}), model, &body, &native,
+            ).unwrap();
+            let wrapped = gemini_native_body_to_antigravity_body(
+                &prepared.native_body, &prepared.upstream_model, "test-project",
+            ).unwrap();
+            let wire: serde_json::Value = serde_json::from_str(&wrapped).unwrap();
+            let declarations = wire["request"]["tools"][0]["functionDeclarations"].as_array().unwrap();
+            assert_eq!(declarations.len(), 2);
+            for declaration in declarations {
+                let parameters = &declaration["parameters"];
+                assert!(parameters.get("$schema").is_none());
+                assert_eq!(parameters["properties"]["$schema"], json!({"type":"string"}));
+                assert_eq!(parameters["properties"]["options"], schema["properties"]["options"]);
+                let count = &parameters["properties"]["count"];
+                assert!(count.get("exclusiveMinimum").is_none() && count.get("exclusiveMaximum").is_none());
+                assert_eq!((count["minimum"].as_f64(), count["maximum"].as_f64()), (Some(1.0), Some(6.0)));
+                let exposure = &parameters["properties"]["exposure"];
+                assert_eq!(exposure["minimum"].as_f64(), Some(0.5_f64.next_up()));
+                assert_eq!(exposure["maximum"].as_f64(), Some(1.0_f64.next_down()));
+                assert_eq!(parameters["required"], schema["required"]);
+                assert_eq!(parameters["properties"]["layers"]["items"]["anyOf"],
+                    json!([{"type":"string"}, {"type":"integer","minimum":1}]));
+            }
+        }
+        let native = json!({
+            "tools":[{"function_declarations":[{"name":"image","parameters_json_schema":schema},
+                {"name":"read","parameters":{"type":"OBJECT","properties":{
+                    "$schema":{"type":"STRING"},
+                    "x-mcp-header":{"type":"STRING","$comment":"annotation","x-mcp-header":"X-Fixture"},
+                    "$comment":{"type":"OBJECT","default":{"x-mcp-header":"literal","$comment":"literal"}}
+                },"required":["x-mcp-header","$comment"]}}]}],
+            "contents":[{"role":"model","parts":[{"functionCall":{"name":"image","args":{
+                "$schema":"user data","x-mcp-header":"argument","$comment":"argument"
+            }}}]}]
+        });
+        let wrapped = gemini_native_body_to_antigravity_body(&native.to_string(), model, "test-project").unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&wrapped).unwrap();
+        assert!(wire.pointer("/request/tools/0/function_declarations/0/parameters/$schema").is_none());
+        assert_eq!(wire["request"]["tools"][0]["function_declarations"][0]["parameters"]["required"], schema["required"]);
+        let mut expected = native["tools"][0]["function_declarations"][1].clone();
+        expected["parameters"]["properties"]["x-mcp-header"] = json!({"type":"STRING"});
+        assert_eq!(wire["request"]["tools"][0]["function_declarations"][1], expected);
+        assert_eq!(wire["request"]["contents"], native["contents"]);
+    }
+
+    #[test]
     fn antigravity_envelope_preserves_native_body() {
         let body = serde_json::json!({
             "contents": [{"parts": [{"text": "hi", "futurePart": {"kept": true}}]}],

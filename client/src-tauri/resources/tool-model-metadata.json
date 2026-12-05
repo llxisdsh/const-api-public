@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "source_revision": "dccecb97aed70c35be758e69fdebbbfdf9fb6e4d",
-  "compatibility_version_id": "compat-v33-2026-11-20",
+  "source_revision": "8a9378c2b6d927d3133fcdc716939b4ee6cddd07",
+  "compatibility_version_id": "compat-v34-2026-12-05",
   "compatibility_groups": [
     {
       "id": "apex",
@@ -44,7 +44,6 @@
         "claude-sonnet-5-5",
         "muse-wonder-full-1.0",
         "gemini-4-neon",
-        "gemini-4-argon",
         "gpt-6-sol",
         "gpt-5.6-sol",
         "grok-4.7",
@@ -55,14 +54,15 @@
         "anthropic/claude-sonnet-5.5",
         "muse-wonder-full",
         "gemini/gemini-4-neon",
-        "gemini/gemini-4-argon",
         "openai/gpt-6-sol",
         "openai/gpt-5.6-sol",
         "xai/grok-4.7",
         "x-ai/grok-4.7",
         "meta/muse-wonder-1.0",
         "meta/muse-wonder",
-        "muse-wonder"
+        "muse-wonder",
+        "gemini-4-argon",
+        "gemini/gemini-4-argon"
       ]
     },
     {
@@ -76,6 +76,9 @@
       "models": [
         "gpt-6.1-terra",
         "kimi-k3.1-pro",
+        "minimax-m4",
+        "qwen4-max",
+        "glm-5.4",
         "kimi-k3",
         "gpt-5.6-terra",
         "muse-spark-1.3",
@@ -84,6 +87,9 @@
       ],
       "match_models": [
         "moonshot/kimi-k3.1-pro",
+        "minimax/minimax-m4",
+        "dashscope/qwen4-max",
+        "z-ai/glm-5.4",
         "moonshotai/kimi-k3",
         "k3",
         "openai/gpt-5.6-terra",
@@ -105,7 +111,8 @@
         "claude-haiku-5-5",
         "gpt-6-luna",
         "gpt-5.6-luna",
-        "gpt-5.4"
+        "gpt-5.4",
+        "minimax-m3.1-flash"
       ],
       "match_models": [
         "deepseek/deepseek-v4.1-flash",
@@ -119,6 +126,7 @@
         "openai/gpt-6-luna",
         "openai/gpt-5.6-luna",
         "openai/gpt-5.4",
+        "minimax/MiniMax-M3.1-Flash",
         "codex-auto-review"
       ]
     },
@@ -199,23 +207,23 @@
         "t7"
       ],
       "models": [
-        "gemini-2.5-pro",
         "gemini-3.5-flash-lite",
         "gemma-4-31b-it",
         "gemma-4-26b-a4b-it",
-        "gemini-2.5-flash",
         "gemini-3.1-flash-lite",
         "gemini-2.5-flash-lite"
       ],
       "match_models": [
-        "google/gemini-2.5-pro",
         "google/gemini-3.5-flash-lite",
         "google/gemma-4-31b-it",
         "gemma4:31b",
         "google/gemma-4-26b-a4b-it",
-        "google/gemini-2.5-flash",
         "google/gemini-3.1-flash-lite",
-        "google/gemini-2.5-flash-lite"
+        "google/gemini-2.5-flash-lite",
+        "gemini-2.5-pro",
+        "google/gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "google/gemini-2.5-flash"
       ]
     }
   ],
@@ -249,6 +257,21 @@
       "id": "aion-rp-llama-3.1-8b",
       "display_name": "aion-rp-llama-3.1-8b",
       "vendor": "aion-labs"
+    },
+    {
+      "id": "assemblyai-stt-3-7",
+      "display_name": "assemblyai-stt-3-7",
+      "vendor": "assemblyai"
+    },
+    {
+      "id": "assemblyai-stt-3-7-realtime",
+      "display_name": "assemblyai-stt-3-7-realtime",
+      "vendor": "assemblyai"
+    },
+    {
+      "id": "assemblyai-stt-3-7-realtime-agent",
+      "display_name": "assemblyai-stt-3-7-realtime-agent",
+      "vendor": "assemblyai"
     },
     {
       "id": "babbage-002",
@@ -726,6 +749,31 @@
       "vendor": "bytedance"
     },
     {
+      "id": "doubao-seedream-4-0-20260415",
+      "display_name": "doubao-seedream-4-0-20260415",
+      "vendor": "bytedance"
+    },
+    {
+      "id": "doubao-seedream-4-0-260415",
+      "display_name": "doubao-seedream-4-0-260415",
+      "vendor": "bytedance"
+    },
+    {
+      "id": "doubao-seedream-5-0-flash-260915",
+      "display_name": "doubao-seedream-5-0-flash-260915",
+      "vendor": "bytedance"
+    },
+    {
+      "id": "doubao-seedream-5-0-pro-260628",
+      "display_name": "doubao-seedream-5-0-pro-260628",
+      "vendor": "bytedance"
+    },
+    {
+      "id": "doubao-seedream-5-5-261028",
+      "display_name": "doubao-seedream-5-5-261028",
+      "vendor": "bytedance"
+    },
+    {
       "id": "eleven_flash_v2",
       "display_name": "eleven_flash_v2",
       "vendor": "elevenlabs"
@@ -1101,6 +1149,16 @@
       "vendor": "google"
     },
     {
+      "id": "gemini-4-live",
+      "display_name": "gemini-4-live",
+      "vendor": "google"
+    },
+    {
+      "id": "gemini-4-live-translate",
+      "display_name": "gemini-4-live-translate",
+      "vendor": "google"
+    },
+    {
       "id": "gemini-4-neon",
       "display_name": "gemini-4-neon",
       "vendor": "google"
@@ -1313,6 +1371,11 @@
     {
       "id": "glm-5.3-prime",
       "display_name": "glm-5.3-prime",
+      "vendor": "zai"
+    },
+    {
+      "id": "glm-5.4",
+      "display_name": "GLM-5.4",
       "vendor": "zai"
     },
     {
@@ -1721,6 +1784,11 @@
       "vendor": "openai"
     },
     {
+      "id": "gpt-6-astra-healthcare",
+      "display_name": "gpt-6-astra-healthcare",
+      "vendor": "openai"
+    },
+    {
       "id": "gpt-6-astra-law",
       "display_name": "gpt-6-astra-law",
       "vendor": "openai"
@@ -1766,6 +1834,11 @@
       "vendor": "openai"
     },
     {
+      "id": "gpt-6.1-sol-healthcare",
+      "display_name": "gpt-6.1-sol-healthcare",
+      "vendor": "openai"
+    },
+    {
       "id": "gpt-6.1-sol-pro",
       "display_name": "gpt-6.1-sol-pro",
       "vendor": "openai"
@@ -1781,6 +1854,11 @@
       "vendor": "openai"
     },
     {
+      "id": "gpt-6.2-astra-healthcare",
+      "display_name": "gpt-6.2-astra-healthcare",
+      "vendor": "openai"
+    },
+    {
       "id": "gpt-6.2-astra-law",
       "display_name": "gpt-6.2-astra-law",
       "vendor": "openai"
@@ -1788,6 +1866,11 @@
     {
       "id": "gpt-6.2-sol",
       "display_name": "gpt-6.2-sol",
+      "vendor": "openai"
+    },
+    {
+      "id": "gpt-6.2-sol-healthcare",
+      "display_name": "gpt-6.2-sol-healthcare",
       "vendor": "openai"
     },
     {
@@ -2191,8 +2274,18 @@
       "vendor": "xai"
     },
     {
+      "id": "grok-4.6-latest",
+      "display_name": "grok-4.6-latest",
+      "vendor": "xai"
+    },
+    {
       "id": "grok-4.7",
       "display_name": "grok-4.7",
+      "vendor": "xai"
+    },
+    {
+      "id": "grok-4.7-latest",
+      "display_name": "grok-4.7-latest",
       "vendor": "xai"
     },
     {
@@ -2416,6 +2509,16 @@
       "vendor": "ai21"
     },
     {
+      "id": "jina-clip-v2",
+      "display_name": "jina-clip-v2",
+      "vendor": "jina"
+    },
+    {
+      "id": "jina-embeddings-v3",
+      "display_name": "jina-embeddings-v3",
+      "vendor": "jina"
+    },
+    {
       "id": "jina-embeddings-v5-omni-nano",
       "display_name": "jina-embeddings-v5-omni-nano",
       "vendor": "jina"
@@ -2443,6 +2546,11 @@
     {
       "id": "jina-reranker-v2-base-multilingual",
       "display_name": "jina-reranker-v2-base-multilingual",
+      "vendor": "jina"
+    },
+    {
+      "id": "jina-reranker-v3",
+      "display_name": "jina-reranker-v3",
       "vendor": "jina"
     },
     {
@@ -2661,6 +2769,26 @@
       "vendor": "minimax"
     },
     {
+      "id": "minimax-h3-highspeed",
+      "display_name": "MiniMax H3 Highspeed",
+      "vendor": "minimax"
+    },
+    {
+      "id": "minimax-h3-image",
+      "display_name": "minimax-h3-image",
+      "vendor": "minimax"
+    },
+    {
+      "id": "minimax-h3-image-highspeed",
+      "display_name": "minimax-h3-image-highspeed",
+      "vendor": "minimax"
+    },
+    {
+      "id": "minimax-h3-lite",
+      "display_name": "MiniMax H3 Lite",
+      "vendor": "minimax"
+    },
+    {
       "id": "minimax-h3-max",
       "display_name": "minimax-h3-max",
       "vendor": "minimax"
@@ -2723,6 +2851,11 @@
     {
       "id": "minimax-m3.1-flash",
       "display_name": "minimax-m3.1-flash",
+      "vendor": "minimax"
+    },
+    {
+      "id": "minimax-m4",
+      "display_name": "MiniMax M4",
       "vendor": "minimax"
     },
     {
@@ -3024,6 +3157,11 @@
       "id": "muse-wonder-full-1.0",
       "display_name": "Muse Wonder Full",
       "vendor": "meta"
+    },
+    {
+      "id": "music-3.0",
+      "display_name": "MiniMax Music 3.0",
+      "vendor": "minimax"
     },
     {
       "id": "mythomax-l2-13b",
@@ -3651,6 +3789,11 @@
       "vendor": "qwen"
     },
     {
+      "id": "qwen4-35b-a3b",
+      "display_name": "Qwen4-35B-A3B",
+      "vendor": "qwen"
+    },
+    {
       "id": "qwen4-max",
       "display_name": "qwen4-max",
       "vendor": "qwen"
@@ -3771,6 +3914,16 @@
       "vendor": "elevenlabs"
     },
     {
+      "id": "scribe_v2_realtime",
+      "display_name": "scribe_v2_realtime",
+      "vendor": "elevenlabs"
+    },
+    {
+      "id": "scribe_v3_live",
+      "display_name": "scribe_v3_live",
+      "vendor": "elevenlabs"
+    },
+    {
       "id": "sd3",
       "display_name": "sd3",
       "vendor": "stability"
@@ -3844,6 +3997,21 @@
       "id": "seed-2.0-mini",
       "display_name": "seed-2.0-mini",
       "vendor": "bytedance-seed"
+    },
+    {
+      "id": "seedream-4-0-250828",
+      "display_name": "seedream-4-0-250828",
+      "vendor": "bytedance"
+    },
+    {
+      "id": "seedream-4-5-251128",
+      "display_name": "seedream-4-5-251128",
+      "vendor": "bytedance"
+    },
+    {
+      "id": "seedream-5-0-lite-260128",
+      "display_name": "seedream-5-0-lite-260128",
+      "vendor": "bytedance"
     },
     {
       "id": "sketch",
@@ -3943,6 +4111,16 @@
     {
       "id": "speech-2.6-turbo",
       "display_name": "speech-2.6-turbo",
+      "vendor": "minimax"
+    },
+    {
+      "id": "speech-2.8-hd",
+      "display_name": "MiniMax Speech 2.8 HD",
+      "vendor": "minimax"
+    },
+    {
+      "id": "speech-2.8-turbo",
+      "display_name": "MiniMax Speech 2.8 Turbo",
       "vendor": "minimax"
     },
     {
@@ -4084,6 +4262,21 @@
       "id": "ui-tars-1.5-7b",
       "display_name": "ui-tars-1.5-7b",
       "vendor": "bytedance"
+    },
+    {
+      "id": "universal-2",
+      "display_name": "universal-2",
+      "vendor": "assemblyai"
+    },
+    {
+      "id": "universal-3-5-pro",
+      "display_name": "universal-3-5-pro",
+      "vendor": "assemblyai"
+    },
+    {
+      "id": "universal-3-6-pro",
+      "display_name": "universal-3-6-pro",
+      "vendor": "assemblyai"
     },
     {
       "id": "unslopnemo-12b",
@@ -4503,7 +4696,7 @@
     "chat-latest": {
       "display_name": "chat-latest",
       "context_tokens": 400000,
-      "input_tokens": 400000,
+      "input_tokens": 272000,
       "output_tokens": 128000,
       "input_modalities": [
         "image",
@@ -4789,6 +4982,11 @@
         "text"
       ],
       "reasoning": true,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
       "tool_call": true,
       "source_key": "provider-registry/claude/claude-opus-4-5-20251101"
     },
@@ -5382,6 +5580,7 @@
       "output_modalities": [
         "text"
       ],
+      "reasoning": true,
       "source_key": "gemini/deep-research-max-preview-04-2026"
     },
     "deep-research-preview-04-2026": {
@@ -5396,6 +5595,7 @@
       "output_modalities": [
         "text"
       ],
+      "reasoning": true,
       "source_key": "gemini/deep-research-preview-04-2026"
     },
     "deep-research-pro-preview-12-2025": {
@@ -5902,6 +6102,61 @@
       ],
       "source_key": "volcengine/doubao-seedance-2-5-260628"
     },
+    "doubao-seedream-4-0-20260415": {
+      "display_name": "doubao-seedream-4-0-20260415",
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "source_key": "volcengine/doubao-seedream-4-0-20260415"
+    },
+    "doubao-seedream-4-0-260415": {
+      "display_name": "doubao-seedream-4-0-260415",
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "source_key": "volcengine/doubao-seedream-4-0-260415"
+    },
+    "doubao-seedream-5-0-flash-260915": {
+      "display_name": "doubao-seedream-5-0-flash-260915",
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "source_key": "volcengine/doubao-seedream-5-0-flash-260915"
+    },
+    "doubao-seedream-5-0-pro-260628": {
+      "display_name": "doubao-seedream-5-0-pro-260628",
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "source_key": "volcengine/doubao-seedream-5-0-pro-260628"
+    },
+    "doubao-seedream-5-5-261028": {
+      "display_name": "doubao-seedream-5-5-261028",
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "source_key": "volcengine/doubao-seedream-5-5-261028"
+    },
     "eleven_flash_v2": {
       "display_name": "eleven_flash_v2",
       "input_modalities": [
@@ -6287,6 +6542,12 @@
         "text"
       ],
       "reasoning": true,
+      "reasoning_efforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high"
+      ],
       "tool_call": true,
       "source_key": "provider-registry/aistudio/gemini-2.5-flash"
     },
@@ -6326,6 +6587,12 @@
         "text"
       ],
       "reasoning": true,
+      "reasoning_efforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high"
+      ],
       "tool_call": true,
       "source_key": "provider-registry/aistudio/gemini-2.5-flash-lite"
     },
@@ -6406,6 +6673,12 @@
         "text"
       ],
       "reasoning": true,
+      "reasoning_efforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high"
+      ],
       "tool_call": true,
       "source_key": "provider-registry/aistudio/gemini-2.5-pro"
     },
@@ -7005,8 +7278,47 @@
       "tool_call": true,
       "source_key": "provider-registry/aistudio/gemini-4-hydrogen"
     },
+    "gemini-4-live": {
+      "display_name": "gemini-4-live",
+      "context_tokens": 131072,
+      "input_tokens": 131072,
+      "output_tokens": 65536,
+      "input_modalities": [
+        "audio",
+        "image",
+        "text",
+        "video"
+      ],
+      "output_modalities": [
+        "audio",
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high"
+      ],
+      "tool_call": true,
+      "source_key": "gemini/gemini-4-live"
+    },
+    "gemini-4-live-translate": {
+      "display_name": "gemini-4-live-translate",
+      "context_tokens": 16384,
+      "input_tokens": 16384,
+      "output_tokens": 32768,
+      "input_modalities": [
+        "audio"
+      ],
+      "output_modalities": [
+        "audio",
+        "text"
+      ],
+      "source_key": "gemini/gemini-4-live-translate"
+    },
     "gemini-4-neon": {
-      "display_name": "gemini-4-neon",
+      "display_name": "Gemini 4 Neon",
       "context_tokens": 1048576,
       "max_context_tokens": 1048576,
       "input_tokens": 1048576,
@@ -7029,7 +7341,7 @@
         "xhigh"
       ],
       "tool_call": true,
-      "source_key": "gemini/gemini-4-neon"
+      "source_key": "provider-registry/copilot/gemini-4-neon"
     },
     "gemini-embedding-001": {
       "display_name": "gemini-embedding-001",
@@ -7281,6 +7593,12 @@
         "text"
       ],
       "reasoning": true,
+      "reasoning_efforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high"
+      ],
       "tool_call": true,
       "source_key": "gemini-robotics-er-2-preview"
     },
@@ -7670,6 +7988,11 @@
         "text"
       ],
       "reasoning": true,
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
       "tool_call": true,
       "source_key": "zai/glm-5.3-flash"
     },
@@ -7701,6 +8024,21 @@
       "reasoning": true,
       "tool_call": true,
       "source_key": "openrouter/z-ai/glm-5.3-prime"
+    },
+    "glm-5.4": {
+      "display_name": "GLM-5.4",
+      "context_tokens": 1000000,
+      "output_tokens": 131072,
+      "input_modalities": [
+        "image",
+        "text",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "tool_call": true
     },
     "glm-5v-turbo": {
       "display_name": "GLM-5V Turbo",
@@ -8370,9 +8708,6 @@
       ],
       "reasoning": true,
       "reasoning_efforts": [
-        "minimal",
-        "low",
-        "medium",
         "high"
       ],
       "tool_call": true,
@@ -8393,9 +8728,6 @@
       ],
       "reasoning": true,
       "reasoning_efforts": [
-        "minimal",
-        "low",
-        "medium",
         "high"
       ],
       "tool_call": true,
@@ -8632,8 +8964,6 @@
       ],
       "reasoning": true,
       "reasoning_efforts": [
-        "minimal",
-        "low",
         "medium",
         "high",
         "xhigh"
@@ -8656,8 +8986,6 @@
       ],
       "reasoning": true,
       "reasoning_efforts": [
-        "minimal",
-        "low",
         "medium",
         "high",
         "xhigh"
@@ -8666,9 +8994,10 @@
       "source_key": "gpt-5.2-pro-2025-12-11"
     },
     "gpt-5.3-codex": {
-      "display_name": "GPT-5.3 Codex",
+      "display_name": "GPT-5.3-Codex",
       "family": "gpt-codex",
       "context_tokens": 272000,
+      "max_context_tokens": 400000,
       "input_tokens": 272000,
       "output_tokens": 128000,
       "input_modalities": [
@@ -8681,14 +9010,13 @@
       ],
       "reasoning": true,
       "reasoning_efforts": [
-        "none",
         "low",
         "medium",
         "high",
         "xhigh"
       ],
       "tool_call": true,
-      "source_key": "gpt-5.3-codex"
+      "source_key": "provider-registry/copilot/gpt-5.3-codex"
     },
     "gpt-5.3-codex-spark": {
       "display_name": "GPT-5.3 Codex Spark",
@@ -8891,7 +9219,6 @@
       ],
       "reasoning": true,
       "reasoning_efforts": [
-        "low",
         "medium",
         "high",
         "xhigh"
@@ -8914,7 +9241,6 @@
       ],
       "reasoning": true,
       "reasoning_efforts": [
-        "low",
         "medium",
         "high",
         "xhigh"
@@ -8923,7 +9249,7 @@
       "source_key": "gpt-5.4-pro-2026-03-05"
     },
     "gpt-5.5": {
-      "display_name": "GPT-6 Chat Thinking",
+      "display_name": "GPT-6.2-Sol",
       "family": "gpt-5",
       "context_tokens": 272000,
       "max_context_tokens": 272000,
@@ -8943,7 +9269,8 @@
         "medium",
         "high",
         "xhigh",
-        "max"
+        "max",
+        "ultra"
       ],
       "tool_call": true,
       "source_key": "codex-client/gpt-5.5"
@@ -9235,6 +9562,30 @@
       "tool_call": true,
       "source_key": "codex-client/gpt-6-astra"
     },
+    "gpt-6-astra-healthcare": {
+      "display_name": "gpt-6-astra-healthcare",
+      "context_tokens": 922000,
+      "input_tokens": 922000,
+      "output_tokens": 128000,
+      "input_modalities": [
+        "image",
+        "pdf",
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tool_call": true,
+      "source_key": "gpt-6-astra-healthcare"
+    },
     "gpt-6-astra-law": {
       "display_name": "gpt-6-astra-law",
       "context_tokens": 922000,
@@ -9426,6 +9777,30 @@
       "tool_call": true,
       "source_key": "codex-client/gpt-6.1-sol"
     },
+    "gpt-6.1-sol-healthcare": {
+      "display_name": "gpt-6.1-sol-healthcare",
+      "context_tokens": 922000,
+      "input_tokens": 922000,
+      "output_tokens": 128000,
+      "input_modalities": [
+        "image",
+        "pdf",
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tool_call": true,
+      "source_key": "gpt-6.1-sol-healthcare"
+    },
     "gpt-6.1-sol-pro": {
       "display_name": "gpt-6.1-sol-pro",
       "context_tokens": 1050000,
@@ -9494,6 +9869,30 @@
       "tool_call": true,
       "source_key": "codex-client/gpt-6.2-astra"
     },
+    "gpt-6.2-astra-healthcare": {
+      "display_name": "gpt-6.2-astra-healthcare",
+      "context_tokens": 922000,
+      "input_tokens": 922000,
+      "output_tokens": 128000,
+      "input_modalities": [
+        "image",
+        "pdf",
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tool_call": true,
+      "source_key": "gpt-6.2-astra-healthcare"
+    },
     "gpt-6.2-astra-law": {
       "display_name": "gpt-6.2-astra-law",
       "context_tokens": 922000,
@@ -9544,6 +9943,30 @@
       ],
       "tool_call": true,
       "source_key": "codex-client/gpt-6.2-sol"
+    },
+    "gpt-6.2-sol-healthcare": {
+      "display_name": "gpt-6.2-sol-healthcare",
+      "context_tokens": 922000,
+      "input_tokens": 922000,
+      "output_tokens": 128000,
+      "input_modalities": [
+        "image",
+        "pdf",
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tool_call": true,
+      "source_key": "gpt-6.2-sol-healthcare"
     },
     "gpt-audio": {
       "display_name": "gpt-audio",
@@ -10749,7 +11172,23 @@
         "xhigh"
       ],
       "tool_call": true,
-      "source_key": "provider-registry/xai/grok-4.6"
+      "source_key": "provider-registry/copilot/grok-4.6"
+    },
+    "grok-4.6-latest": {
+      "display_name": "grok-4.6-latest",
+      "context_tokens": 500000,
+      "input_tokens": 500000,
+      "output_tokens": 500000,
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "tool_call": true,
+      "source_key": "xai/grok-4.6-latest"
     },
     "grok-4.7": {
       "display_name": "Grok 4.7",
@@ -10772,7 +11211,23 @@
         "xhigh"
       ],
       "tool_call": true,
-      "source_key": "provider-registry/xai/grok-4.7"
+      "source_key": "provider-registry/copilot/grok-4.7"
+    },
+    "grok-4.7-latest": {
+      "display_name": "grok-4.7-latest",
+      "context_tokens": 500000,
+      "input_tokens": 500000,
+      "output_tokens": 500000,
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "tool_call": true,
+      "source_key": "xai/grok-4.7-latest"
     },
     "grok-build-0.1": {
       "display_name": "Grok Build 0.1",
@@ -11144,7 +11599,8 @@
         "text"
       ],
       "output_modalities": [
-        "image"
+        "image",
+        "text"
       ],
       "source_key": "provider-registry/vertex/imagen-3.0-fast-generate-001"
     },
@@ -11154,7 +11610,8 @@
         "text"
       ],
       "output_modalities": [
-        "image"
+        "image",
+        "text"
       ],
       "source_key": "gemini/imagen-3.0-generate-001"
     },
@@ -11330,6 +11787,30 @@
       ],
       "source_key": "jamba-mini-1.7"
     },
+    "jina-clip-v2": {
+      "display_name": "jina-clip-v2",
+      "context_tokens": 8192,
+      "input_tokens": 8192,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "source_key": "jina-clip-v2"
+    },
+    "jina-embeddings-v3": {
+      "display_name": "jina-embeddings-v3",
+      "context_tokens": 8192,
+      "input_tokens": 8192,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "source_key": "jina-embeddings-v3"
+    },
     "jina-embeddings-v5-omni-nano": {
       "display_name": "jina-embeddings-v5-omni-nano",
       "context_tokens": 8192,
@@ -11402,6 +11883,18 @@
         "text"
       ],
       "source_key": "jina-reranker-v2-base-multilingual"
+    },
+    "jina-reranker-v3": {
+      "display_name": "jina-reranker-v3",
+      "context_tokens": 131072,
+      "input_tokens": 131072,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "source_key": "jina-reranker-v3"
     },
     "jina-reranker-v3.5": {
       "display_name": "jina-reranker-v3.5",
@@ -11597,7 +12090,7 @@
         "max"
       ],
       "tool_call": true,
-      "source_key": "provider-registry/kimi/kimi-k3"
+      "source_key": "provider-registry/copilot/kimi-k3"
     },
     "kimi-k3.1-pro": {
       "display_name": "Kimi K3.1 Pro",
@@ -12075,6 +12568,54 @@
       ],
       "source_key": "minimax/MiniMax-H3"
     },
+    "minimax-h3-highspeed": {
+      "display_name": "MiniMax H3 Highspeed",
+      "input_modalities": [
+        "audio",
+        "image",
+        "text",
+        "video"
+      ],
+      "output_modalities": [
+        "text",
+        "video"
+      ]
+    },
+    "minimax-h3-image": {
+      "display_name": "minimax-h3-image",
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "source_key": "minimax/MiniMax-H3-Image"
+    },
+    "minimax-h3-image-highspeed": {
+      "display_name": "minimax-h3-image-highspeed",
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "source_key": "minimax/MiniMax-H3-Image-Highspeed"
+    },
+    "minimax-h3-lite": {
+      "display_name": "MiniMax H3 Lite",
+      "input_modalities": [
+        "audio",
+        "image",
+        "text",
+        "video"
+      ],
+      "output_modalities": [
+        "text",
+        "video"
+      ]
+    },
     "minimax-h3-max": {
       "display_name": "minimax-h3-max",
       "input_modalities": [
@@ -12242,6 +12783,21 @@
       ],
       "tool_call": true,
       "source_key": "minimax/MiniMax-M3.1-Flash"
+    },
+    "minimax-m4": {
+      "display_name": "MiniMax M4",
+      "context_tokens": 1000000,
+      "output_tokens": 524288,
+      "input_modalities": [
+        "image",
+        "text",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "tool_call": true
     },
     "ministral-14b-2512": {
       "display_name": "ministral-14b-2512",
@@ -13284,6 +13840,16 @@
       "tool_call": true,
       "source_key": "provider-registry/meta/muse-wonder-full-1.0"
     },
+    "music-3.0": {
+      "display_name": "MiniMax Music 3.0",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "audio",
+        "text"
+      ]
+    },
     "mythomax-l2-13b": {
       "display_name": "mythomax-l2-13b",
       "context_tokens": 4096,
@@ -13309,6 +13875,7 @@
         "image",
         "text"
       ],
+      "reasoning": true,
       "source_key": "gemini/nano-banana-pro-preview"
     },
     "nemotron-3-nano-30b-a3b": {
@@ -13546,6 +14113,11 @@
         "text"
       ],
       "reasoning": true,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
       "tool_call": true,
       "source_key": "o3"
     },
@@ -13563,6 +14135,11 @@
         "text"
       ],
       "reasoning": true,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
       "tool_call": true,
       "source_key": "o3-2025-04-16"
     },
@@ -14798,9 +15375,25 @@
       "tool_call": true,
       "source_key": "dashscope/qwen3.8-omni-flash"
     },
+    "qwen4-35b-a3b": {
+      "display_name": "Qwen4-35B-A3B",
+      "context_tokens": 1000000,
+      "input_tokens": 991000,
+      "output_tokens": 131072,
+      "input_modalities": [
+        "image",
+        "text",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "tool_call": true
+    },
     "qwen4-max": {
       "display_name": "qwen4-max",
-      "context_tokens": 991808,
+      "context_tokens": 1000000,
       "input_tokens": 991808,
       "output_tokens": 131072,
       "input_modalities": [
@@ -15051,6 +15644,26 @@
       ],
       "source_key": "openrouter/inference-net/schematron-v2-turbo"
     },
+    "scribe_v2_realtime": {
+      "display_name": "scribe_v2_realtime",
+      "input_modalities": [
+        "audio"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "source_key": "elevenlabs/scribe_v2_realtime"
+    },
+    "scribe_v3_live": {
+      "display_name": "scribe_v3_live",
+      "input_modalities": [
+        "audio"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "source_key": "elevenlabs/scribe_v3_live"
+    },
     "sd3": {
       "display_name": "sd3",
       "input_modalities": [
@@ -15236,6 +15849,39 @@
       "reasoning": true,
       "tool_call": true,
       "source_key": "openrouter/bytedance-seed/seed-2.0-mini"
+    },
+    "seedream-4-0-250828": {
+      "display_name": "seedream-4-0-250828",
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "source_key": "volcengine/seedream-4-0-250828"
+    },
+    "seedream-4-5-251128": {
+      "display_name": "seedream-4-5-251128",
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "source_key": "volcengine/seedream-4-5-251128"
+    },
+    "seedream-5-0-lite-260128": {
+      "display_name": "seedream-5-0-lite-260128",
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "source_key": "volcengine/seedream-5-0-lite-260128"
     },
     "sketch": {
       "display_name": "sketch",
@@ -15484,6 +16130,26 @@
         "audio"
       ],
       "source_key": "minimax/speech-2.6-turbo"
+    },
+    "speech-2.8-hd": {
+      "display_name": "MiniMax Speech 2.8 HD",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "audio",
+        "text"
+      ]
+    },
+    "speech-2.8-turbo": {
+      "display_name": "MiniMax Speech 2.8 Turbo",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "audio",
+        "text"
+      ]
     },
     "stable-image-core": {
       "display_name": "stable-image-core",
@@ -16470,8 +17136,14 @@
     "anthropic/claude-sonnet-5": "claude-sonnet-5",
     "anthropic/claude-sonnet-5.5": "claude-sonnet-5-5",
     "arcee-ai/trinity-large-thinking": "trinity-large-thinking",
+    "assemblyai/assemblyai-stt-3-7": "assemblyai-stt-3-7",
+    "assemblyai/assemblyai-stt-3-7-realtime": "assemblyai-stt-3-7-realtime",
+    "assemblyai/assemblyai-stt-3-7-realtime-agent": "assemblyai-stt-3-7-realtime-agent",
     "assemblyai/best": "best",
     "assemblyai/nano": "nano",
+    "assemblyai/universal-2": "universal-2",
+    "assemblyai/universal-3-5-pro": "universal-3-5-pro",
+    "assemblyai/universal-3-6-pro": "universal-3-6-pro",
     "baidu/ernie-4.5-vl-424b-a47b": "ernie-4.5-vl-424b-a47b",
     "black_forest_labs/flux-dev": "flux-dev",
     "black_forest_labs/flux-kontext-max": "flux-kontext-max",
@@ -16531,6 +17203,7 @@
     "dashscope/qwen3-tts-flash": "qwen3-tts-flash",
     "dashscope/qwen3-vl-32b-thinking": "qwen3-vl-32b-thinking",
     "dashscope/qwen3.8-omni-flash": "qwen3.8-omni-flash",
+    "dashscope/qwen4-35b-a3b": "qwen4-35b-a3b",
     "dashscope/qwen4-max": "qwen4-max",
     "dashscope/wan2.7-i2v": "wan2.7-i2v",
     "dashscope/wan2.7-r2v": "wan2.7-r2v",
@@ -16608,6 +17281,8 @@
     "elevenlabs/scribe_v1": "scribe_v1",
     "elevenlabs/scribe_v1_experimental": "scribe_v1_experimental",
     "elevenlabs/scribe_v2": "scribe_v2",
+    "elevenlabs/scribe_v2_realtime": "scribe_v2_realtime",
+    "elevenlabs/scribe_v3_live": "scribe_v3_live",
     "gemini-3-flash": "gemini-3-flash-preview",
     "gemini-3.1-pro": "gemini-3.1-pro-preview",
     "gemini-3.1-pro-preview-customtools": "gemini-3.1-pro-preview",
@@ -16632,6 +17307,8 @@
     "gemini/gemini-4-argon": "gemini-4-argon",
     "gemini/gemini-4-carbon": "gemini-4-carbon",
     "gemini/gemini-4-hydrogen": "gemini-4-hydrogen",
+    "gemini/gemini-4-live": "gemini-4-live",
+    "gemini/gemini-4-live-translate": "gemini-4-live-translate",
     "gemini/gemini-4-neon": "gemini-4-neon",
     "gemini/gemini-embedding-001": "gemini-embedding-001",
     "gemini/gemini-embedding-2": "gemini-embedding-2",
@@ -16714,6 +17391,8 @@
     "microsoft/wizardlm-2-8x22b": "wizardlm-2-8x22b",
     "minimax/minimax-01": "minimax-01",
     "minimax/minimax-h3": "minimax-h3",
+    "minimax/minimax-h3-image": "minimax-h3-image",
+    "minimax/minimax-h3-image-highspeed": "minimax-h3-image-highspeed",
     "minimax/minimax-h3-max": "minimax-h3-max",
     "minimax/minimax-m1": "minimax-m1",
     "minimax/minimax-m2": "minimax-m2",
@@ -16725,6 +17404,7 @@
     "minimax/minimax-m2.7": "minimax-m2.7",
     "minimax/minimax-m3": "minimax-m3",
     "minimax/minimax-m3.1-flash": "minimax-m3.1-flash",
+    "minimax/minimax-m4": "minimax-m4",
     "minimax/speech-02-hd": "speech-02-hd",
     "minimax/speech-02-turbo": "speech-02-turbo",
     "minimax/speech-2.6-hd": "speech-2.6-hd",
@@ -17060,6 +17740,14 @@
     "volcengine/doubao-seedance-2-0-fast-260128": "doubao-seedance-2-0-fast-260128",
     "volcengine/doubao-seedance-2-0-mini-260615": "doubao-seedance-2-0-mini-260615",
     "volcengine/doubao-seedance-2-5-260628": "doubao-seedance-2-5-260628",
+    "volcengine/doubao-seedream-4-0-20260415": "doubao-seedream-4-0-20260415",
+    "volcengine/doubao-seedream-4-0-260415": "doubao-seedream-4-0-260415",
+    "volcengine/doubao-seedream-5-0-flash-260915": "doubao-seedream-5-0-flash-260915",
+    "volcengine/doubao-seedream-5-0-pro-260628": "doubao-seedream-5-0-pro-260628",
+    "volcengine/doubao-seedream-5-5-261028": "doubao-seedream-5-5-261028",
+    "volcengine/seedream-4-0-250828": "seedream-4-0-250828",
+    "volcengine/seedream-4-5-251128": "seedream-4-5-251128",
+    "volcengine/seedream-5-0-lite-260128": "seedream-5-0-lite-260128",
     "voyage/voyage-2": "voyage-2",
     "voyage/voyage-3": "voyage-3",
     "voyage/voyage-3-large": "voyage-3-large",
@@ -17121,7 +17809,9 @@
     "xai/grok-4.20-reasoning-latest": "grok-4.20-reasoning-latest",
     "xai/grok-4.3-latest": "grok-4.3-latest",
     "xai/grok-4.5-latest": "grok-4.5-latest",
+    "xai/grok-4.6-latest": "grok-4.6-latest",
     "xai/grok-4.7": "grok-4.7",
+    "xai/grok-4.7-latest": "grok-4.7-latest",
     "xai/grok-build-latest": "grok-build-latest",
     "xai/grok-code-fast": "grok-code-fast",
     "xai/grok-code-fast-1": "grok-code-fast-1",
@@ -17159,6 +17849,7 @@
     "z-ai/glm-5.3": "glm-5.3",
     "z-ai/glm-5.3-flash": "glm-5.3-flash",
     "z-ai/glm-5.3-flashx": "glm-5.3-flashx",
+    "z-ai/glm-5.4": "glm-5.4",
     "z-ai/glm-5v-turbo": "glm-5v-turbo",
     "zai/glm-4-32b-0414-128k": "glm-4-32b-0414-128k",
     "zai/glm-4.5-airx": "glm-4.5-airx",

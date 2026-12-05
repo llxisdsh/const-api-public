@@ -5,7 +5,9 @@ fn model() -> ToolModelInfo {
     ToolModelInfo {
         id: "provider-model-id".into(),
         display_name: "Friendly model name".into(),
-        context_tokens: Some(128_000),
+        context_tokens: Some(64_000),
+        max_context_tokens: Some(160_000),
+        input_tokens: Some(128_000),
         output_tokens: Some(4096),
         input_modalities: vec!["text".into(), "image".into()],
         native_protocols: vec!["anthropic_messages".into()],

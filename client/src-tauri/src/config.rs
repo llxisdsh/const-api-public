@@ -141,6 +141,9 @@ pub(crate) fn development_profile_active() -> bool {
     false
 }
 
+// The Local edition exports this capability as false even in a Dev build.
+pub(crate) fn dev_request_route_available() -> bool { false }
+
 fn client_data_root_from(home: PathBuf, override_path: Option<PathBuf>) -> PathBuf {
     override_path.unwrap_or_else(|| home.join(".const-api"))
 }
@@ -192,6 +195,7 @@ pub(crate) fn default_config() -> ClientConfig { let mut exported_config = (|| {
         registry_public_keys: Vec::new(),
         registry_version: 0,
         development_endpoint: default_development_endpoint(),
+        development_request_route: DevRequestRoute::Auto,
         allow_model_equivalence: default_allow_model_equivalence(),
         prefer_local_supply: true,
         protect_outgoing_secrets: default_true(),
@@ -327,6 +331,8 @@ pub(crate) fn default_subscription_daily_request_limit() -> u32 {
 
 pub(crate) fn default_subscription_adapter_config() -> SubscriptionAdapterConfig {
     SubscriptionAdapterConfig {
+        antigravity_agy: false,
+        agy_forward_system: None,
         claude_fast_enabled: false,
         platform: default_subscription_platform(),
         account_label: String::new(),
@@ -419,6 +425,9 @@ pub(crate) fn load_config_from_path(path: &PathBuf) -> Result<ClientConfig> {
         config_version: serde_json::Value,
         #[serde(default)]
         local_only_channel_ids: Option<std::collections::HashSet<String>>,
+        #[cfg(debug_assertions)]
+        #[serde(default)]
+        dev_agy_forward_system: bool,
     }
     let metadata = serde_json::from_slice::<Metadata>(&raw)
         .map_err(|error| anyhow::anyhow!("decode config metadata {}: {error}", path.display()))?;
@@ -450,6 +459,16 @@ pub(crate) fn load_config_from_path(path: &PathBuf) -> Result<ClientConfig> {
     }
     let has_sharing_policy = metadata.local_only_channel_ids.is_some();
     restore_disk_channel_policy(&mut cfg, metadata.local_only_channel_ids.as_ref());
+    // The former Dev switch covered every Antigravity channel then on disk.
+    // Only fill missing preferences. The next save emits channel settings only.
+    #[cfg(debug_assertions)]
+    if metadata.dev_agy_forward_system && dev_request_route_available() {
+        for channel in &mut cfg.channels {
+            if channel.source_driver() == crate::source_driver::SourceDriverId::GeminiSubscription {
+                channel.subscription.agy_forward_system.get_or_insert(true);
+            }
+        }
+    }
     let mut cfg = normalize_config(cfg);
     if let Ok(release_sources) = crate::release_sources::trusted_release_sources(path) {
         cfg.registry_sources = release_sources.endpoint_registry_urls();
@@ -678,6 +697,7 @@ fn migrate_client_config_v4(value: ClientConfigV4Read) -> ClientConfig {
         registry_public_keys: value.registry_public_keys,
         registry_version: value.registry_version,
         development_endpoint: default_development_endpoint(),
+        development_request_route: DevRequestRoute::Auto,
         allow_model_equivalence: value.allow_model_equivalence,
         prefer_local_supply: value.prefer_local_supply,
         protect_outgoing_secrets: default_true(),
@@ -905,6 +925,9 @@ pub(crate) fn normalize_config(mut cfg: ClientConfig) -> ClientConfig { let mut 
         cfg.registry_sources = default_config().registry_sources;
     }
     cfg.development_endpoint = normalize_development_endpoint(&cfg.development_endpoint);
+    if !dev_request_route_available() {
+        cfg.development_request_route = DevRequestRoute::Auto;
+    }
     cfg.model_aliases.clear();
     cfg.model_compatibility_profiles = cfg
         .model_compatibility_profiles
@@ -1446,6 +1469,10 @@ pub(crate) fn normalize_channel(
     fallback_ws_url: Option<&str>,
     fallback_quic_url: Option<&str>,
 ) -> ChannelConfig {
+    channel.upgrade_antigravity_transport();
+    channel.subscription.agy_forward_system = (channel.source_driver()
+        == crate::source_driver::SourceDriverId::GeminiSubscription)
+        .then_some(channel.subscription.agy_forward_system.unwrap_or(false));
     crate::coding_gateway::upgrade_legacy_zen_surfaces(&mut channel);
     crate::coding_gateway::upgrade_legacy_go_surfaces(&mut channel);
     crate::channel_surface::repair_channel_surface_contract(&mut channel);
@@ -1519,6 +1546,24 @@ pub(crate) fn normalize_channel(
         }
     }
     for profile in &mut channel.capability_profiles {
+        if profile.catalog_metadata {
+            match source_driver {
+                crate::source_driver::SourceDriverId::OpenAiSubscription => {
+                    // Older clients persisted Codex client presets as API limits.
+                    profile.context_tokens = None;
+                    profile.max_context_tokens = None;
+                    profile.input_tokens = None;
+                    profile.output_tokens = None;
+                }
+                crate::source_driver::SourceDriverId::KiroSubscription => {
+                    // Older Kiro catalog rows only stored maxInputTokens in the legacy field.
+                    if profile.input_tokens.is_none() && profile.max_context_tokens.is_none() {
+                        profile.input_tokens = profile.context_tokens;
+                    }
+                }
+                _ => {}
+            }
+        }
         profile.model_pattern = profile.model_pattern.trim().to_string();
         profile.release_status =
             match profile.release_status.trim().to_ascii_lowercase().as_str() {
@@ -3131,6 +3176,68 @@ mod tests {
     }
 
     #[test]
+    fn antigravity_legacy_transport_upgrades_to_agy_before_supply_or_detection() {
+        use crate::source_driver::SourceDriverId::GeminiSubscription;
+        let mut channel = default_config().channels.remove(0);
+        channel.set_source_driver(GeminiSubscription);
+        channel.surface_bindings = source_driver_surface_bindings(GeminiSubscription, "");
+        channel.subscription.platform = "antigravity".into();
+        channel.v2.credential_ref = "fixture-credential".into();
+        channel.v2.use_system_proxy = false;
+        channel.models = vec!["gemini-4-neon".into()];
+        channel.capability_profiles = vec![ChannelCapabilityProfile::default()];
+        channel.detection_checks = vec![crate::model::ChannelDetectionCheck::default()];
+        let mut wire = serde_json::to_value(&channel).unwrap();
+        wire["subscription"]
+            .as_object_mut()
+            .unwrap()
+            .remove("antigravity_agy");
+        for setting in [None, Some(false), Some(true)] {
+            if let Some(value) = setting {
+                wire["subscription"]["antigravity_agy"] = value.into();
+            }
+            let decoded: ChannelConfig = serde_json::from_value(wire.clone()).unwrap();
+            let supplier = supplier_from_channel_unfiltered(&decoded);
+            assert!(supplier.subscription.antigravity_agy);
+            assert_eq!(supplier.credential_ref, channel.v2.credential_ref);
+            assert!(!supplier.use_system_proxy);
+            assert_eq!(supplier.models, channel.models);
+            assert_eq!(
+                decoded.capability_profiles.is_empty(),
+                setting != Some(true)
+            );
+            assert_eq!(decoded.detection_checks.is_empty(), setting != Some(true));
+            assert_eq!(
+                serde_json::to_value(decoded).unwrap()["subscription"]["antigravity_agy"],
+                true
+            );
+        }
+        wire.as_object_mut().unwrap().remove("subscription");
+        let decoded: ChannelConfig = serde_json::from_value(wire).unwrap();
+        assert!(decoded.subscription.antigravity_agy);
+        assert_eq!(decoded.subscription.platform, "antigravity");
+    }
+
+    #[test]
+    fn v4_antigravity_channel_persists_agy_on_upgrade() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("client.json");
+        let mut config = legacy_v4_fixture();
+        let channel = &mut config["channels"][0];
+        channel.as_object_mut().unwrap().remove("source_driver");
+        channel["kind"] = "subscription_adapter".into();
+        channel["subscription"]["platform"] = "antigravity".into();
+        write_json(&path, &config);
+
+        let loaded = load_config_from_path(&path).unwrap();
+        assert!(loaded.channels[0].subscription.antigravity_agy);
+        assert_eq!(
+            persisted_json(&path)["channels"][0]["subscription"]["antigravity_agy"],
+            true
+        );
+    }
+
+    #[test]
     fn claude_fast_setting_is_opt_in_and_survives_config_round_trip() {
         let mut channel = default_config().channels.remove(0);
         channel.set_source_driver(crate::source_driver::SourceDriverId::ClaudeSubscription);
@@ -3333,6 +3440,8 @@ mod tests {
                 &default_supplier_config(),
             );
             channel.set_source_driver(source_driver);
+            channel.subscription.antigravity_agy =
+                source_driver == SourceDriverId::GeminiSubscription;
             channel.capability_profiles = vec![
                 ChannelCapabilityProfile {
                     protocol: protocol.to_string(),
@@ -3418,6 +3527,38 @@ mod tests {
                     .iter()
                     .any(|profile| profile.model_pattern == "legacy-rejection")
             );
+        }
+    }
+
+    #[test]
+    fn dev_request_route_is_profile_scoped_on_save_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = default_config();
+        let mut legacy = serde_json::to_value(&cfg).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("development_request_route");
+        let legacy: ClientConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.development_request_route, DevRequestRoute::Auto);
+
+        cfg.prefer_local_supply = false;
+        for route in [
+            DevRequestRoute::LocalOnly,
+            DevRequestRoute::PlatformOnly,
+            DevRequestRoute::Auto,
+        ] {
+            cfg.development_request_route = route;
+            write_config_to_path(&path, &cfg).unwrap();
+            let loaded = load_config_from_path(&path).unwrap();
+            let expected = if dev_request_route_available() {
+                route
+            } else {
+                DevRequestRoute::Auto
+            };
+            assert_eq!(loaded.development_request_route, expected);
+            assert!(!loaded.prefer_local_supply);
         }
     }
 

@@ -1,91 +1,147 @@
-fn is_codex_responses_lite_rejection(attempt: &OpenAiCompatResponse) -> bool {
-    let Some(failure) = attempt.buffered_failure.as_ref() else {
-        return false;
-    };
-    if failure.status != 400 {
+fn is_codex_responses_lite_rejection(status: u16, raw: &str) -> bool {
+    if status != 400 {
         return false;
     }
-    let lower = failure.raw.to_ascii_lowercase();
+    let lower = raw.to_ascii_lowercase();
     lower.contains("x-openai-internal-codex-responses-lite")
         && (lower.contains("not supported") || lower.contains("unsupported"))
 }
 
-struct OpenAiLiteFallbackRequest<'a> {
-    client: &'a Client,
-    config: &'a SupplierConfig,
-    channel: &'a ChannelConfig,
-    url: &'a str,
-    token: String,
-    credential: serde_json::Value,
-    endpoint_body: &'a str,
-    token_url: &'a str,
-    source_protocol: &'a str,
-    target_protocol: &'a str,
-    model: &'a str,
-    provider: &'a str,
-    cache_identity: Option<&'a str>,
-    request_headers: Option<&'a reqwest::header::HeaderMap>,
+pub(crate) struct OpenAiSubscriptionExchange {
+    pub(crate) response: reqwest::Response,
+    pub(crate) request_body: String,
+    pub(crate) faults: Vec<ImprovementFault>,
+    send_started: std::time::Instant,
 }
 
-async fn retry_openai_without_responses_lite_if_needed(
-    attempt: OpenAiCompatResponse,
-    fallback: OpenAiLiteFallbackRequest<'_>,
-) -> Result<OpenAiCompatResponse> {
-    if fallback.provider == "grok" || !is_codex_responses_lite_rejection(&attempt) {
-        return Ok(attempt);
-    }
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_openai_subscription_endpoint(
+    client: &Client,
+    config: &SupplierConfig,
+    channel: &ChannelConfig,
+    url: &str,
+    endpoint_body: &str,
+    compact: bool,
+    source_protocol: &str,
+    model: &str,
+    provider: &str,
+    cache_identity: Option<&str>,
+    request_headers: Option<&reqwest::header::HeaderMap>,
+) -> Result<OpenAiSubscriptionExchange> {
+    use reqwest::ResponseBuilderExt;
 
-    crate::detection::observe_openai_subscription_responses_lite_rejection(
-        fallback.config,
-        fallback.model,
-    );
-    let prepared = prepare_codex_subscription_endpoint_request_with_lite_override(
-        fallback.config,
-        fallback.endpoint_body,
-        false,
-        fallback.model,
-        fallback.cache_identity,
-        fallback.request_headers,
-        Some(false),
-    )?;
-    let mut retry = send_openai_with_failure_capture(
-        fallback.client,
-        fallback.channel,
-        fallback.url,
-        fallback.token,
-        fallback.credential,
-        prepared.body,
-        fallback.token_url,
-        fallback.source_protocol,
-        fallback.target_protocol,
-        fallback.model,
-        fallback.provider,
-        fallback.request_headers,
-    )
-    .await?;
-    let retry_succeeded = retry
-        .response
-        .as_ref()
-        .is_some_and(|response| response.status().is_success());
-    // The first 400 is recovered protocol evidence, not an unrecovered final
-    // error. Replace its provider_request_rejected fault with one retry fact;
-    // keep only faults produced while preparing or executing the final attempt.
-    let mut faults = prepared.faults;
-    faults.push(ImprovementFault::endpoint_retry(
-        "codex_responses_lite_rejected_fallback",
-        "openai",
-        "chatgpt_codex_subscription",
-        fallback.source_protocol,
-        fallback.target_protocol,
-        fallback.model,
-        "$",
-        400,
-        retry_succeeded,
-        "The model rejected the Responses Lite dialect before execution; CONST API retried once with the standard Responses dialect",
-    ));
-    faults.extend(retry.faults);
-    retry.faults = faults;
-    Ok(retry)
+    let grok = provider == "grok";
+    let mut prepared = if grok {
+        ReportedSubscriptionDialectAdjustment {
+            body: openai_subscription_body_with_cache_identity(endpoint_body, cache_identity)?,
+            faults: Vec::new(),
+            applied_lite: false,
+        }
+    } else {
+        prepare_codex_subscription_endpoint_request(
+            config,
+            endpoint_body,
+            compact,
+            model,
+            cache_identity,
+            request_headers,
+        )?
+    };
+    let (token, credential, _) = if grok {
+        ensure_grok_subscription_access_token(client, channel).await?
+    } else {
+        ensure_openai_subscription_access_token(client, channel).await?
+    };
+    let token_url = if grok {
+        GROK_OAUTH_TOKEN_URL
+    } else {
+        OPENAI_OAUTH_TOKEN_URL
+    };
+    let send_started = std::time::Instant::now();
+    let mut retried = false;
+    loop {
+        let mut response = send_openai_subscription_response_request(
+            client,
+            channel,
+            url,
+            &token,
+            &credential,
+            &prepared.body,
+            token_url,
+            provider,
+            request_headers,
+        )
+        .await?;
+        if response.status() == reqwest::StatusCode::BAD_REQUEST {
+            crate::upstream_failure::log_reasoning_rejection(
+                &channel.id,
+                "openai_responses",
+                400,
+                prepared.body.as_bytes(),
+            );
+            // Classification consumes the error body. Retain its original bytes
+            // and repeated headers so either caller can forward it unchanged.
+            let mut buffered = http::Response::builder()
+                .status(response.status())
+                .version(response.version())
+                .url(response.url().clone())
+                .body(())?;
+            *buffered.headers_mut() = std::mem::take(response.headers_mut());
+            buffered
+                .extensions_mut()
+                .extend(std::mem::take(response.extensions_mut()));
+            let bytes = response.bytes().await?;
+            let raw = String::from_utf8_lossy(&bytes);
+            if !retried && prepared.applied_lite && is_codex_responses_lite_rejection(400, &raw) {
+                // Only a Lite prefix generated here has a known standard form.
+                crate::detection::observe_openai_subscription_responses_lite_rejection(
+                    config, model,
+                );
+                // A caller without a conversation ID received one on the first
+                // attempt. Restore its metadata when rebuilding the original input.
+                let metadata = top_level_json_raw_token(prepared.body.as_bytes(), "client_metadata")
+                    .context("prepared Responses Lite request is missing client_metadata")?;
+                let retry_body =
+                    rewrite_top_level_json_field(endpoint_body, "client_metadata", metadata, true)?;
+                prepared = prepare_codex_subscription_endpoint_request_with_lite_override(
+                    config,
+                    &retry_body,
+                    compact,
+                    model,
+                    cache_identity,
+                    request_headers,
+                    Some(false),
+                )?;
+                retried = true;
+                continue;
+            }
+            if let Some(fault) = ImprovementFault::unrecovered_provider_rejection(
+                provider,
+                url,
+                source_protocol,
+                "openai_responses",
+                model,
+                400,
+                &raw,
+            ) {
+                prepared.faults.push(fault);
+            }
+            response = buffered.map(|_| bytes).into();
+        }
+        if retried {
+            prepared.faults.push(ImprovementFault::endpoint_retry(
+                "codex_responses_lite_rejected_fallback", "openai", "chatgpt_codex_subscription",
+                source_protocol, "openai_responses", model, "$", 400, response.status().is_success(),
+                "The model rejected the Responses Lite dialect before execution; CONST API retried once with the standard Responses dialect",
+            ));
+        }
+        return Ok(OpenAiSubscriptionExchange {
+            response,
+            request_body: prepared.body,
+            faults: prepared.faults,
+            send_started,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -170,25 +226,6 @@ pub(crate) async fn forward_openai_subscription_stream_request_with_capacity(
     let target_protocol = conversion.target_protocol;
     debug_assert_eq!(target_protocol, "openai_responses");
     let endpoint_body = json_body_with_stream(&upstream_body, true)?;
-    let upstream_body = if grok {
-        openai_subscription_body_with_cache_identity(&endpoint_body, cache_identity)?
-    } else {
-        let prepared = prepare_codex_subscription_endpoint_request(
-            config,
-            &endpoint_body,
-            false,
-            &model,
-            cache_identity,
-            request_headers,
-        )?;
-        improvement_faults.extend(prepared.faults);
-        prepared.body
-    };
-    let (token, credential, _) = if grok {
-        ensure_grok_subscription_access_token(client, &channel).await?
-    } else {
-        ensure_openai_subscription_access_token(client, &channel).await?
-    };
     let url = upstream_override.map(str::to_string).unwrap_or_else(|| {
         if grok {
             GROK_RESPONSES_URL.to_string()
@@ -196,92 +233,25 @@ pub(crate) async fn forward_openai_subscription_stream_request_with_capacity(
             codex_responses_url()
         }
     });
-    let upstream_send_started = std::time::Instant::now();
-    let attempt = send_openai_with_failure_capture(
+    let attempt = send_openai_subscription_endpoint(
         client,
+        config,
         &channel,
         &url,
-        token.clone(),
-        credential.clone(),
-        upstream_body,
-        if grok {
-            GROK_OAUTH_TOKEN_URL
-        } else {
-            OPENAI_OAUTH_TOKEN_URL
-        },
+        &endpoint_body,
+        false,
         &inbound_protocol,
-        &target_protocol,
         &model,
         &provider,
+        cache_identity,
         request_headers,
     )
     .await?;
-    let attempt = retry_openai_without_responses_lite_if_needed(
-        attempt,
-        OpenAiLiteFallbackRequest {
-            client,
-            config,
-            channel: &channel,
-            url: &url,
-            token,
-            credential,
-            endpoint_body: &endpoint_body,
-            token_url: if grok {
-                GROK_OAUTH_TOKEN_URL
-            } else {
-                OPENAI_OAUTH_TOKEN_URL
-            },
-            source_protocol: &inbound_protocol,
-            target_protocol: &target_protocol,
-            model: &model,
-            provider: &provider,
-            cache_identity,
-            request_headers,
-        },
-    )
-    .await?;
+    let upstream_send_started = attempt.send_started;
     let upstream_send_ms = elapsed_millis_u64(upstream_send_started);
     improvement_faults.extend(attempt.faults);
     let upstream_body_for_log = attempt.request_body;
-    if let Some(failure) = attempt.buffered_failure {
-        let mut payload = subscription_wire_response_payload_with_header_map(
-            failure.status,
-            &failure.content_type,
-            failure.raw.clone(),
-            &failure.headers,
-            false,
-        );
-        attach_improvement_faults(&mut payload, &improvement_faults);
-        let returned_body = subscription_wire_body_text(&payload);
-        insert_subscription_exchange_metrics(
-            &mut payload,
-            body,
-            &upstream_body_for_log,
-            &failure.raw,
-            &returned_body,
-        );
-        let _ = append_supplier_raw_exchange_log(
-            config,
-            &provider,
-            path,
-            &url,
-            body,
-            &upstream_body_for_log,
-            failure.status,
-            &failure.content_type,
-            &failure.raw,
-            &failure.content_type,
-            &returned_body,
-            None,
-        );
-        let _ = append_subscription_wire_audit(config, path, body, &payload, started_at.elapsed());
-        return Ok(Some(payload));
-    }
-    let Some(resp) = attempt.response else {
-        return Err(anyhow!(
-            "OpenAI compatibility response contained neither a response nor a captured failure"
-        ));
-    };
+    let resp = attempt.response;
     let status = resp.status().as_u16();
     let content_type = response_content_type(&resp);
     if !(200..300).contains(&status) {
@@ -328,10 +298,12 @@ pub(crate) async fn forward_openai_subscription_stream_request_with_capacity(
     let mut upstream_utf8 = crate::protocol::stream::Utf8ChunkDecoder::new();
     let mut converted_utf8 = crate::protocol::stream::Utf8ChunkDecoder::new();
     let mut grok_ping_filter = grok.then(GrokResponsesPingFilter::default);
-    let mut terminal_raw = String::new();
-    let mut converted_raw = SubscriptionOutputCapture::new(raw_debug_logs_enabled());
+    let capture_raw = raw_debug_logs_enabled();
+    let mut terminal_raw = SubscriptionOutputCapture::new(capture_raw);
+    let mut converted_raw = SubscriptionOutputCapture::new(capture_raw);
     let mut timed_out = false;
-    let mut usable_output_produced = false;
+    let mut output = crate::protocol::stream::DeliveredStreamOutput::new(&inbound_protocol);
+    let mut read_error = None;
     let mut upstream_usage = SupplierUpstreamUsageAccumulator::new("openai_responses");
     let mut continuation =
         (!grok).then(|| CodexHttpContinuationCollector::new(config, &upstream_body_for_log));
@@ -342,10 +314,14 @@ pub(crate) async fn forward_openai_subscription_stream_request_with_capacity(
     };
     let mut timing_sse_decoder = Some(crate::protocol::stream::SseDecoder::default());
     loop {
-        let batch = match stream.next().await? {
-            SupplierStreamRead::Chunk(batch) => batch,
-            SupplierStreamRead::End => break,
-            SupplierStreamRead::InactivityTimeout => {
+        let batch = match stream.next().await {
+            Ok(SupplierStreamRead::Chunk(batch)) => batch,
+            Ok(SupplierStreamRead::End) => break,
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+            Ok(SupplierStreamRead::InactivityTimeout) => {
                 timed_out = true;
                 let failed = converter.fail(
                     "stream_inactivity_timeout",
@@ -364,6 +340,7 @@ pub(crate) async fn forward_openai_subscription_stream_request_with_capacity(
                         text.as_bytes(),
                     )
                     .await?;
+                    output.observe(text.as_bytes());
                 }
                 break;
             }
@@ -395,7 +372,7 @@ pub(crate) async fn forward_openai_subscription_stream_request_with_capacity(
         if let Some(continuation) = continuation.as_mut() {
             let _ = continuation.push(config, &chunk);
         }
-        let (converter_input, has_payload) = if let Some(filter) = grok_ping_filter.as_mut() {
+        let (converter_input, _) = if let Some(filter) = grok_ping_filter.as_mut() {
             filter.push(&chunk)
         } else {
             (chunk.to_vec(), true)
@@ -415,9 +392,6 @@ pub(crate) async fn forward_openai_subscription_stream_request_with_capacity(
         if text.is_empty() {
             continue;
         }
-        if !conversion_failed && has_payload {
-            usable_output_produced = true;
-        }
         converted_raw.push_str(&text);
         send_subscription_stream_chunk(
             outbound,
@@ -429,77 +403,72 @@ pub(crate) async fn forward_openai_subscription_stream_request_with_capacity(
             text.as_bytes(),
         )
         .await?;
+        output.observe(text.as_bytes());
         if conversion_failed {
             break;
         }
     }
     stream_debug.body_read_ms = elapsed_millis_u64(body_read_started);
-    terminal_raw.push_str(&upstream_utf8.finish()?);
-    if let Some(continuation) = continuation.as_mut() {
-        let _ = continuation.finish(config);
-    }
-    if let Some(filter) = grok_ping_filter.as_mut() {
-        let (filtered_tail, has_payload) = filter.finish();
-        if !filtered_tail.is_empty() {
-            let converted = converter.push(&filtered_tail);
-            let conversion_failed = converter.failure().is_some();
-            if !converted.is_empty() {
-                let text = converted_utf8.push(&converted)?;
-                if !text.is_empty() {
-                    if !conversion_failed && has_payload {
-                        usable_output_produced = true;
+    if read_error.is_none() {
+        terminal_raw.push_str(&upstream_utf8.finish()?);
+        if let Some(continuation) = continuation.as_mut() {
+            let _ = continuation.finish(config);
+        }
+        if let Some(filter) = grok_ping_filter.as_mut() {
+            let (filtered_tail, _) = filter.finish();
+            if !filtered_tail.is_empty() {
+                let converted = converter.push(&filtered_tail);
+                if !converted.is_empty() {
+                    let text = converted_utf8.push(&converted)?;
+                    if !text.is_empty() {
+                        converted_raw.push_str(&text);
+                        send_subscription_stream_chunk(
+                            outbound,
+                            msg_id,
+                            status,
+                            &stream_headers,
+                            &mut started,
+                            &improvement_faults,
+                            text.as_bytes(),
+                        )
+                        .await?;
+                        output.observe(text.as_bytes());
                     }
-                    converted_raw.push_str(&text);
-                    send_subscription_stream_chunk(
-                        outbound,
-                        msg_id,
-                        status,
-                        &stream_headers,
-                        &mut started,
-                        &improvement_faults,
-                        text.as_bytes(),
-                    )
-                    .await?;
                 }
             }
         }
-    }
-    let tail = converter.finish();
-    let conversion_failed = converter.failure().is_some();
-    let mut tail_text = String::new();
-    if !conversion_failed || started {
-        tail_text = converted_utf8.push(&tail)?;
-        tail_text.push_str(&converted_utf8.finish()?);
-    }
-    if !tail_text.is_empty() {
-        if !conversion_failed {
-            usable_output_produced = true;
+        let tail = converter.finish();
+        let conversion_failed = converter.failure().is_some();
+        let mut tail_text = String::new();
+        if !conversion_failed || started {
+            tail_text = converted_utf8.push(&tail)?;
+            tail_text.push_str(&converted_utf8.finish()?);
         }
-        converted_raw.push_str(&tail_text);
-        send_subscription_stream_chunk(
-            outbound,
-            msg_id,
-            status,
-            &stream_headers,
-            &mut started,
-            &improvement_faults,
-            tail_text.as_bytes(),
-        )
-        .await?;
+        if !tail_text.is_empty() {
+            converted_raw.push_str(&tail_text);
+            send_subscription_stream_chunk(
+                outbound,
+                msg_id,
+                status,
+                &stream_headers,
+                &mut started,
+                &improvement_faults,
+                tail_text.as_bytes(),
+            )
+            .await?;
+            output.observe(tail_text.as_bytes());
+        }
     }
-    let execution_error =
-        subscription_stream_execution_error(&converter, timed_out, started, usable_output_produced);
     improvement_faults.extend(improvement_faults_from_stream_notices(
         converter.take_notices(),
         "openai_responses",
         &inbound_protocol,
         &model,
     ));
-    let upstream_usage = upstream_usage.finish();
-    let mut terminal_error = execution_error
-        .as_ref()
-        .map(supplier_execution_error_payload)
-        .or_else(|| subscription_terminal_wire_error_payload(&terminal_raw));
+    let (upstream_usage, observed_error, _) = upstream_usage.finish_subscription();
+    let mut terminal_error = subscription_stream_terminal_payload(
+        observed_error, &converter, read_error.as_ref(), timed_out, started, output.produced,
+    );
     if !started {
         if let Some(payload) = terminal_error.as_mut() {
             attach_improvement_faults(payload, &improvement_faults);
@@ -510,11 +479,13 @@ pub(crate) async fn forward_openai_subscription_stream_request_with_capacity(
     });
     attach_improvement_faults(&mut payload, &improvement_faults);
     attach_upstream_usage(&mut payload, upstream_usage.as_ref());
+    let error_body = terminal_error.as_ref().map(subscription_wire_body_text).unwrap_or_default();
     insert_subscription_exchange_metrics_with_returned_bytes(
         &mut payload,
         body,
         &upstream_body_for_log,
-        &terminal_raw,
+        &error_body,
+        stream_debug.upstream_response_bytes,
         converted_raw.len(),
     );
     insert_subscription_stream_debug_metrics(&mut payload, &stream_debug);
@@ -527,7 +498,7 @@ pub(crate) async fn forward_openai_subscription_stream_request_with_capacity(
         &upstream_body_for_log,
         status,
         &content_type,
-        &terminal_raw,
+        terminal_raw.as_str(),
         "text/event-stream",
         converted_raw.as_str(),
         Some(&stream_debug),
@@ -650,25 +621,6 @@ pub(crate) async fn forward_openai_subscription_buffered_request_with_capacity(
     } else {
         json_body_with_stream(&upstream_body, true)?
     };
-    let upstream_body = if grok {
-        openai_subscription_body_with_cache_identity(&endpoint_body, cache_identity)?
-    } else {
-        let prepared = prepare_codex_subscription_endpoint_request(
-            config,
-            &endpoint_body,
-            compact,
-            &model,
-            cache_identity,
-            request_headers,
-        )?;
-        improvement_faults.extend(prepared.faults);
-        prepared.body
-    };
-    let (token, credential, _) = if grok {
-        ensure_grok_subscription_access_token(client, &channel).await?
-    } else {
-        ensure_openai_subscription_access_token(client, &channel).await?
-    };
     let base_url = upstream_override.map(str::to_string).unwrap_or_else(|| {
         if grok {
             GROK_RESPONSES_URL.to_string()
@@ -677,90 +629,23 @@ pub(crate) async fn forward_openai_subscription_buffered_request_with_capacity(
         }
     });
     let url = openai_subscription_operation_url(base_url, compact);
-    let attempt = send_openai_with_failure_capture(
+    let attempt = send_openai_subscription_endpoint(
         client,
+        config,
         &channel,
         &url,
-        token.clone(),
-        credential.clone(),
-        upstream_body,
-        if grok {
-            GROK_OAUTH_TOKEN_URL
-        } else {
-            OPENAI_OAUTH_TOKEN_URL
-        },
+        &endpoint_body,
+        compact,
         &inbound_protocol,
-        &target_protocol,
         &model,
         &provider,
+        cache_identity,
         request_headers,
-    )
-    .await?;
-    let attempt = retry_openai_without_responses_lite_if_needed(
-        attempt,
-        OpenAiLiteFallbackRequest {
-            client,
-            config,
-            channel: &channel,
-            url: &url,
-            token,
-            credential,
-            endpoint_body: &endpoint_body,
-            token_url: if grok {
-                GROK_OAUTH_TOKEN_URL
-            } else {
-                OPENAI_OAUTH_TOKEN_URL
-            },
-            source_protocol: &inbound_protocol,
-            target_protocol: &target_protocol,
-            model: &model,
-            provider: &provider,
-            cache_identity,
-            request_headers,
-        },
     )
     .await?;
     improvement_faults.extend(attempt.faults);
     let upstream_body_for_log = attempt.request_body;
-    if let Some(failure) = attempt.buffered_failure {
-        let mut payload = subscription_wire_response_payload_with_header_map(
-            failure.status,
-            &failure.content_type,
-            failure.raw.clone(),
-            &failure.headers,
-            false,
-        );
-        attach_improvement_faults(&mut payload, &improvement_faults);
-        let returned_body = subscription_wire_body_text(&payload);
-        insert_subscription_exchange_metrics(
-            &mut payload,
-            body,
-            &upstream_body_for_log,
-            &failure.raw,
-            &returned_body,
-        );
-        let _ = append_supplier_raw_exchange_log(
-            config,
-            &provider,
-            path,
-            &url,
-            body,
-            &upstream_body_for_log,
-            failure.status,
-            &failure.content_type,
-            &failure.raw,
-            &failure.content_type,
-            &returned_body,
-            None,
-        );
-        let _ = append_subscription_wire_audit(config, path, body, &payload, started_at.elapsed());
-        return Ok(payload);
-    }
-    let Some(resp) = attempt.response else {
-        return Err(anyhow!(
-            "OpenAI compatibility response contained neither a response nor a captured failure"
-        ));
-    };
+    let resp = attempt.response;
     let status = resp.status().as_u16();
     let content_type = response_content_type(&resp);
     let response_headers = resp.headers().clone();
@@ -791,7 +676,7 @@ pub(crate) async fn forward_openai_subscription_buffered_request_with_capacity(
             &upstream_body_for_log,
             status,
             &content_type,
-            &returned_body,
+            &raw,
             &content_type,
             &returned_body,
             None,
@@ -966,33 +851,19 @@ pub(crate) async fn forward_openai_subscription_buffered_request_with_capacity(
 mod openai_subscription_recovery_tests {
     use super::*;
 
-    fn failure(status: u16, raw: &str) -> OpenAiCompatResponse {
-        OpenAiCompatResponse {
-            response: None,
-            buffered_failure: Some(BufferedUpstreamFailure {
-                status,
-                content_type: "application/json".to_string(),
-                headers: reqwest::header::HeaderMap::new(),
-                raw: raw.to_string(),
-            }),
-            request_body: "{}".to_string(),
-            faults: Vec::new(),
-        }
-    }
-
     #[test]
     fn recognizes_only_the_pre_execution_responses_lite_rejection() {
-        assert!(is_codex_responses_lite_rejection(&failure(
+        assert!(is_codex_responses_lite_rejection(
             400,
             r#"{"error":{"message":"This model is not supported when using X-OpenAI-Internal-Codex-Responses-Lite."}}"#,
-        )));
-        assert!(!is_codex_responses_lite_rejection(&failure(
+        ));
+        assert!(!is_codex_responses_lite_rejection(
             400,
             r#"{"error":{"message":"Unsupported parameter: temperature"}}"#,
-        )));
-        assert!(!is_codex_responses_lite_rejection(&failure(
+        ));
+        assert!(!is_codex_responses_lite_rejection(
             429,
             "X-OpenAI-Internal-Codex-Responses-Lite is not supported",
-        )));
+        ));
     }
 }

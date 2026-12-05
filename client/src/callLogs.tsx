@@ -1,10 +1,12 @@
-import { useMemo } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 
 import { DialogBackdrop } from "./DialogBackdrop";
 import { accountDisplayAmountFromUSD, accountDisplayCurrency } from "./account/accountFormat";
+import type { ChannelConfig } from "./appTypes";
 import { currentAppLanguage, tr } from "./i18n";
 import { ModalCloseButton } from "./ModalCloseButton";
+import { channelDisplayName } from "./sourceDriverPresentation";
 import { useEscapeDismiss } from "./useEscapeDismiss";
 
 export type CallRecord = Record<string, any>;
@@ -63,23 +65,65 @@ export function formatByteCount(value?: number) {
 
 export function CallLogModal({
   log,
-  selected,
+  localChannels,
+  localClientId,
   cnyPerUSD,
-  onSelect,
   onClose,
 }: {
   log: ActiveCallLog;
-  selected: CallRecord | null;
+  localChannels: readonly Pick<ChannelConfig, "id" | "source_driver" | "name">[];
+  localClientId?: string;
   cnyPerUSD?: number;
-  onSelect: (record: CallRecord) => void;
   onClose: () => void;
 }) {
   useEscapeDismiss(onClose);
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const listId = useId();
+  const listRef = useRef<HTMLDivElement>(null);
+  const [selectedId, setSelectedId] = useState<string | undefined>(() => log.records[0] && callRecordID(log.records[0]));
+  const selectedIndex = Math.max(0, log.records.findIndex((record) => callRecordID(record) === selectedId));
+  const selected = log.records[selectedIndex];
+  const activeId = selected && callRecordID(selected);
+  // Remember the first available row when an empty list fills or the selected row expires.
+  if (selectedId !== activeId) setSelectedId(activeId);
+
+  useEffect(() => {
+    const opener = document.activeElement;
+    listRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, []);
+
+  const channelNames = useMemo(() => new Map(localChannels.map((channel) => [
+    channel.id, channelDisplayName(channel),
+  ])), [localChannels, i18n.resolvedLanguage]);
   const totals = useMemo(
-    () => callStatsTotals(log.stats, log.records),
-    [log.records, log.stats],
+    () => callStatsTotals(log.stats, log.records, log.source),
+    [log.records, log.stats, log.source],
   );
+
+  function channelName(record: CallRecord) {
+    if (log.source === "local_supplier") {
+      return channelNames.get(record.channel_id) ?? firstNonEmptyString(record.channel);
+    }
+    // Platform channel IDs are scoped to the supplying client.
+    if (!record.channel_id || !record.client_id || !localClientId) return "";
+    if (record.client_id !== localClientId) return t("callLogs.otherDeviceChannel");
+    return channelNames.get(record.channel_id) ?? "";
+  }
+
+  function navigateRecords(event: KeyboardEvent<HTMLDivElement>) {
+    if ((event.key !== "ArrowUp" && event.key !== "ArrowDown") || event.defaultPrevented
+      || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !selected) return;
+    event.preventDefault();
+    const next = log.records[selectedIndex + (event.key === "ArrowDown" ? 1 : -1)];
+    if (!next) return;
+    const nextId = callRecordID(next);
+    setSelectedId(nextId);
+    document.getElementById(`${listId}-${nextId}`)?.scrollIntoView({ block: "nearest" });
+  }
+
   return (
     <DialogBackdrop aria-label={log.title} className="call-log-backdrop">
       <div className="modal-panel call-log-panel">
@@ -109,33 +153,50 @@ export function CallLogModal({
           <div><span>{t("callLogs.summary.responseBody")}</span><strong>{formatByteCount(totals.responseBodyBytes)}</strong></div>
           <div><span>{t("callLogs.summary.tokens")}</span><strong>{formatTokenCount(totals.tokens)}</strong></div>
           <div><span>{t("callLogs.summary.cacheRead")}</span><strong>{formatTokenCount(totals.cacheReadTokens)}</strong></div>
-          <div title={t("callLogs.summary.cacheRateHint")}>
+          <div title={t(log.source === "local_supplier" ? "callLogs.summary.localCacheRateHint" : "callLogs.summary.cacheRateHint")}>
             <span>{t("callLogs.summary.cacheRate")}</span>
             <strong>{formatCacheRate(totals.cacheRate)}</strong>
           </div>
         </div>
         <div className="call-log-body">
-          <div className="call-record-list full">
+          <div
+            className="call-record-list full"
+            role="listbox"
+            aria-label={t("callLogs.records")}
+            aria-activedescendant={activeId ? `${listId}-${activeId}` : undefined}
+            ref={listRef}
+            tabIndex={0}
+            onKeyDown={navigateRecords}
+          >
             {log.records.length === 0 ? (
               <div className="empty-log">{log.refreshError ? t("callLogs.unavailable") : t("callLogs.empty")}</div>
-            ) : log.records.map((record) => (
-              <button
-                key={callRecordID(record)}
-                type="button"
-                className={`call-record-row ${selected && callRecordID(selected) === callRecordID(record) ? "active" : ""}`}
-                onClick={() => onSelect(record)}
-              >
-                <span className={`call-status-dot ${callRecordOK(record) ? "ok" : "bad"}`} />
-                <div className="call-row-main">
-                  <strong title={callRecordModel(record)}>{callRecordModel(record)}</strong>
-                  <small>{formatCallTime(record)} · {callRecordProtocol(record)}</small>
+            ) : log.records.map((record) => {
+              const id = callRecordID(record);
+              const summary = [channelName(record), formatCallTime(record), callRecordProtocol(record)].filter(Boolean).join(" · ");
+              return (
+                <div
+                  key={id}
+                  id={`${listId}-${id}`}
+                  role="option"
+                  aria-selected={id === activeId}
+                  className={`call-record-row ${id === activeId ? "active" : ""}`}
+                  onClick={() => {
+                    setSelectedId(id);
+                    listRef.current?.focus({ preventScroll: true });
+                  }}
+                >
+                  <span className={`call-status-dot ${callRecordOK(record) ? "ok" : "bad"}`} />
+                  <div className="call-row-main">
+                    <strong title={callRecordModel(record)}>{callRecordModel(record)}</strong>
+                    <small title={summary}>{summary}</small>
+                  </div>
+                  <div className="call-row-meta">
+                    <span>{callRecordStatus(record)}</span>
+                    <small>{formatDurationMS(callRecordDuration(record))}</small>
+                  </div>
                 </div>
-                <div className="call-row-meta">
-                  <span>{callRecordStatus(record)}</span>
-                  <small>{formatDurationMS(callRecordDuration(record))}</small>
-                </div>
-              </button>
-            ))}
+              );
+            })}
             {(log.history?.older_records_removed || log.hasMore) && (
               <div className="empty-log">{t(log.hasMore ? "callLogs.recentRecordsHint" : "callLogs.historyRemovedHint")}</div>
             )}
@@ -149,7 +210,7 @@ export function CallLogModal({
                 </div>
                 {selected.details_compacted === true && <p className="subtle">{t("callLogs.detailsCompactedHint")}</p>}
                 <div className="call-detail-grid">
-                  {callDetailFields(selected, cnyPerUSD).map(([label, value]) => (
+                  {callDetailFields(selected, channelName(selected), cnyPerUSD).map(([label, value]) => (
                     <div key={label}>
                       <span>{label}</span>
                       <strong>{value || "-"}</strong>
@@ -173,7 +234,7 @@ export function CallLogModal({
   );
 }
 
-export function callStatsTotals(stats: UsageStat[], records: CallRecord[]) {
+export function callStatsTotals(stats: UsageStat[], records: CallRecord[], source: CallLogSource = "platform") {
   if (stats.length > 0) {
     return finishCallTotals(stats.reduce<ReturnType<typeof emptyCallTotals>>((acc, stat) => {
       acc.requests += Number(stat.requests ?? 0);
@@ -185,9 +246,13 @@ export function callStatsTotals(stats: UsageStat[], records: CallRecord[]) {
       acc.responseBodyBytes += firstPositiveNumber(stat.response_body_bytes, stat.returned_response_bytes, stat.response_bytes);
       acc.tokens += Number(stat.input_tokens ?? 0) + Number(stat.output_tokens ?? 0);
       if (usageStatCacheMetricObserved(stat)) {
-        acc.cacheReadTokens += nonNegativeNumber(stat.cache_read_tokens);
+        const reads = nonNegativeNumber(stat.cache_read_tokens);
+        acc.cacheReadTokens += reads;
         acc.cacheWriteTokens += cacheWriteTokenCount(stat);
-        acc.cacheBaseInputTokens += cacheBaseInputTokenCount(stat);
+        const measuredBase = source === "local_supplier" ? optionalNonNegativeNumber(stat.cache_base_input_tokens) : undefined;
+        const base = measuredBase ?? cacheBaseInputTokenCount(stat);
+        acc.cacheBaseInputTokens += base;
+        if (base > 0) acc.cacheRateReadTokens += optionalNonNegativeNumber(stat.cache_rate_read_tokens) ?? reads;
       }
       return acc;
     }, emptyCallTotals()));
@@ -201,10 +266,15 @@ export function callStatsTotals(stats: UsageStat[], records: CallRecord[]) {
     acc.responseWireBytes += callRecordResponseWireBytes(record);
     acc.responseBodyBytes += callRecordResponseBodyBytes(record);
     acc.tokens += Number(record.input_tokens ?? 0) + Number(record.output_tokens ?? 0);
-    if (cacheMetricObserved(record)) {
-      acc.cacheReadTokens += nonNegativeNumber(record.cache_read_tokens);
+    if (callRecordOK(record)) {
+      const reads = nonNegativeNumber(record.cache_read_tokens);
+      acc.cacheReadTokens += reads;
       acc.cacheWriteTokens += cacheWriteTokenCount(record);
-      acc.cacheBaseInputTokens += cacheBaseInputTokenCount(record);
+      if (cacheMetricObserved(record)) {
+        const base = cacheBaseInputTokenCount(record);
+        acc.cacheBaseInputTokens += base;
+        if (base > 0) acc.cacheRateReadTokens += reads;
+      }
     }
     return acc;
   }, emptyCallTotals()));
@@ -221,6 +291,7 @@ function emptyCallTotals() {
     responseBodyBytes: 0,
     tokens: 0,
     cacheReadTokens: 0,
+    cacheRateReadTokens: 0,
     cacheWriteTokens: 0,
     cacheBaseInputTokens: 0,
   };
@@ -230,18 +301,21 @@ function finishCallTotals(totals: ReturnType<typeof emptyCallTotals>) {
   return {
     ...totals,
     cacheRate: totals.cacheBaseInputTokens > 0
-      ? totals.cacheReadTokens / totals.cacheBaseInputTokens
+      ? totals.cacheRateReadTokens / totals.cacheBaseInputTokens
       : undefined,
   };
 }
 
-function callDetailFields(record: CallRecord, cnyPerUSD?: number): Array<[string, string]> {
+function callDetailFields(record: CallRecord, channelName: string, cnyPerUSD?: number): Array<[string, string]> {
   const pricing = record.pricing_evidence ?? {};
   const outputUsage = callRecordOutputUsage(record);
+  const switchReason = channelSwitchLabel(pricing.route_switch_reason);
   return [
     [tr("callLogs.fields.time"), formatCallTime(record)],
     [tr("callLogs.fields.source"), callRecordDirection(record)],
     [tr("callLogs.fields.route"), callRecordRoute(record)],
+    ...(channelName ? [[tr("supplier.channel"), channelName] as [string, string]] : []),
+    [tr("callLogs.fields.channelId"), String(record.channel_id ?? "")],
     [tr("callLogs.fields.path"), callRecordPath(record)],
     [tr("callLogs.fields.inboundProtocol"), callRecordInboundProtocol(record) || "-"],
     [tr("callLogs.fields.upstreamProtocol"), callRecordUpstreamProtocol(record) || "-"],
@@ -270,20 +344,36 @@ function callDetailFields(record: CallRecord, cnyPerUSD?: number): Array<[string
     ],
     [tr("callLogs.fields.cacheWriteTokens"), optionalCacheWriteTokens(record)],
     [tr("callLogs.fields.cacheRate"), formatCacheRate(callRecordCacheRate(record))],
+    ...(typeof record.agy_reused_turns === "number" ? [[tr("callLogs.fields.agySession"),
+      record.agy_reused_turns > 0
+        ? tr("callLogs.fields.agySessionResumed", { turns: record.agy_reused_turns })
+        : tr("callLogs.fields.agySessionNew")] as [string, string]] : []),
     [tr("callLogs.fields.duration"), formatDurationMS(callRecordDuration(record))],
     [tr("callLogs.fields.priceRatio"), formatPriceRatio(pricing.price_ratio)],
+    ...(switchReason ? [[tr("callLogs.fields.channelSelection"), switchReason] as [string, string]] : []),
     [tr("callLogs.fields.baseAmount"), formatCallMoney(pricing.base_amount_usd, cnyPerUSD)],
     [tr("callLogs.fields.charge"), formatCallMoney(pricing.charged_usd ?? record.charged, cnyPerUSD)],
     [tr("callLogs.fields.earnings"), formatCallMoney(pricing.supplier_accrued_usd ?? record.supplier_earned, cnyPerUSD)],
     [tr("callLogs.fields.priceVersion"), String(pricing.price_version_id ?? "")],
     [tr("callLogs.fields.pricingRule"), String(pricing.pricing_rule_id ?? "")],
     ["Client", String(record.client_id ?? "")],
-    ["Channel", String(record.channel_id ?? "")],
     ["Supplier Unit", String(record.supplier_unit_id ?? "")],
     [tr("callLogs.fields.errorLayer"), String(record.error_layer ?? "")],
     [tr("callLogs.fields.errorKind"), String(record.error_kind ?? "")],
     ["Request ID", String(record.request_id ?? record.id ?? "")],
   ];
+}
+
+function channelSwitchLabel(reason: unknown) {
+  switch (reason) {
+    case "temporary_higher_price": return tr("callLogs.channelSelection.higherPrice");
+    case "market_redraw_after_bypass": return tr("callLogs.channelSelection.marketRedraw");
+    case "sticky_transient_bypass": return tr("callLogs.channelSelection.temporary");
+    case "sticky_cache_domain_failover": return tr("callLogs.channelSelection.sharedCache");
+    case "sticky_hard_rebind": return tr("callLogs.channelSelection.unavailable");
+    case "sticky_price_reselected": return tr("callLogs.channelSelection.lowerPrice");
+    default: return "";
+  }
 }
 
 function formatPriceRatio(value: unknown) {
@@ -354,6 +444,9 @@ function optionalCacheWriteTokens(record: CallRecord) {
 
 function cacheMetricObserved(record: CallRecord) {
   if (!callRecordOK(record)) return false;
+  // Supplier audits serialize optional counters as null. Platform records from
+  // older servers may omit an authoritative zero, so retain their source check.
+  if (record.direction === "local_supplier" && record.cache_read_tokens === null) return false;
   if (
     (record.cache_read_tokens !== undefined && record.cache_read_tokens !== null)
     || cacheWriteMetricObserved(record)
@@ -385,6 +478,8 @@ function cacheWriteTokenCount(value: CallRecord) {
 }
 
 function cacheBaseInputTokenCount(value: CallRecord) {
+  if (value.direction === "local_supplier" &&
+      (value.cache_base_input_tokens === null || value.input_tokens === null)) return 0;
   const explicit = optionalNonNegativeNumber(value.cache_base_input_tokens);
   if (explicit !== undefined && (explicit > 0 || nonNegativeNumber(value.input_tokens) === 0 || value.scope === "retained_history")) {
     return explicit;

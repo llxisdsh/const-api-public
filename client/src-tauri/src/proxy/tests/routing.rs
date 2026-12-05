@@ -1,3 +1,107 @@
+    #[test]
+    fn later_route_miss_preserves_the_actionable_context_error() {
+        let mut failures = ModelRouteFailures::default();
+        let mut context = error_response(StatusCode::BAD_REQUEST, "context limit");
+        context.headers_mut().insert("x-const-error-code", "context_length_exceeded".parse().unwrap());
+        failures.remember_response(ModelSupplyScope::Platform, context);
+        failures.remember_response(ModelSupplyScope::Platform, error_response(StatusCode::SERVICE_UNAVAILABLE, "no alternative"));
+        assert_eq!(failures.finish().unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn desktop_mapping_uses_only_its_authenticated_ingress_for_messages_and_counts() {
+        use crate::tool_model_mapping::{self as mapping, ModelMap};
+        use std::io::Write;
+        use warp::Filter;
+        let captured = Arc::new(StdMutex::new(Vec::new()));
+        let received = captured.clone();
+        let upstream = warp::post().and(warp::path::full()).and(warp::header::headers_cloned())
+            .and(warp::body::json()).map(move |path: warp::path::FullPath, headers: warp::http::HeaderMap, body: serde_json::Value| {
+                assert!(!headers.contains_key(mapping::HEADER));
+                received.lock().unwrap().push((path.as_str().to_string(), body["model"].clone()));
+                warp::reply::json(&serde_json::json!({"id":"fixture","model":body["model"],"input_tokens":2,
+                    "type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn",
+                    "usage":{"input_tokens":2,"output_tokens":1},
+                    "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}))
+            });
+        let directory = warp::get().and(warp::path!("v1" / "models")).and(warp::header::headers_cloned())
+            .map(|headers: warp::http::HeaderMap| {
+                assert!(!headers.contains_key(mapping::HEADER));
+                warp::reply::json(&serde_json::json!({"data":[{"id":"gemini-4-neon"},{"id":"claude-sonnet-5-5"},{"id":"claude-opus-5-5"}]}))
+            });
+        let (address, server) = crate::bind_ephemeral!(upstream.or(directory), ([127,0,0,1],0));
+        let task = tokio::spawn(server);
+        let mapping = mapping::encode(&ModelMap::from([
+            ("sonnet".into(),"gemini-4-neon".into()),("haiku".into(),"missing-model".into())])).unwrap();
+        for local in [true, false] {
+            let mut cfg = default_config();
+            cfg.api_key = "test-owner".into();
+            cfg.allow_model_equivalence = false;
+            cfg.protect_outgoing_secrets = false;
+            cfg.channels.clear();
+            cfg.endpoints.clear();
+            if local {
+                cfg.channels.push(local_model_channel(&["gemini-4-neon","claude-sonnet-5-5","claude-opus-5-5"], &format!("http://{address}/v1")));
+            } else {
+                cfg.account_device_api_key = "test-platform".into();
+                cfg.endpoints.push(Endpoint { server_id:String::new(), name:"platform".into(), base_url:format!("http://{address}"),
+                    supplier_ws_url:String::new(),supplier_quic_url:String::new(),enabled:true });
+            }
+            let shared = Arc::new(ProxyShared::from_config(normalize_config(cfg), Client::new()));
+            let proxy = warp::method().and(warp::path::full()).and(optional_raw_query()).and(warp::header::headers_cloned())
+                .and(warp::body::bytes()).and(with_shared(shared)).and_then(proxy_request);
+            let send = |path, key| warp::test::request().method("POST").path(path).header("x-api-key",key)
+                .header("content-type","application/json").header(crate::tool_model_mapping::HEADER,&mapping);
+            let body = serde_json::json!({"model":"claude-sonnet-5-5","max_tokens":10,"messages":[{"role":"user","content":"hello"}]});
+            let path = "/tools/claude-desktop/anthropic/v1/messages";
+            assert_eq!(send(path,"wrong").json(&body).reply(&proxy).await.status(), 401);
+            let query = |path: &str| warp::test::request().path(path).header("x-api-key","test-owner")
+                .header(crate::tool_model_mapping::HEADER, &mapping);
+            let dir = "/tools/claude-desktop/anthropic/v1/models";
+            let first = query(&format!("{dir}?limit=1")).reply(&proxy).await;
+            assert_eq!(first.status(), 200);
+            let page: serde_json::Value = serde_json::from_slice(first.body()).unwrap();
+            assert_eq!(page["has_more"], true, "{page}");
+            let next = query(&format!("{dir}?limit=1&after_id={}", page["last_id"].as_str().unwrap())).reply(&proxy).await;
+            let next: serde_json::Value = serde_json::from_slice(next.body()).unwrap();
+            assert_eq!(next["has_more"], false);
+            assert_ne!(next["first_id"], page["first_id"]);
+            let detail = query(&format!("{dir}/const-claude-sonnet")).reply(&proxy).await;
+            let detail: serde_json::Value = serde_json::from_slice(detail.body()).unwrap();
+            assert_eq!(detail["display_name"], "sonnet → gemini-4-neon");
+            let tier = query(&format!("{dir}/claude-sonnet-5-5")).reply(&proxy).await;
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(tier.body()).unwrap(), detail);
+            assert_eq!(query(&format!("{dir}/const-claude-haiku")).reply(&proxy).await.status(), 404);
+            for id in ["CLAUDE-OPUS-5-5%5B1m%5D", "CONST-CLAUDE-SONNET%5B1M%5D"] {
+                assert_eq!(query(&format!("{dir}/{id}")).reply(&proxy).await.status(), 200, "{id}");
+            }
+            for id in ["%FF", "%ZZ"] {
+                assert_eq!(query(&format!("{dir}/{id}")).reply(&proxy).await.status(), 400);
+            }
+            let count = captured.lock().unwrap().len();
+            let stale = serde_json::json!({"model":"const-claude-sonnet[1m]","messages":[]});
+            for path in ["/anthropic/v1/messages", "/anthropic/v1/messages/count_tokens"] {
+                assert_eq!(send(path, "test-owner").json(&stale).reply(&proxy).await.status(), 400);
+            }
+            assert_eq!(captured.lock().unwrap().len(), count);
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gzip.write_all(body.to_string().as_bytes()).unwrap();
+            let answer = send(path,"test-owner").header("content-encoding","gzip").body(gzip.finish().unwrap()).reply(&proxy).await;
+            assert_eq!(answer.status(),200,"local={local}: {}",String::from_utf8_lossy(answer.body()));
+            assert_eq!(captured.lock().unwrap().last().unwrap().1,"gemini-4-neon");
+            assert_eq!(send("/anthropic/v1/messages","test-owner").json(&body).reply(&proxy).await.status(),200);
+            assert_eq!(captured.lock().unwrap().last().unwrap().1,"claude-sonnet-5-5");
+            if !local {
+                assert_eq!(send("/tools/claude-desktop/anthropic/v1/messages/count_tokens","test-owner").json(&body).reply(&proxy).await.status(),200);
+                let calls = captured.lock().unwrap();
+                let (path, id) = calls.last().unwrap();
+                assert!(path.ends_with("/messages/count_tokens"));
+                assert_eq!(id,"gemini-4-neon");
+            }
+        }
+        task.abort();
+    }
+
     #[tokio::test]
     async fn consumer_http_protects_the_same_text_before_local_or_platform_routing() {
         use warp::Filter;
@@ -45,6 +149,118 @@
             provider.abort();
         }
         assert_eq!(received[0], received[1]);
+    }
+
+    #[tokio::test]
+    async fn dev_request_route_isolates_generation_and_discovery_on_the_live_listener() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+        // Each side is a working upstream. A hidden fallback is observable even
+        // if its response happens to have the same HTTP status as the first.
+        let endpoint = |name: &'static str, failed: Arc<AtomicBool>, hits: Arc<AtomicUsize>| {
+            warp::path::full()
+                .and(warp::header::optional("x-const-api-model-route-mode"))
+                .map(move |path: warp::path::FullPath, mode: Option<String>| {
+                    if path.as_str() == "/v1/models" {
+                        return warp::reply::json(&serde_json::json!({"object":"list","data":[
+                            {"id":"platform-catalog","object":"model","owned_by":"platform"}
+                        ]})).into_response();
+                    }
+                    hits.fetch_add(1, SeqCst);
+                    if name == "platform" && mode.as_deref() != Some("exact-only") {
+                        return warp::reply::with_status("expected the exact model first", StatusCode::BAD_REQUEST).into_response();
+                    }
+                    if failed.load(SeqCst) {
+                        return warp::reply::with_status("upstream capacity exhausted", StatusCode::TOO_MANY_REQUESTS).into_response();
+                    }
+                    warp::reply::json(&serde_json::json!({"id":name,"object":"chat.completion","model":"model-a",
+                        "choices":[{"index":0,"message":{"role":"assistant","content":name},"finish_reason":"stop"}]})).into_response()
+                })
+        };
+        let local_failed = Arc::new(AtomicBool::new(false));
+        let platform_failed = Arc::new(AtomicBool::new(false));
+        let local_hits = Arc::new(AtomicUsize::new(0));
+        let platform_hits = Arc::new(AtomicUsize::new(0));
+        let (local_addr, local) = crate::bind_ephemeral!(
+            endpoint("local", local_failed.clone(), local_hits.clone()), ([127, 0, 0, 1], 0));
+        let (platform_addr, platform) = crate::bind_ephemeral!(
+            endpoint("platform", platform_failed.clone(), platform_hits.clone()), ([127, 0, 0, 1], 0));
+        let local = tokio::spawn(local);
+        let platform = tokio::spawn(platform);
+        let shared = model_catalog_test_shared(platform_addr, Duration::from_secs(5));
+        {
+            let mut cfg = shared.live_config.lock().unwrap();
+            cfg.channels = vec![local_model_channel(&["model-a"], &format!("http://{local_addr}/v1"))];
+            cfg.allow_model_equivalence = false;
+        }
+        let routes = crate::proxy_routes(shared.clone());
+        let post = || warp::test::request().method("POST").path("/v1/chat/completions")
+            .header("authorization", "Bearer sk-local-models")
+            .json(&serde_json::json!({"model":"model-a","messages":[{"role":"user","content":"hi"}]}));
+        let models = || warp::test::request().path("/v1/models")
+            .header("authorization", "Bearer sk-local-models");
+        for (mode, prefer_local, expect_local, expect_platform) in [
+            (DevRequestRoute::PlatformOnly, true, false, true),
+            (DevRequestRoute::LocalOnly, false, true, false),
+            (DevRequestRoute::Auto, false, true, true),
+        ] {
+            {
+                let mut cfg = shared.live_config.lock().unwrap();
+                cfg.development_request_route = mode;
+                cfg.prefer_local_supply = prefer_local;
+            }
+            let response = models().reply(&routes).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+            let ids = body["data"].as_array().unwrap();
+            assert_eq!(ids.iter().any(|m| m["id"] == "model-a"), expect_local, "{mode:?}");
+            assert_eq!(ids.iter().any(|m| m["id"] == "platform-catalog"), expect_platform, "{mode:?}");
+            let local_before = local_hits.load(SeqCst);
+            let platform_before = platform_hits.load(SeqCst);
+            let request = match mode {
+                DevRequestRoute::PlatformOnly => post().header(USE_LOCAL_SHORT_CIRCUIT_HEADER, "1"),
+                DevRequestRoute::LocalOnly => post().header(SKIP_LOCAL_SHORT_CIRCUIT_HEADER, "1"),
+                DevRequestRoute::Auto => post(),
+            };
+            assert_eq!(request.reply(&routes).await.status(), StatusCode::OK, "{mode:?}");
+            let use_local = mode == DevRequestRoute::LocalOnly;
+            assert_eq!(local_hits.load(SeqCst) - local_before, usize::from(use_local));
+            assert_eq!(platform_hits.load(SeqCst) - platform_before, usize::from(!use_local));
+            if mode == DevRequestRoute::Auto { continue; }
+            let failed = if use_local { &local_failed } else { &platform_failed };
+            let other_hits = if use_local { &platform_hits } else { &local_hits };
+            let before = other_hits.load(SeqCst);
+            failed.store(true, SeqCst);
+            assert_eq!(post().reply(&routes).await.status(), StatusCode::TOO_MANY_REQUESTS, "{mode:?}");
+            failed.store(false, SeqCst);
+            assert_eq!(other_hits.load(SeqCst), before, "{mode:?} crossed to the healthy side");
+        }
+        shared.live_config.lock().unwrap().development_request_route = DevRequestRoute::PlatformOnly;
+        let before_followups = (local_hits.load(SeqCst), platform_hits.load(SeqCst));
+        shared.local_resource_owners.bind_many(vec![LocalResourceOwner {
+            key: LocalResourceOwnerKey { surface: crate::surface::ApiSurface::OpenAi,
+                resource_type: "response".into(), resource_id: "resp_fixture".into() },
+            channel_id: "local-models".into(), route_model: "model-a".into(), updated_at_unix: now_unix(),
+        }]).await.unwrap();
+        let followup = warp::test::request().path("/v1/responses/resp_fixture")
+            .header("authorization", "Bearer sk-local-models").reply(&routes).await;
+        assert_eq!(followup.status(), StatusCode::CONFLICT);
+        let upload = warp::test::request().method("POST").path("/v1/files")
+            .header("authorization", "Bearer sk-local-models")
+            .header("content-type", "multipart/form-data; boundary=test").reply(&routes).await;
+        assert_eq!(upload.status(), StatusCode::NOT_IMPLEMENTED);
+        let gemini_upload = warp::test::request().method("PUT")
+            .path(&format!("{GEMINI_UPLOAD_SESSION_PREFIX}{}", "a".repeat(48)))
+            .header("authorization", "Bearer sk-local-models").reply(&routes).await;
+        assert_eq!(gemini_upload.status(), StatusCode::CONFLICT);
+        assert_eq!((local_hits.load(SeqCst), platform_hits.load(SeqCst)), before_followups);
+        shared.platform_api_key.lock().unwrap().clear();
+        let before = (local_hits.load(SeqCst), platform_hits.load(SeqCst));
+        assert_eq!(post().reply(&routes).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(models().reply(&routes).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!((local_hits.load(SeqCst), platform_hits.load(SeqCst)), before);
+        local.abort();
+        platform.abort();
     }
 
     #[test]
@@ -218,8 +434,9 @@
         let image_quota = HashMap::from([(
             crate::supplier::model_quota_route_key("openai-account-subscription", "gpt-image-2"),
             crate::supplier::LocalModelQuotaRouteState {
-                cooldown_until_unix: now + 60,
-                failed_at_unix: now,
+                runtime_cooldown_until_unix: now + 60,
+                runtime_failed_at_unix: now,
+                runtime_quota_failure: true,
                 ..Default::default()
             },
         )]);
@@ -260,8 +477,9 @@
             (
                 crate::supplier::model_quota_route_key("first", "model-a"),
                 crate::supplier::LocalModelQuotaRouteState {
-                    cooldown_until_unix: now + 60,
-                    failed_at_unix: now,
+                    runtime_cooldown_until_unix: now + 60,
+                    runtime_failed_at_unix: now,
+                    runtime_quota_failure: true,
                     ..Default::default()
                 },
             ),
@@ -956,6 +1174,26 @@
     #[tokio::test]
     async fn ready_local_route_wins_when_local_is_preferred() {
         assert_generation_route_preference(true, "local", 0, 1).await;
+    }
+
+    #[test]
+    fn websocket_prefers_platform_exact_before_a_local_compatible_model() {
+        let mut config = default_config();
+        config.prefer_local_supply = true;
+        config.account_device_api_key = "platform-device-key".into();
+        config.channels = vec![local_model_channel(&["model-b"], "http://127.0.0.1/v1")];
+        configure_model_compatibility_pair(&mut config, "model-a", "model-b");
+        let shared = ProxyShared::from_config(normalize_config(config), Client::new());
+        let select = |headers: &HeaderMap| select_responses_websocket_route(
+            &shared, &shared.config_snapshot(), headers, br#"{"model":"model-a","input":[]}"#,
+        );
+        assert!(matches!(select(&HeaderMap::new()),
+            ResponsesWebsocketRoute::Platform(PlatformModelRouteMode::ExactOnly)));
+        let mut headers = HeaderMap::new();
+        headers.insert(USE_LOCAL_SHORT_CIRCUIT_HEADER, "1".parse().unwrap());
+        assert!(matches!(select(&headers), ResponsesWebsocketRoute::HttpBridge("local_compatible_route")));
+        shared.platform_api_key.lock().unwrap().clear();
+        assert!(matches!(select(&HeaderMap::new()), ResponsesWebsocketRoute::HttpBridge("local_compatible_route")));
     }
 
     #[tokio::test]
@@ -2845,7 +3083,7 @@
         });
         let config = default_config();
         let response =
-            local_models_response(&config, crate::surface::ApiSurface::OpenAi, &[platform], false)
+            local_models_response(&config, crate::surface::ApiSurface::OpenAi, &[platform], false, "fallback")
                 .expect("platform response");
         let response = merge_local_models_response(
             response,
@@ -2944,7 +3182,7 @@
             "owned_by": "platform"
         });
         let response =
-            local_models_response(&config, crate::surface::ApiSurface::OpenAi, &[platform], false)
+            local_models_response(&config, crate::surface::ApiSurface::OpenAi, &[platform], false, "fallback")
                 .expect("platform response");
         let response = merge_local_models_response(
             response,
@@ -3010,7 +3248,7 @@
             let route = crate::surface::resolve_api_route("GET", path, false).unwrap();
             assert_eq!(route.operation, crate::surface::ApiOperation::GetModel, "{path}");
             let response =
-                local_model_control_response(&config, &route, &models, false)
+                local_model_control_response(&config, &route, &models, false, "fallback")
                     .expect("model detail response");
             assert_eq!(response.status(), StatusCode::OK, "{path}");
             let body = crate::test_body_bytes(response.into_body())
@@ -3071,6 +3309,7 @@
             crate::surface::ApiSurface::Anthropic,
             std::slice::from_ref(&model),
             false,
+            "fallback",
         )
         .expect("Anthropic model list");
         let body = crate::test_body_bytes(response.into_body())
@@ -3126,6 +3365,7 @@
             crate::surface::ApiSurface::OpenAi,
             std::slice::from_ref(&model),
             false,
+            "fallback",
         )
         .expect("OpenAI model list");
         let body = crate::test_body_bytes(response.into_body())
@@ -3156,7 +3396,7 @@
         ];
 
         let response =
-            local_models_response(&config, crate::surface::ApiSurface::Anthropic, &models, false)
+            local_models_response(&config, crate::surface::ApiSurface::Anthropic, &models, false, "fallback")
                 .expect("Anthropic model list");
         let body = crate::test_body_bytes(response.into_body())
             .await
@@ -3177,7 +3417,7 @@
     async fn local_missing_model_uses_native_error_shape() {
         let route = crate::surface::resolve_api_route("GET", "/anthropic/v1/models/missing", false)
             .unwrap();
-        let response = local_model_control_response(&default_config(), &route, &[], false)
+        let response = local_model_control_response(&default_config(), &route, &[], false, "fallback")
             .expect("missing model response");
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         assert!(response.headers().contains_key("x-request-id"));
@@ -3195,15 +3435,17 @@
         channel.set_source_driver(crate::source_driver::SourceDriverId::OpenAiApi);
         channel.v2.default_target.protocol = crate::protocol::kind::ProtocolKind::OpenAiChat;
         let tools = crate::protocol::openai_compatibility::ToolRequest::from_body(br#"{"tools":[{"type":"function"}],"reasoning_effort":"high"}"#);
-        assert_eq!(local_channel_protocol_fidelity_rank(&channel, "openai_chat", "gpt-6-astra", tools), None);
+        assert_eq!(local_channel_protocol_fidelity_rank(&channel, "openai_chat", "gpt-6-astra", || tools), None);
         let mut responses = channel.surface_bindings[0].protocols[0].clone();
         responses.protocol = "openai_responses".into();
         responses.preferred = false;
         channel.surface_bindings[0].protocols.push(responses);
-        assert_eq!(local_channel_protocol_fidelity_rank(&channel, "openai_chat", "gpt-6-astra", tools), Some(1));
-        assert_eq!(local_channel_protocol_fidelity_rank(&channel, "openai_chat", "gpt-6-astra", Default::default()), Some(0));
+        assert_eq!(local_channel_protocol_fidelity_rank(&channel, "openai_chat", "gpt-6-astra", || tools), Some(1));
+        assert_eq!(local_channel_protocol_fidelity_rank(&channel, "openai_chat", "gpt-6-astra", Default::default), Some(0));
         channel.set_source_driver(crate::source_driver::SourceDriverId::CustomEndpoint);
-        assert_eq!(local_channel_protocol_fidelity_rank(&channel, "openai_chat", "gpt-6-astra", tools), Some(0));
+        assert_eq!(local_channel_protocol_fidelity_rank(&channel, "openai_chat", "gpt-6-astra", || {
+            panic!("custom endpoints do not inspect the official OpenAI tool restrictions")
+        }), Some(0));
     }
 
     #[test]
@@ -3266,22 +3508,22 @@
         // An OpenAI Chat binding exists, but unmatched Responses actually uses
         // the Anthropic default, so this is cross-surface conversion, not rank 1.
         assert_eq!(
-            local_channel_protocol_fidelity_rank(&channel, "openai_responses", "shared-model", Default::default()),
+            local_channel_protocol_fidelity_rank(&channel, "openai_responses", "shared-model", Default::default),
             Some(2)
         );
-        assert_eq!(local_channel_protocol_fidelity_rank(&channel, "openai_chat", "shared-model", Default::default()), Some(0));
+        assert_eq!(local_channel_protocol_fidelity_rank(&channel, "openai_chat", "shared-model", Default::default), Some(0));
         channel.v2.default_target = crate::model::ChannelTarget {
             surface: crate::surface::ApiSurface::OpenAi,
             protocol: crate::protocol::kind::ProtocolKind::OpenAiChat,
         };
         assert_eq!(
-            local_channel_protocol_fidelity_rank(&channel, "openai_responses", "shared-model", Default::default()),
+            local_channel_protocol_fidelity_rank(&channel, "openai_responses", "shared-model", Default::default),
             Some(1)
         );
         // A model-specific gateway dialect overrides the channel-wide default.
         channel.set_source_driver(crate::source_driver::SourceDriverId::OpencodeZen);
-        assert_eq!(local_channel_protocol_fidelity_rank(&channel, "anthropic_messages", "claude-test", Default::default()), Some(0));
-        assert_eq!(local_channel_protocol_fidelity_rank(&channel, "openai_chat", "claude-test", Default::default()), Some(2));
+        assert_eq!(local_channel_protocol_fidelity_rank(&channel, "anthropic_messages", "claude-test", Default::default), Some(0));
+        assert_eq!(local_channel_protocol_fidelity_rank(&channel, "openai_chat", "claude-test", Default::default), Some(2));
     }
 
     #[test]

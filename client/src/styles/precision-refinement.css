@@ -597,6 +597,7 @@ textarea:focus-visible,
 :root[data-theme="dark"] .brand-badge-anythingllm img,
 :root[data-theme="dark"] .brand-badge-goose img,
 :root[data-theme="dark"] .brand-badge-mimocode img,
+:root[data-theme="dark"] .brand-badge-grok-build img,
 :root[data-theme="dark"] .brand-badge-grok img {
   filter: invert(0.84) brightness(1.02);
   opacity: 0.96;
@@ -1333,8 +1334,8 @@ textarea:focus-visible,
 }
 
 .channel-state {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
 }
 
 .call-status-dot {
@@ -1405,7 +1406,7 @@ textarea:focus-visible,
   margin-top: 5px;
 }
 
-.detail-drawer .supplier-proxy-control {
+.detail-drawer .supplier-connection-control {
   align-items: center;
   min-height: var(--control-height);
   margin-top: 5px;
@@ -1413,8 +1414,12 @@ textarea:focus-visible,
   font-size: 14px;
 }
 
-.detail-drawer .supplier-proxy-control input {
+.detail-drawer .supplier-connection-control input {
   margin: 0;
+}
+
+.detail-drawer .supplier-connection-control input:disabled {
+  opacity: 1;
 }
 
 .test-panel,
@@ -2011,6 +2016,17 @@ textarea:focus-visible,
   position: relative;
   inset-inline-start: 0;
   width: 100%;
+}
+
+.call-record-list:focus-visible {
+  outline: none;
+}
+
+@media (forced-colors: active) {
+  .call-record-list:focus-visible .call-record-row.active {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }
 
 /*

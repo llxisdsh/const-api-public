@@ -31,7 +31,6 @@ import {
   siAnthropic,
   siBaidu,
   siClaudecode,
-  siCursor,
   siGithubcopilot,
   siMeta,
   siPoe,
@@ -50,7 +49,7 @@ import {
 } from "simple-icons";
 import packageInfo from "../package.json";
 import { tauriAccountApi } from "./account/accountApi";
-import { emptyAccountStatus, type AccountAuthMode } from "./account/accountTypes";
+import { emptyAccountStatus, type AccountAuthMode, type AccountStatus } from "./account/accountTypes";
 import { useAccountCenter } from "./account/useAccountCenter";
 import {
   accessTestRequestPath,
@@ -126,6 +125,7 @@ import type {
   ChannelUpstreamTestResult,
   ClientConfig,
   ClientConfigV5Wire,
+  DevRequestRoute,
   CodexSessionScanResult,
   ConfirmDialogState,
   CopyField,
@@ -169,7 +169,6 @@ import {
   callLogCursorForRefresh,
   callSyncState,
   callSyncIsIncremental,
-  callRecordID,
   callRecordsCursorMs,
   mergeCallRecords,
   snapshotCursorMs,
@@ -188,21 +187,23 @@ import {
 } from "./channelOrdering";
 import {
   DEFAULT_CLAUDE_MODEL_SETTINGS,
+  claudeModelSettingsEqual,
   readClaudeModelSettings,
+  desktopMappingFromStatus,
   writeClaudeModelSettings,
   type ClaudeModelSettings,
 } from "./claudeModelSettings";
 import {
   SupplierChoiceCard
 } from "./components/AppControls";
-import { overlayAccessConfig, overlaySupplierConfig } from "./configScopes";
+import { configValuesEqual, overlayAccessConfig, overlaySupplierConfig } from "./configScopes";
 import { useDiagnostics, type DiagnosticIssue } from "./diagnostics";
 import {
   dismissGuidanceNotice,
   upsertGuidanceNotice,
   type GuidanceNotice,
 } from "./guidanceNotices";
-import { localizedError, tr } from "./i18n";
+import { currentAppLanguage, localizedError, tr } from "./i18n";
 import type { LanShareConnectionInfo } from "./lanShareConnectionInfo";
 import {
   localApiConnectionById,
@@ -210,13 +211,14 @@ import {
 } from "./localApiSurfaces";
 import { DEVELOPMENT_PROFILE, RELEASE_UPDATES_ENABLED, RELEASE_UPDATES_SUPPORTED } from "./runtimeProfile";
 import {
+  UI_REFRESH_THROTTLE_MS,
   UI_SNAPSHOT_AUTO_REFRESH_MS,
   createRefreshGate,
   startVisibilityPoll,
   type RefreshGate,
   type RefreshOptions,
 } from "./refreshPolicy";
-import { sourceDriverTitle } from "./sourceDriverPresentation";
+import { channelDisplayName, sourceDriverTitle } from "./sourceDriverPresentation";
 import {
   normalizeChannelV5,
   sourceDriverAllowsMarketSharing,
@@ -236,7 +238,6 @@ import {
   channelDetectionInputChanged,
   channelEditorSettingsChanged,
   channelRuntimeNeedsActivation,
-  finishSupplierDeletion,
   mergeEndpointDiscoveryConfig,
   reconcileDetectedDefaultModel,
   resolveDebugModelSelection,
@@ -339,8 +340,6 @@ export const SUPPLIER_PLATFORM_ACK_POLL_MS = 400;
 export const SUPPLIER_OPERATION_TIMEOUT_MS = 75_000;
 
 export const SUPPLIER_QUICK_OPERATION_TIMEOUT_MS = 20_000;
-
-export const SUBSCRIPTION_IMPORT_TIMEOUT_MS = 30_000;
 
 export const THEME_OPTIONS: Array<{ id: ThemePreference; icon: LucideIcon }> = [
   { id: "light", icon: Sun },
@@ -463,6 +462,7 @@ function modelCompatibilityStateFromPayload(payload: unknown): ModelCompatibilit
     source: typeof value.source === "string" ? value.source : "server",
     customized: value.customized === true,
     platformSyncAvailable: value.platform_sync_available !== false,
+    localModelReadinessPending: value.local_model_readiness_pending === true,
     baseReleaseId: typeof value.release_id === "string"
       ? value.release_id
       : typeof value.base_release_id === "string" ? value.base_release_id : "",
@@ -479,6 +479,20 @@ export function randomSimpleEnglishPrompt() {
 
 export function hasTauriRuntime() {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+// Vite can reload the renderer while the dev client is still running an older native binary.
+async function invokeChannelSave<T>(
+  command: "save_supplier_channel" | "save_local_channel_priorities",
+  args: Record<string, unknown>,
+  legacySave: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await invoke<T>(command, args);
+  } catch (error) {
+    if ((error instanceof Error ? error.message : error) !== `Command ${command} not found`) throw error;
+    return legacySave();
+  }
 }
 
 export function readSupplierQuotaSnapshots() {
@@ -741,6 +755,8 @@ export function sourceDriverCardPresentation(driver: SourceDriver): Pick<React.C
       return { icon: siAnthropic, fallback: MessageSquareText, tone: "var(--text)" };
     case "gemini":
       return { icon: null, customIcon: "gemini", fallback: BrainCircuit, tone: "#1d4ed8" };
+    case "antigravity":
+      return { icon: null, customIcon: "antigravity", fallback: BrainCircuit, tone: "var(--text)" };
     case "azure":
       return { icon: null, customIcon: "azure", fallback: Server, tone: "#0078d4" };
     case "bedrock":
@@ -770,7 +786,7 @@ export function sourceDriverCardPresentation(driver: SourceDriver): Pick<React.C
     case "kiro":
       return { icon: null, customIcon: "kiro", fallback: Code2, tone: "#9046ff" };
     case "cursor":
-      return { icon: siCursor, fallback: Code2, tone: "var(--text)" };
+      return { icon: null, customIcon: "grok-build", fallback: Code2, tone: "var(--text)" };
     case "copilot":
       return { icon: siGithubcopilot, fallback: Code2, tone: "var(--text)" };
     case "kilo":
@@ -826,7 +842,8 @@ export function sourceDriverCardPresentation(driver: SourceDriver): Pick<React.C
 
 export type AppTab = "access" | "supplier" | "about" | "account";
 
-type RoutingPreference = "prefer_local_supply" | "allow_model_equivalence" | "protect_outgoing_secrets" | "configure_image_skill";
+type RoutingSwitch = "prefer_local_supply" | "allow_model_equivalence" | "protect_outgoing_secrets" | "configure_image_skill";
+type RoutingPreference = RoutingSwitch | "development_request_route";
 
 type AppControllerOptions = {
   initialTab?: AppTab;
@@ -852,6 +869,9 @@ export function useAppController({
   const [savedConfig, setSavedConfig] = useState<ClientConfig>(emptyConfig);
 
   const [configActionBusy, setConfigActionBusy] = useState(false);
+  const [pendingPriorities, setPendingPriorities] = useState<Record<string, number> | null>(null);
+  const priorityChangesRef = useRef<Record<string, number> | null>(null);
+  const prioritySaveRef = useRef<Promise<boolean> | null>(null);
 
   const [routingPreferenceSaving, setRoutingPreferenceSaving] = useState<Partial<Record<RoutingPreference, boolean>>>({});
 
@@ -893,7 +913,7 @@ export function useAppController({
         if (activeCallLogRef.current?.source === "platform") closeCallLog();
         const reloaded = await reload();
         if (next.state === "signed_in" && reloaded) {
-          void ensureAutoStartup(reloaded.cfg, reloaded.st, reloaded.supplierSt);
+          void ensureAutoStartup(reloaded.cfg, reloaded.st, reloaded.supplierSt, next);
         }
       },
     });
@@ -909,8 +929,6 @@ export function useAppController({
   const [localChannelStats, setLocalChannelStats] = useState<UsageStat[]>([]);
 
   const [activeCallLog, setActiveCallLog] = useState<ActiveCallLog | null>(null);
-
-  const [selectedCallRecord, setSelectedCallRecord] = useState<CallRecord | null>(null);
 
   const [providers, setProviders] = useState<PlatformProvider[]>([]);
 
@@ -949,6 +967,11 @@ export function useAppController({
   const [claudeModelDraft, setClaudeModelDraft] = useState<ClaudeModelSettings>(
       () => ({ ...claudeModelSettings }),
     );
+  const [desktopMappingDraft, setDesktopMappingDraft] = useState<ClaudeModelSettings | null>(null);
+  const savedDesktopMapping = useMemo(() => desktopMappingFromStatus(
+    toolConfigStatuses["claude-desktop"]?.details?.tool_model_mapping,
+  ), [toolConfigStatuses["claude-desktop"]?.details?.tool_model_mapping]);
+  const desktopMappingChanged = desktopMappingDraft !== null && !claudeModelSettingsEqual(savedDesktopMapping, desktopMappingDraft);
 
   const toolOperationRunningRef = useRef<Record<string, boolean>>({});
 
@@ -990,7 +1013,7 @@ export function useAppController({
 
   const subscriptionOAuthActiveStateRef = useRef<string | null>(null);
 
-  const subscriptionOAuthExchangeInFlightRef = useRef(false);
+  const subscriptionImportInFlightRef = useRef(false);
 
   const [subscriptionCallbackInput, setSubscriptionCallbackInput] = useState("");
 
@@ -1016,17 +1039,11 @@ export function useAppController({
     }
   }, []);
 
-  const [selectedChannelId, setSelectedChannelId] = useState<string>("");
+  const [supplierSelection, setSupplierSelection] = useState<{ id?: string; detailOpen: boolean }>({
+      detailOpen: false,
+    });
 
   const [supplierAddOpen, setSupplierAddOpen] = useState(false);
-  const [newChannelMarketSharing, setNewChannelMarketSharing] = useState(true);
-
-  function openSupplierAdd() {
-    setNewChannelMarketSharing(true);
-    setSupplierAddOpen(true);
-  }
-
-  const [supplierDetailOpen, setSupplierDetailOpen] = useState(false);
 
   const [supplierStartingChannelId, setSupplierStartingChannelId] = useState<string | null>(null);
 
@@ -1040,7 +1057,9 @@ export function useAppController({
 
   const [modelAliasPreviewOpen, setModelAliasPreviewOpen] = useState(false);
 
-  const [modelCompatibilityPolicy, setModelCompatibilityPolicy] = useState<ModelCompatibilityPolicyState>(emptyModelCompatibilityPolicy);
+  const [modelCompatibilitySnapshot, setModelCompatibilitySnapshot] = useState(() => ({
+    context: "", policy: emptyModelCompatibilityPolicy(),
+  }));
 
   const [modelCompatibilityDraft, setModelCompatibilityDraft] = useState<ModelCompatibilityGroup[]>([]);
 
@@ -1169,8 +1188,6 @@ export function useAppController({
 
   const routingPreferenceSavesRef = useRef(new Map<RoutingPreference | "media_skill_tools", Promise<void>>());
 
-  const selectedCallRecordRef = useRef<CallRecord | null>(null);
-
   const activeCallLogRef = useRef<ActiveCallLog | null>(null);
 
   const platformCallSyncRef = useRef<CallSyncState>({});
@@ -1192,7 +1209,7 @@ export function useAppController({
   const supplierModelRefreshGatesRef = useRef(new Map<string, RefreshGate>());
 
   const hasChanges = useMemo(
-      () => JSON.stringify(config) !== JSON.stringify(savedConfig),
+      () => !configValuesEqual(config, savedConfig),
       [config, savedConfig],
     );
 
@@ -1244,15 +1261,23 @@ export function useAppController({
       [config.channels, config.supplier],
     );
 
+  const priorityChannels = useMemo(
+      () => pendingPriorities ? applyLocalPriorities(channels, pendingPriorities) : channelsByLocalPriority(channels),
+      [channels, pendingPriorities],
+    );
   const displayChannels = useMemo(
-      () => channelsVisibleInModelMarket(channelsByLocalPriority(channels), showDevelopmentPresentation),
-      [channels, showDevelopmentPresentation],
+      () => channelsVisibleInModelMarket(priorityChannels, showDevelopmentPresentation),
+      [priorityChannels, showDevelopmentPresentation],
     );
 
+  // Use the configured default until the user selects a row. Deletion explicitly clears it.
+  const selectedChannelId = supplierSelection.id ?? channels[0].id;
   const selectedChannel = displayChannels.find((channel) => channel.id === selectedChannelId)
     ?? displayChannels[0]
     ?? channels.find((channel) => channel.id === selectedChannelId)
     ?? channels[0];
+  const supplierDetailOpen = supplierSelection.detailOpen && selectedChannel.id === selectedChannelId;
+  const selectedChannelRowId = supplierSelection.id ?? selectedChannel.id;
 
   const selectedApiFormat = sanitizeApiFormat(selectedChannel.kind, selectedChannel.api_format);
 
@@ -1362,19 +1387,20 @@ export function useAppController({
       [platformSupplierNodes, providers],
     );
 
+  const displayLanguage = currentAppLanguage();
   const localDebugTargets = useMemo(
       () => debugTargetOptions("local_channel", channels, platformSupplierNodes, platformModels),
-      [channels, platformModels, platformSupplierNodes],
+      [channels, platformModels, platformSupplierNodes, displayLanguage],
     );
 
   const platformAutoDebugTargets = useMemo(
       () => debugTargetOptions("platform_auto", channels, platformSupplierNodes, platformModels),
-      [channels, platformModels, platformSupplierNodes],
+      [channels, platformModels, platformSupplierNodes, displayLanguage],
     );
 
   const platformNodeDebugTargets = useMemo(
       () => debugTargetOptions("platform_node", channels, platformSupplierNodes, platformModels),
-      [channels, platformModels, platformSupplierNodes],
+      [channels, platformModels, platformSupplierNodes, displayLanguage],
     );
 
   const debugTargetGroups = [
@@ -1422,16 +1448,13 @@ export function useAppController({
         if (!state) continue;
         const channelId = routeStatus.channel_id?.trim() ?? "";
         const channel = channels.find((item) => item.id === channelId);
-        const channelName = channel?.name
-          || channelId
-          || routeStatus.supplier_unit_id
-          || routeStatus.node_id
-          || tr("supplier.channel");
         const nextToastStatus = supplierRouteStatusToastSnapshot(routeStatus);
         const statusIdentity = supplierRouteStatusToastIdentity(routeStatus) || nextToastStatus.signature;
         const previousToastStatus = routeStatusToastMessagesRef.current.get(statusIdentity);
         routeStatusToastMessagesRef.current.set(statusIdentity, nextToastStatus);
         if (!shouldShowSupplierRouteStatusToast(previousToastStatus, nextToastStatus)) continue;
+        const channelName = channel ? channelDisplayName(channel)
+          : channelId || routeStatus.supplier_unit_id || routeStatus.node_id || tr("supplier.channel");
         const toastText = supplierRouteStatusToastText(routeStatus, channelName);
         if (toastText) showToast(toastText, supplierRouteStatusToastTone(routeStatus), 5200);
       }
@@ -1660,10 +1683,6 @@ export function useAppController({
     }, [account.status.state]);
 
   useEffect(() => {
-      selectedCallRecordRef.current = selectedCallRecord;
-    }, [selectedCallRecord]);
-
-  useEffect(() => {
       activeCallLogRef.current = activeCallLog;
     }, [activeCallLog]);
 
@@ -1704,11 +1723,10 @@ export function useAppController({
     }, []);
 
   useEffect(() => {
-      const nextChannels = config.channels.length > 0 ? config.channels : [channelFromSupplier("channel-1", config.supplier)];
-      if (!nextChannels.some((channel) => channel.id === selectedChannelId)) {
-        setSelectedChannelId(nextChannels[0]?.id ?? "");
+      if (selectedChannelId && !channels.some((channel) => channel.id === selectedChannelId)) {
+        clearRemovedSupplierSelection(selectedChannelId);
       }
-    }, [config.channels, config.supplier, selectedChannelId]);
+    }, [channels, selectedChannelId]);
 
   useEffect(() => {
       if (!supplierStatus.channels?.length) return;
@@ -1817,6 +1835,7 @@ export function useAppController({
     }, [themePreference]);
 
   useEffect(() => {
+      if (selectedChannelId === "") setSupplierModels([]);
       setSupplierTestResult({ status: "idle" });
       setShowSupplierSurfaceBindings(false);
       setShowSupplierProtocolDeclaration(false);
@@ -1881,8 +1900,14 @@ export function useAppController({
     }, [hasChanges]);
 
   const modelCompatibilityContext = [
-    savedConfig.listen, savedConfig.api_key, account.status.state, account.status.platform_id, account.status.user_id,
+    savedConfig.listen, savedConfig.api_key, account.statusReady, account.status.state, account.status.platform_id, account.status.user_id,
+    ...savedChannels.filter(c => c.enabled).map(channel => {
+      const health = supplierStatus.channels?.find(h => h.channel_id === channel.id);
+      return JSON.stringify([channel.id, health ? channelLocallyReady(channel, health) : null]);
+    }),
   ].join("\u0000");
+  const modelCompatibilityPolicy = useMemo(() => modelCompatibilitySnapshot.context === modelCompatibilityContext
+    ? modelCompatibilitySnapshot.policy : emptyModelCompatibilityPolicy(), [modelCompatibilitySnapshot, modelCompatibilityContext]);
 
   const refreshModelCompatibilityPolicy = React.useCallback(async (options: RefreshOptions = { throttle: true }) => {
       const pendingRead = modelCompatibilityRefreshRef.current?.inFlight;
@@ -1894,7 +1919,11 @@ export function useAppController({
       if (!refresh.gate.begin(options)) return;
 
       refresh.inFlight = (async () => {
-        setModelCompatibilityPolicy((current) => ({ ...current, status: "loading", error: undefined }));
+        setModelCompatibilitySnapshot(current => ({
+          context: modelCompatibilityContext,
+          policy: current.context === modelCompatibilityContext
+            ? { ...current.policy, status: "loading", error: undefined } : emptyModelCompatibilityPolicy("loading"),
+        }));
         try {
           // The native read can also sync a profile. Finish the previous context's read first.
           if (pendingRead) {
@@ -1904,7 +1933,7 @@ export function useAppController({
           const payload = await invoke("fetch_model_compatibility");
           if (modelCompatibilityRefreshRef.current !== refresh) return;
           const next = modelCompatibilityStateFromPayload(payload);
-          setModelCompatibilityPolicy(next);
+          setModelCompatibilitySnapshot({ context: modelCompatibilityContext, policy: next });
           setModelCompatibilityDraft(next.modelGroups.map((group) => ({
             ...group,
             aliases: [...(group.aliases ?? [])],
@@ -1913,7 +1942,9 @@ export function useAppController({
         } catch (error) {
           if (modelCompatibilityRefreshRef.current !== refresh) return;
           refresh.gate.reset();
-          setModelCompatibilityPolicy((current) => ({ ...current, status: "error", error: String(error) }));
+          setModelCompatibilitySnapshot(current => ({
+            context: modelCompatibilityContext, policy: { ...current.policy, status: "error", error: String(error) },
+          }));
         }
       })().finally(() => { refresh.inFlight = undefined; });
       return refresh.inFlight;
@@ -1923,9 +1954,9 @@ export function useAppController({
       void refreshModelCompatibilityPolicy();
       const timer = window.setInterval(() => {
         if (document.visibilityState === "visible") void refreshModelCompatibilityPolicy();
-      }, UI_SNAPSHOT_AUTO_REFRESH_MS);
+      }, modelCompatibilityPolicy.localModelReadinessPending ? UI_REFRESH_THROTTLE_MS : UI_SNAPSHOT_AUTO_REFRESH_MS);
       return () => window.clearInterval(timer);
-    }, [refreshModelCompatibilityPolicy]);
+    }, [refreshModelCompatibilityPolicy, modelCompatibilityPolicy.localModelReadinessPending]);
 
   useEffect(() => {
       if (tab === "access" && modelAliasPreviewOpen) return watchModelCompatibilityPolicy();
@@ -1945,7 +1976,8 @@ export function useAppController({
           },
         });
         const next = modelCompatibilityStateFromPayload(payload);
-        setModelCompatibilityPolicy(next);
+        if (modelCompatibilityRefreshRef.current?.context !== modelCompatibilityContext) return;
+        setModelCompatibilitySnapshot({ context: modelCompatibilityContext, policy: next });
         setModelCompatibilityDraft(next.modelGroups.map((group) => ({
           ...group,
           aliases: [...(group.aliases ?? [])],
@@ -1980,7 +2012,8 @@ export function useAppController({
           },
         });
         const next = modelCompatibilityStateFromPayload(payload);
-        setModelCompatibilityPolicy(next);
+        if (modelCompatibilityRefreshRef.current?.context !== modelCompatibilityContext) return;
+        setModelCompatibilitySnapshot({ context: modelCompatibilityContext, policy: next });
         setModelCompatibilityDraft(next.modelGroups.map((group) => ({
           ...group,
           aliases: [...(group.aliases ?? [])],
@@ -2083,7 +2116,7 @@ export function useAppController({
         return;
       }
       // Account restoration is independent of provider/configuration loading.
-      void account.actions.initializeStatus();
+      const restoredAccount = account.actions.initializeStatus();
       const result = await reload();
       startupConsoleInfo("[const-api][startup][ui] reload finished in %dms", Math.round(performance.now() - startedAt));
       if (!result) {
@@ -2093,7 +2126,7 @@ export function useAppController({
       }
       void refreshReleaseSourceStatus();
       // Refresh call records once, after local access startup completes.
-      void ensureAutoStartup(result.cfg, result.st, result.supplierSt);
+      void ensureAutoStartup(result.cfg, result.st, result.supplierSt, restoredAccount);
       if (!DEVELOPMENT_PROFILE) {
         void refreshAutostartStatus();
       }
@@ -2307,7 +2340,10 @@ export function useAppController({
       }
     }
 
-  async function ensureAutoStartup(cfg: ClientConfig, st: ProxyStatus, supplierSt: SupplierStatus) {
+  async function ensureAutoStartup(
+      cfg: ClientConfig, st: ProxyStatus, supplierSt: SupplierStatus,
+      restoredAccount: AccountStatus | Promise<AccountStatus | undefined>,
+    ) {
       const startedAt = performance.now();
       startupConsoleInfo("[const-api][startup][ui] ensureAutoStartup begin");
       if (cfg.proxy_auto_start && !st.running) {
@@ -2325,7 +2361,10 @@ export function useAppController({
       localEntryStartupCompleteRef.current = true;
       proxyStatusEpochRef.current += 1;
       setLocalEntryDiagnosticReady(true);
-      if (cfg.supplier_auto_start && !supplierSt.running) {
+      // Only market registration waits for authentication. The local proxy is ready independently.
+      const marketAccount = cfg.supplier_auto_start && !supplierSt.running && !supplierSt.starting
+        ? await restoredAccount : undefined;
+      if (marketAccount?.state === "signed_in" && marketAccount.endpoint_state === "online") {
         try {
           const supplierStartedAt = performance.now();
           setPendingSupplierChannelIds(sharedSupplierChannelIds(cfg));
@@ -2356,7 +2395,7 @@ export function useAppController({
       setConfigActionBusy(true);
       try {
         // A full access save/reload must observe any switches already being saved.
-        await Promise.all(routingPreferenceSavesRef.current.values());
+        await Promise.all([prioritySaveRef.current, ...routingPreferenceSavesRef.current.values()]);
         await action();
       } finally {
         proxyStatusEpochRef.current += 1;
@@ -2366,14 +2405,15 @@ export function useAppController({
     }
 
   async function saveRoutingPreference(
-      preference: RoutingPreference,
-      enabled: boolean,
+      ...[preference, value]: [RoutingSwitch, boolean] | ["development_request_route", DevRequestRoute]
     ) {
       if (configActionInFlightRef.current || routingPreferenceSavesRef.current.has(preference)) return;
       setRoutingPreferenceSaving((current) => ({ ...current, [preference]: true }));
       const saving = (async () => {
         try {
-          const actual = await invoke<boolean>("save_routing_preference", { preference, enabled });
+          const actual = preference === "development_request_route"
+            ? await invoke<DevRequestRoute>("set_development_request_route", { route: value })
+            : await invoke<boolean>("save_routing_preference", { preference, enabled: value });
           // Only this switch is committed. Preserve pending connection/channel
           // edits and unrelated settings saved while this request was in flight.
           configRef.current = { ...configRef.current, [preference]: actual };
@@ -2528,10 +2568,10 @@ export function useAppController({
           savedConfigRef.current = authoritative;
           setConfig(cancelled.config);
           setSavedConfig(authoritative);
-          setSelectedChannelId(cancelled.selectedChannelId);
-          if (cancelled.closeDetail) {
-            setSupplierDetailOpen(false);
-          }
+          setSupplierSelection((current) => ({
+            id: cancelled.selectedChannelId,
+            detailOpen: current.detailOpen && !cancelled.closeDetail,
+          }));
           showToast(tr("access.messages.changesCanceled"), "info");
         } catch (error) {
           showToast(tr("access.messages.reloadFailed", { error: localizedError(error) }), "error", 5200);
@@ -2583,31 +2623,37 @@ export function useAppController({
       });
     }
 
-  function confirmDiscardSelectedChanges() {
+  async function discardSelectedChanges() {
       if (!selectedChannelHasChanges) return true;
-      return askConfirm({
+      const confirmed = await askConfirm({
         title: tr("access.dialogs.discardTitle"),
         message: tr("access.dialogs.discardMessage"),
         confirmText: tr("access.dialogs.discardConfirm"),
         tone: "danger",
       });
+      if (confirmed) {
+        const saved = savedConfigRef.current;
+        setConfig((current) => overlayAccessConfig(saved, current, saved));
+      }
+      return confirmed;
+    }
+
+  function setSelectedChannelId(id: string) {
+      setSupplierSelection((current) => current.id === id ? current : { ...current, id });
+    }
+
+  function clearRemovedSupplierSelection(id: string) {
+      setSupplierSelection((current) => current.id === id ? { id: "", detailOpen: false } : current);
     }
 
   async function closeSupplierDetail() {
-      if (!(await confirmDiscardSelectedChanges())) return;
-      if (selectedChannelHasChanges) {
-        setConfig(savedConfig);
-      }
-      setSupplierDetailOpen(false);
+      if (!(await discardSelectedChanges())) return;
+      setSupplierSelection((current) => ({ ...current, detailOpen: false }));
     }
 
   async function openSupplierChannel(id: string) {
-      if (id !== selectedChannel.id && !(await confirmDiscardSelectedChanges())) return;
-      if (id !== selectedChannel.id && selectedChannelHasChanges) {
-        setConfig(savedConfig);
-      }
-      setSelectedChannelId(id);
-      setSupplierDetailOpen(true);
+      if (id !== selectedChannel.id && !(await discardSelectedChanges())) return;
+      setSupplierSelection({ id, detailOpen: true });
     }
 
   function openCallLog(
@@ -2631,7 +2677,6 @@ export function useAppController({
         history: source === "platform" ? platformCallSyncRef.current.history : undefined,
         hasMore: source === "platform" ? platformCallSyncRef.current.hasMore : undefined,
       });
-      setSelectedCallRecord(nextRecords[0] ?? null);
     }
 
   function updateActiveCallLog(source: CallLogSource, snapshot: Awaited<ReturnType<typeof refreshCallRecords>>) {
@@ -2641,8 +2686,6 @@ export function useAppController({
         : snapshot.localRecords;
       const incomingStats = source === "platform" ? snapshot.platformStats : snapshot.localStats;
       const refreshError = source === "platform" ? snapshot.platformError : snapshot.localError;
-      let nextSelected: CallRecord | null = null;
-      let didUpdate = false;
       setActiveCallLog((current) => {
         if (!current || current.source !== source) return current;
         const nextRecords = snapshot.incremental
@@ -2651,11 +2694,6 @@ export function useAppController({
         // Incremental records are a recent page, not a replacement for the
         // cumulative summary. Keep the last full summary until its next refresh.
         const nextStats = callLogStatsForRefresh(current.stats, incomingStats, snapshot.incremental);
-        const selectedId = selectedCallRecordRef.current ? callRecordID(selectedCallRecordRef.current) : "";
-        nextSelected = selectedId
-          ? nextRecords.find((record) => callRecordID(record) === selectedId) ?? nextRecords[0] ?? null
-          : nextRecords[0] ?? null;
-        didUpdate = true;
         return {
           ...current,
           records: nextRecords,
@@ -2668,9 +2706,6 @@ export function useAppController({
           hasMore: nextRecords.length >= 1000 || (source === "platform" ? snapshot.platformSync.hasMore : undefined),
         };
       });
-      if (didUpdate) {
-        setSelectedCallRecord(nextSelected);
-      }
     }
 
   async function refreshCallRecords(options: { silent?: boolean; source?: CallLogSource; afterMs?: number; incremental?: boolean } = {}) {
@@ -2867,7 +2902,6 @@ export function useAppController({
 
   function closeCallLog() {
       setActiveCallLog(null);
-      setSelectedCallRecord(null);
     }
 
   async function refreshAccount(options: { silent?: boolean } = {}) {
@@ -3290,6 +3324,7 @@ export function useAppController({
         operation: supplierChannelOperationLabel(kind),
       }));
       try {
+        if (prioritySaveRef.current) await prioritySaveRef.current;
         if (timeoutMs > 0) {
           await Promise.race([
             task(),
@@ -3334,7 +3369,7 @@ export function useAppController({
         return;
       }
 
-      const confirmed = await askConfirm(supplierDeleteConfirmation(channel.name || channel.id));
+      const confirmed = await askConfirm(supplierDeleteConfirmation(channelDisplayName(channel)));
       if (!confirmed) return;
 
       let preflightStatus: SupplierStatus;
@@ -3373,25 +3408,15 @@ export function useAppController({
           setSupplierStatus(stoppedStatus);
         }
 
-        const beforeDelete = configRef.current;
-        const beforeChannels = beforeDelete.channels.length > 0
-          ? beforeDelete.channels
-          : [channelFromSupplier("channel-1", beforeDelete.supplier)];
-        const remainingChannels = beforeChannels.filter((item) => item.id !== id);
-        const nextChannels = remainingChannels.length > 0
-          ? remainingChannels
-          : [channelFromSupplier("channel-1", emptyConfig.supplier)];
-        const next = normalizeConfigForSave({
-          ...beforeDelete,
-          channels: nextChannels,
-          supplier: supplierFromChannel(nextChannels[0]),
-        });
+        const baseline = savedConfigRef.current;
+        const remaining = configWithoutSupplierChannel(baseline, id);
         try {
-          await persistConfig(next);
+          const saved = hydrateClientConfigV5(await writeSupplierChannels(remaining.channels, baseline.channels));
+          // The user can open and edit another channel while the deletion is being saved.
+          const draft = configWithoutSupplierChannel(configRef.current, id);
+          const withAccess = overlayAccessConfig(saved, draft, baseline);
+          applySavedSupplierConfig(saved, overlaySupplierConfig(withAccess, draft, remaining));
         } catch (error) {
-          configRef.current = beforeDelete;
-          setConfig(beforeDelete);
-          setSelectedChannelId(id);
           throw new Error(
             stoppedRuntime
               ? tr("supplier.messages.deleteConfigFailedAfterStop", { error: localizedError(error) })
@@ -3399,11 +3424,7 @@ export function useAppController({
           );
         }
 
-        const deletionState = finishSupplierDeletion(nextChannels);
-        if (deletionState.closeDetail) setSupplierDetailOpen(false);
-        setSelectedChannelId(deletionState.selectedChannelId);
-        setSupplierModels(deletionState.models);
-        setSupplierTestResult({ status: "idle" });
+        clearRemovedSupplierSelection(id);
         setSupplierQuotaSnapshots((current) => {
           if (!Object.prototype.hasOwnProperty.call(current, id)) return current;
           const nextSnapshots = { ...current };
@@ -3411,7 +3432,7 @@ export function useAppController({
           writeSupplierQuotaSnapshots(nextSnapshots);
           return nextSnapshots;
         });
-        showToast(supplierDeletedNotice(channel.name || channel.id, stoppedRuntime), "info");
+        showToast(supplierDeletedNotice(channelDisplayName(channel), stoppedRuntime), "info");
       }, 0);
     }
 
@@ -3455,22 +3476,87 @@ export function useAppController({
         .map((channel) => channel.id);
     }
 
+  function configWithoutSupplierChannel(config: ClientConfig, id: string): ClientConfig {
+      const channels = config.channels.filter((channel) => channel.id !== id);
+      if (!channels.length) return normalizeConfigForSave({ ...config, channels, supplier: emptyConfig.supplier });
+      return { ...config, channels, supplier: supplierFromChannel(channels[0]) };
+    }
+
+  function writeSupplierChannels(channels: ChannelConfig[], baseChannels: ChannelConfig[]) {
+      return invoke<ClientConfigV5Wire>("save_supplier_config", {
+        channels: channels.map(channelV5FromRenderer),
+        baseChannels: baseChannels.map(channelV5FromRenderer),
+      });
+    }
+
+  function applySavedSupplierConfig(saved: ClientConfig, draft: ClientConfig) {
+      configRef.current = draft;
+      savedConfigRef.current = saved;
+      setConfig(draft);
+      setSavedConfig(saved);
+    }
+
+  function savedSupplierChannel(id: string) {
+      const channel = savedConfigRef.current.channels.find((item) => item.id === id);
+      if (!channel) throw new Error(tr("supplier.messages.channelMissing"));
+      return channel;
+    }
+
+  function applySavedSupplierChannel(saved: ChannelConfig, submitted: ChannelConfig) {
+      const replace = (config: ClientConfig, channel: ChannelConfig) => {
+        const channels = config.channels.map((item) => item.id === channel.id ? channel : item);
+        return {
+          ...config, channels,
+          supplier: channels.length ? supplierFromChannel(channels[0]) : config.supplier,
+          supplier_auto_start: channels.some(channelIsPlatformPooled),
+        };
+      };
+      const draft = configRef.current;
+      const current = draft.channels.find((item) => item.id === saved.id);
+      let next = saved;
+      if (current && current !== submitted && channelEditorSettingsChanged(submitted, current)) {
+        if (channelDetectionInputChanged(submitted, current)) {
+          // The new connection needs its own validation.
+          next = { ...current, enabled: saved.enabled, share_enabled: saved.share_enabled, local_priority: saved.local_priority };
+        } else {
+          // Replay only edits made during the save onto the authoritative catalog.
+          const edits = Object.entries(current).filter(([key, value]) =>
+            !configValuesEqual(value, submitted[key as keyof ChannelConfig]));
+          next = projectRendererChannel({ ...saved, ...Object.fromEntries(edits), local_priority: saved.local_priority });
+        }
+      }
+      applySavedSupplierConfig(replace(savedConfigRef.current, saved), replace(draft, next));
+    }
+
+  async function persistSupplierChannel(
+      channel: ChannelConfig, baseline: ChannelConfig, submitted: ChannelConfig = baseline,
+    ) {
+      // A submitted form can still display the optimistic priority of a rejected move.
+      channel = { ...channel, local_priority: baseline.local_priority };
+      const reuseModelEvidence = channel.model_capability_evidence === baseline.model_capability_evidence;
+      const wireChannel = (item: ChannelConfig) => channelV5FromRenderer(
+        reuseModelEvidence ? { ...item, model_capability_evidence: [] } : item,
+      );
+      const wire = await invokeChannelSave<ChannelConfigV5>("save_supplier_channel", {
+        channel: wireChannel(channel), baseChannel: wireChannel(baseline), reuseModelEvidence,
+      }, async () => {
+        const legacy = await writeSupplierChannels([channel], [baseline]);
+        const saved = legacy.channels.find((item) => item.id === channel.id);
+        if (!saved) throw new Error(tr("supplier.messages.channelMissing"));
+        return saved;
+      });
+      applySavedSupplierChannel(rendererChannelFromV5(wire), submitted);
+    }
+
   async function persistConfig(next: ClientConfig) {
       const normalized = normalizeConfigForSave(next);
       const baseline = savedConfigRef.current;
       configRef.current = normalized;
       setConfig(normalized);
-      const wire = await invoke<ClientConfigV5Wire>("save_supplier_config", {
-        channels: normalized.channels.map(channelV5FromRenderer),
-        baseChannels: baseline.channels.map(channelV5FromRenderer),
-      });
-      const authoritative = hydrateClientConfigV5(wire);
-      const nextDraft = overlayAccessConfig(authoritative, normalized, baseline);
-      configRef.current = nextDraft;
-      savedConfigRef.current = authoritative;
-      setConfig(nextDraft);
-      setSavedConfig(authoritative);
-      return nextDraft;
+      const saved = hydrateClientConfigV5(await writeSupplierChannels(normalized.channels, baseline.channels));
+      const draft = overlayAccessConfig(saved, normalized, baseline);
+      applySavedSupplierConfig(saved, draft);
+      return draft;
     }
 
   async function saveLocalChannelPriorities(priorities: Readonly<Record<string, number>>): Promise<boolean> {
@@ -3478,25 +3564,43 @@ export function useAppController({
         showToast(tr("supplier.messages.saveBeforeReorder"), "info", 4200);
         return false;
       }
-      let saved = false;
-      await runConfigAction(async () => {
-        const previous = configRef.current;
-        try {
-          const channels = applyLocalPriorities(previous.channels, priorities);
-          await persistConfig({
-            ...previous,
-            channels,
-          });
-          saved = true;
-        } catch (error) {
-          configRef.current = previous;
-          setConfig(previous);
-          showToast(tr("supplier.messages.reorderFailed", {
-            error: localizedError(error),
-          }), "error", 5200);
+      if (configActionInFlightRef.current || supplierChannelOperationRef.current) return false;
+      const latest = { ...priorityChangesRef.current, ...priorities };
+      priorityChangesRef.current = latest;
+      setPendingPriorities(latest);
+      if (prioritySaveRef.current) return prioritySaveRef.current;
+
+      // Each pending patch includes all moves since the first drop, so a later
+      // drop can still be committed if an earlier disk write failed.
+      async function flush() {
+        let success = false;
+        while (priorityChangesRef.current) {
+          const patch = priorityChangesRef.current;
+          try {
+            await invokeChannelSave<void>("save_local_channel_priorities", { priorities: patch }, async () => {
+              const baseline = savedConfigRef.current.channels;
+              await writeSupplierChannels(applyLocalPriorities(baseline, patch), baseline);
+            });
+            const update = (cfg: ClientConfig) => {
+              const channels = applyLocalPriorities(cfg.channels, patch);
+              return { ...cfg, channels, supplier: channels[0] ? supplierFromChannel(channels[0]) : cfg.supplier };
+            };
+            applySavedSupplierConfig(update(savedConfigRef.current), update(configRef.current));
+            success = true;
+          } catch (error) {
+            success = false;
+            if (priorityChangesRef.current === patch) {
+              showToast(tr("supplier.messages.reorderFailed", { error: localizedError(error) }), "error", 5200);
+            }
+          }
+          if (priorityChangesRef.current === patch) priorityChangesRef.current = null;
         }
-      });
-      return saved;
+        setPendingPriorities(null);
+        prioritySaveRef.current = null;
+        return success;
+      }
+      prioritySaveRef.current = flush();
+      return prioritySaveRef.current;
     }
 
   function rememberDetectedQuota(channelId: string, observation: ChannelDetectionResult | SupplierChannelHealth) {
@@ -3528,6 +3632,7 @@ export function useAppController({
     }
 
   async function saveSupplierChanges(channelArg: ChannelConfig = selectedChannel, forceDetection = false) {
+      const submittedDraft = configRef.current.channels.find((item) => item.id === channelArg.id);
       const persistedChannel = savedConfigRef.current.channels.find(
         (candidate) => candidate.id === channelArg.id,
       );
@@ -3571,21 +3676,18 @@ export function useAppController({
           if (!persistedOriginal && needsDetection && !validationWarning) {
             channel = { ...channel, enabled: true };
           }
-          let currentChannels = configRef.current.channels;
-          if (channel.id !== channelArg.id && persistedOriginal) {
-            currentChannels = currentChannels.map(
-              (item) => item.id === channelArg.id ? persistedOriginal : item,
-            );
+          if (persistedOriginal && channel.id === channelArg.id) {
+            await persistSupplierChannel(channel, persistedOriginal, submittedDraft);
+          } else {
+            let currentChannels = configRef.current.channels;
+            if (persistedOriginal) {
+              currentChannels = currentChannels.map((item) => item.id === channelArg.id ? persistedOriginal : item);
+            }
+            currentChannels = currentChannels.some((item) => item.id === channel.id)
+              ? currentChannels.map((item) => item.id === channel.id ? channel : item)
+              : [...currentChannels, channel];
+            await persistConfig({ ...configRef.current, channels: currentChannels });
           }
-          currentChannels = currentChannels.some((item) => item.id === channel.id)
-            ? currentChannels.map((item) => item.id === channel.id ? channel : item)
-            : [...currentChannels, channel];
-          const next = normalizeConfigForSave({
-            ...configRef.current,
-            channels: currentChannels,
-            supplier: supplierFromChannel(currentChannels[0]),
-          });
-          await persistConfig(next);
           channelPersisted = true;
           if (needsDetection) {
             // Read the saved channel's effective group snapshot, including retained
@@ -3598,7 +3700,9 @@ export function useAppController({
             showToast(tr("supplier.messages.savedRuntimeValidationFailed", { error: validationWarning }), "error", 6200);
             return;
           }
-          if (channelIsPlatformPooled(channel) && (supplierStatus.running || supplierStatus.starting || (!persistedOriginal && accountStateRef.current === "signed_in"))) {
+          const newChannelCanRegister = !persistedOriginal
+            && accountStateRef.current === "signed_in" && account.status.endpoint_state === "online";
+          if (channelIsPlatformPooled(channel) && (supplierStatus.running || supplierStatus.starting || newChannelCanRegister)) {
             if (needsDetection || channelRuntimeNeedsActivation(persistedOriginal, channel)) {
               const ensured = await startSupplierChannelRuntime(channel.id);
               const finalSupplierStatus = await waitForSupplierPlatformAck(channel.id, ensured);
@@ -3682,10 +3786,8 @@ export function useAppController({
 
   async function waitForSupplierPlatformAck(channelId: string, initialStatus: SupplierStatus) {
       let latest = initialStatus;
-      if (accountStateRef.current !== "signed_in") return latest;
-
       const deadline = Date.now() + SUPPLIER_PLATFORM_ACK_TIMEOUT_MS;
-      while (Date.now() < deadline) {
+      while ((latest.running || latest.starting) && accountStateRef.current === "signed_in" && Date.now() < deadline) {
         const channelTransport = supplierChannelTransportForChannel(latest, channelId);
         if (
           isEstablishedSupplierTransport(channelTransport?.active_transport)
@@ -3710,38 +3812,22 @@ export function useAppController({
         setSupplierStartingChannelId(channelArg.id);
         setSupplierTestResult({ status: "running", model: targetModel });
         try {
-          const stagedChannel = { ...channelArg, enabled: false };
-          const currentChannels = channels.map(
-            (item) => item.id === stagedChannel.id ? stagedChannel : item,
-          );
-          await persistConfig({
-            ...config,
-            channels: currentChannels,
-            supplier: supplierFromChannel(currentChannels[0]),
-          });
-          const st = await activateSupplierChannelRuntime(stagedChannel.id);
+          // Activation reads the saved disabled channel and commits it after its check.
+          const original = savedSupplierChannel(channelArg.id);
+          const st = await activateSupplierChannelRuntime(original.id);
           setSupplierStatus(st);
           const latest = await invoke<ClientConfigV5Wire>("get_config");
-          const normalizedLatest = hydrateClientConfigV5(latest);
-          const nextDraft = overlayAccessConfig(
-            normalizedLatest,
-            configRef.current,
-            savedConfigRef.current,
-          );
-          configRef.current = nextDraft;
-          savedConfigRef.current = normalizedLatest;
-          setConfig(nextDraft);
-          setSavedConfig(normalizedLatest);
-          const activatedChannel = normalizedLatest.channels.find(
-            (item) => item.id === stagedChannel.id,
-          ) ?? stagedChannel;
+          const activated = latest.channels.find((item) => item.id === original.id);
+          if (!activated) throw new Error(tr("supplier.messages.channelMissing"));
+          const activatedChannel = rendererChannelFromV5(activated);
+          applySavedSupplierChannel(activatedChannel, original);
           const channelHealth = st.channels?.find(
-            (item) => item.channel_id === stagedChannel.id,
+            (item) => item.channel_id === original.id,
           );
           if (!channelHealth || channelHealth.status !== "available") {
             throw new Error(channelHealth?.message || tr("supplier.messages.liveValidationFailed"));
           }
-          rememberDetectedQuota(stagedChannel.id, channelHealth);
+          rememberDetectedQuota(original.id, channelHealth);
           setSupplierModels(activatedChannel.models);
           setSupplierTestResult({
             status: "success",
@@ -3771,7 +3857,7 @@ export function useAppController({
       if (enabled && !await askConfirm({
         title: tr("supplier.shareToMarket"),
         message: tr("supplier.shareConfirmation", {
-          name: channel.name,
+          name: channelDisplayName(channel),
           models: channel.models.slice(0, 5).map(modelDisplayName).join(", ") + (channel.models.length > 5 ? "…" : ""),
           count: channel.models.length,
           ratio: channel.price_ratio,
@@ -3799,38 +3885,14 @@ export function useAppController({
   async function stopSelectedChannel(channel = selectedChannel) {
       await runSupplierChannelOperation(channel.id, "disabling", async () => {
         try {
-          const nextChannels = channels.map((item) => item.id === channel.id ? { ...item, enabled: false } : item);
-          const runningChannelIds = runnableChannelIds(activeSupplierChannelIds(channel.id), { ...config, channels: nextChannels });
+          const original = savedSupplierChannel(channel.id);
+          const runningChannelIds = runnableChannelIds(activeSupplierChannelIds(channel.id), savedConfigRef.current);
           const shouldKeepSupplierRunning = runningChannelIds.length > 0;
-          const next = normalizeConfigForSave({
-            ...config,
-            supplier_auto_start: shouldKeepSupplierRunning,
-            channels: nextChannels,
-            supplier: supplierFromChannel(nextChannels[0]),
-          });
-          await persistConfig(next);
+          await persistSupplierChannel({ ...original, enabled: false }, original);
           const st = await stopSupplierChannelRuntime(channel.id);
-          if (!shouldKeepSupplierRunning) {
-            setSupplierStatus(st);
-            showToast(tr("supplier.messages.channelDisabled", {
-              channel: channel.name || channel.id,
-            }), "info");
-            return;
-          }
           setSupplierStatus(st);
-          const latest = await invoke<ClientConfigV5Wire>("get_config");
-          const normalizedLatest = hydrateClientConfigV5(latest);
-          const nextDraft = overlayAccessConfig(
-            normalizedLatest,
-            configRef.current,
-            savedConfigRef.current,
-          );
-          configRef.current = nextDraft;
-          savedConfigRef.current = normalizedLatest;
-          setConfig(nextDraft);
-          setSavedConfig(normalizedLatest);
-          showToast(tr("supplier.messages.channelDisabledOthersContinue", {
-            channel: channel.name || channel.id,
+          showToast(tr(shouldKeepSupplierRunning ? "supplier.messages.channelDisabledOthersContinue" : "supplier.messages.channelDisabled", {
+            channel: channelDisplayName(channel),
           }), "info");
         } catch (error) {
           setSupplierStatus((current) => ({ ...current, starting: false }));
@@ -3852,16 +3914,12 @@ export function useAppController({
       if (!refreshGate.begin(options)) return;
       const started = await runSupplierChannelOperation(selectedChannel.id, "refreshing", async () => {
         try {
-          const detection = await invoke<ChannelDetectionResult>("refresh_channel_upstream", { channel: selectedChannel });
+          const original = savedSupplierChannel(selectedChannel.id);
+          const detection = await invoke<ChannelDetectionResult>("refresh_channel_upstream", { channel: original });
           setSupplierModels(detection.models);
-          const detectedChannel = applyChannelDetection(selectedChannel, detection);
+          const detectedChannel = applyChannelDetection(original, detection);
           rememberDetectedQuota(detectedChannel.id, detection);
-          const currentChannels = channels.map((item) => item.id === detectedChannel.id ? detectedChannel : item);
-          await persistConfig({
-            ...config,
-            channels: currentChannels,
-            supplier: supplierFromChannel(currentChannels[0]),
-          });
+          await persistSupplierChannel(detectedChannel, original);
           if (channelIsPlatformPooled(detectedChannel) && (supplierStatus.running || supplierStatus.starting)) {
             const refreshed = await invoke<SupplierStatus>("refresh_supplier_registration");
             supplierStatusRef.current = refreshed;
@@ -4404,6 +4462,10 @@ export function useAppController({
             action: backendAction,
             protocol: backendAction === "apply" ? protocol : undefined,
             claudeModelSettings: effectiveClaudeSettings,
+            toolModelMapping: tool === "claude-desktop" && backendAction === "apply" && !appliedSelections
+                && (desktopMappingChanged || toolConfigStatuses[tool]?.details?.tool_model_mapping_needs_repair === "true")
+              ? Object.fromEntries(Object.entries(desktopMappingDraft ?? savedDesktopMapping).filter(([, target]) => target !== ""))
+              : undefined,
             codexModelSource: tool === "codex" && backendAction === "apply"
               ? appliedSelections?.codexModelSource ?? codexModelSource : undefined,
             confirmationToken: confirmationToken,
@@ -4648,6 +4710,9 @@ export function useAppController({
         if (effectiveClaudeSettings) {
           storeAppliedClaudeModelSettings(effectiveClaudeSettings);
         }
+        if (tool === "claude-desktop" && !appliedSelections && refreshedStatus) {
+          setDesktopMappingDraft(current => current === desktopMappingDraft ? null : current);
+        }
         return true;
       } catch (error) {
         if (
@@ -4664,6 +4729,7 @@ export function useAppController({
         await refreshSingleToolConfigStatus(tool, effectiveClaudeSettings, false).catch(() => {});
         if (
           restartAfterConfig
+          && !(tool === "claude-desktop" && desktopMappingChanged && !appliedSelections)
           && toolConfigCanLaunchExistingAfterFailure(error)
         ) {
           try {
@@ -4849,6 +4915,7 @@ export function useAppController({
         if (resetClaudeSettings) {
           storeAppliedClaudeModelSettings(resetClaudeSettings);
         }
+        if (tool === "claude-desktop") setDesktopMappingDraft(null);
         try {
           updateToolOperationLabel(tool, tr("toolOperations.progress.refreshStatus"));
           const checked = await refreshSingleToolConfigStatus(tool, resetClaudeSettings);
@@ -4996,6 +5063,7 @@ export function useAppController({
                 if (card.tool === "claude") {
                   storeAppliedClaudeModelSettings({ ...DEFAULT_CLAUDE_MODEL_SETTINGS });
                 }
+                if (card.tool === "claude-desktop") setDesktopMappingDraft(null);
                 updateToolOperationLabel(card.tool, tr("toolOperations.progress.refreshStatus"));
                 const checked = await refreshSingleToolConfigStatus(
                   card.tool,
@@ -5097,9 +5165,9 @@ export function useAppController({
     }
 
   function openSubscriptionWizard(provider: SubscriptionProvider, useSystemProxy: boolean) {
+      if (subscriptionImportInFlightRef.current) return;
       const previousState = subscriptionOAuthActiveStateRef.current;
       subscriptionOAuthActiveStateRef.current = null;
-      subscriptionOAuthExchangeInFlightRef.current = false;
       if (previousState) {
         void cancelAutomaticSubscriptionCallback(previousState);
       }
@@ -5170,7 +5238,9 @@ export function useAppController({
         message: tr("subscriptionImport.progress.creatingLink"),
       });
       try {
-        const session = await invoke<SubscriptionOAuthSession>("create_subscription_oauth_session", { provider });
+        const session = await invoke<SubscriptionOAuthSession>("create_subscription_oauth_session", {
+          provider, ...(provider === "antigravity" ? { useSystemProxy: subscriptionProxyRef.current } : {}),
+        });
         setSubscriptionWizardProvider(provider);
         setSubscriptionWizardOpen(true);
         setSubscriptionOAuthSession(session);
@@ -5191,7 +5261,9 @@ export function useAppController({
           });
         }
         void invoke<void>("open_external_url", { url: session.auth_url }).catch(() => {
-          // The authorization URL remains visible and copyable when opening fails.
+          if (provider === "antigravity" && subscriptionOAuthActiveStateRef.current === session.state) {
+            setSubscriptionWizardProgress({ tone: "info", message: tr("supplier.agySetup.browserFallback") });
+          }
         });
       } catch (error) {
         setSubscriptionWizardProgress({ tone: "error", message: localizedError(error) });
@@ -5209,7 +5281,7 @@ export function useAppController({
         return;
       }
       if (!retryChannel && !subscriptionCallbackInput.trim()) {
-        showToast(tr("subscriptionImport.pasteCallback"), "error");
+        showToast(tr(session?.provider === "antigravity" ? "subscriptionImport.agyPasteCode" : "subscriptionImport.pasteCallback"), "error");
         return;
       }
       await completeSubscriptionOAuth(session, subscriptionCallbackInput, retryChannel);
@@ -5220,21 +5292,15 @@ export function useAppController({
       callback: string,
       retryChannel: ChannelConfigV5 | null,
     ) {
-      if (subscriptionOAuthExchangeInFlightRef.current) return;
       if (!retryChannel && (!session || !callback.trim())) return;
-      subscriptionOAuthExchangeInFlightRef.current = true;
-      setSubscriptionWizardBusy(true);
-      setSubscriptionWizardProgress({
-        tone: "info",
-        message: retryChannel
-          ? tr("subscriptionImport.progress.rechecking")
-          : tr("subscriptionImport.progress.exchanging"),
-      });
-      if (session) {
-        void cancelAutomaticSubscriptionCallback(session.state);
-      }
-      try {
-        const channel = retryChannel ?? await invoke<ChannelConfigV5>("exchange_subscription_oauth_code", {
+      const progress = retryChannel
+        ? tr("subscriptionImport.progress.rechecking")
+        : tr(session?.provider === "antigravity" ? "subscriptionImport.progress.agyExchanging" : "subscriptionImport.progress.exchanging");
+      await runSubscriptionImport(progress, async () => {
+        if (session && session.provider !== "antigravity") {
+          void cancelAutomaticSubscriptionCallback(session.state);
+        }
+        return retryChannel ?? invoke<ChannelConfigV5>("exchange_subscription_oauth_code", {
           provider: session!.provider,
           codeOrCallback: callback,
           state: session!.state,
@@ -5242,33 +5308,7 @@ export function useAppController({
           redirectUri: session!.redirect_uri,
           useSystemProxy: subscriptionProxyRef.current,
         });
-        setSubscriptionImportRetryChannel(channel);
-        const finalizedChannel = await finalizePreparedSubscriptionChannel(channel);
-        setSubscriptionImportRetryChannel(finalizedChannel);
-        setSubscriptionWizardProgress({
-          tone: "info",
-          message: tr("subscriptionImport.progress.validating"),
-        });
-        await withUiTimeout(
-          addImportedSubscriptionChannel(finalizedChannel),
-          SUBSCRIPTION_IMPORT_TIMEOUT_MS,
-          tr("subscriptionImport.timeout"),
-        );
-        closeSubscriptionWizard();
-      } catch (error) {
-        const timedOut = error instanceof Error && error.message === tr("subscriptionImport.timeout");
-        const message = timedOut ? tr("subscriptionImport.timeout") : localizedError(error);
-        setSubscriptionWizardProgress({
-          tone: "error",
-          message: timedOut
-            ? tr("subscriptionImport.timeoutCallbackHint")
-            : tr("subscriptionImport.incomplete", { error: localizedError(error) }),
-        });
-        showToast(message, "error", timedOut ? 7200 : 6200);
-      } finally {
-        subscriptionOAuthExchangeInFlightRef.current = false;
-        setSubscriptionWizardBusy(false);
-      }
+      });
     }
 
   async function importSubscriptionOAuthFromClipboard() {
@@ -5284,9 +5324,9 @@ export function useAppController({
       }
       // Clipboard permission/read can outlive a closed or replaced wizard,
       // including a proxy change that requires a fresh authorization attempt.
-      if (subscriptionOAuthActiveStateRef.current !== session.state) return;
+      if (subscriptionOAuthActiveStateRef.current !== session.state || subscriptionImportInFlightRef.current) return;
       if (!callback) {
-        showToast(tr("subscriptionImport.clipboardEmptyFallback"), "info", 3600, false);
+        showToast(tr(session.provider === "antigravity" ? "subscriptionImport.agyPasteCode" : "subscriptionImport.clipboardEmptyFallback"), "info", 3600, false);
         return;
       }
       replaceSubscriptionDraftInput("callback", callback);
@@ -5305,46 +5345,47 @@ export function useAppController({
       // A newly read/authorized credential starts its own import. Only the
       // explicit retry action may resume an earlier prepared account.
       const retryChannel = tokenJson === undefined ? subscriptionImportRetryChannel : null;
-      if (tokenJson !== undefined) {
-        discardPendingSubscriptionImport();
-        setSubscriptionImportRetryChannel(null);
-      }
       const requestedTokenJson = tokenJson ?? subscriptionTokenJson;
       if (!retryChannel && !requestedTokenJson.trim()) {
         showToast(tr("subscriptionImport.pasteTokenJson"), "error");
         return;
       }
-      setSubscriptionWizardBusy(true);
-      setSubscriptionWizardProgress({
-        tone: "info",
-        message: tr("subscriptionImport.progress.savingAndValidating"),
-      });
-      try {
-        const channel = retryChannel ?? await invoke<ChannelConfigV5>("import_subscription_token_json", {
+      await runSubscriptionImport(tr("subscriptionImport.progress.savingAndValidating"), async () => {
+        if (tokenJson !== undefined) {
+          discardPendingSubscriptionImport();
+          setSubscriptionImportRetryChannel(null);
+        }
+        return retryChannel ?? invoke<ChannelConfigV5>("import_subscription_token_json", {
           provider: subscriptionWizardProvider,
           tokenJson: requestedTokenJson,
           useSystemProxy: subscriptionProxyRef.current,
         });
+      });
+    }
+
+  async function runSubscriptionImport(progress: string, prepare: () => Promise<ChannelConfigV5>) {
+      if (subscriptionImportInFlightRef.current) return;
+      subscriptionImportInFlightRef.current = true;
+      setSubscriptionWizardBusy(true);
+      setSubscriptionWizardProgress({ tone: "info", message: progress });
+      try {
+        const channel = await prepare();
         setSubscriptionImportRetryChannel(channel);
-        const finalizedChannel = await finalizePreparedSubscriptionChannel(channel);
+        const finalizedChannel = await invoke<ChannelConfigV5>("finalize_subscription_import", { channel, createDuplicate: true });
         setSubscriptionImportRetryChannel(finalizedChannel);
-        await withUiTimeout(
-          addImportedSubscriptionChannel(finalizedChannel),
-          SUBSCRIPTION_IMPORT_TIMEOUT_MS,
-          tr("subscriptionImport.timeout"),
-        );
+        setSubscriptionWizardProgress({ tone: "info", message: tr("subscriptionImport.progress.validating") });
+        // Native activation owns the probe deadline. A renderer timer cannot cancel the save or activation.
+        await addImportedSubscriptionChannel(finalizedChannel);
         closeSubscriptionWizard();
       } catch (error) {
-        const timedOut = error instanceof Error && error.message === tr("subscriptionImport.timeout");
-        const message = timedOut ? tr("subscriptionImport.timeout") : localizedError(error);
+        const message = localizedError(error);
         setSubscriptionWizardProgress({
           tone: "error",
-          message: timedOut
-            ? tr("subscriptionImport.timeoutJsonHint")
-            : tr("subscriptionImport.incomplete", { error: localizedError(error) }),
+          message: tr("subscriptionImport.incomplete", { error: message }),
         });
-        showToast(message, "error", timedOut ? 7200 : 5200);
+        showToast(message, "error", 6200);
       } finally {
+        subscriptionImportInFlightRef.current = false;
         setSubscriptionWizardBusy(false);
       }
     }
@@ -5366,16 +5407,8 @@ export function useAppController({
       setSubscriptionImportRetryChannel(null);
   }
 
-  async function finalizePreparedSubscriptionChannel(
-      prepared: ChannelConfigV5,
-    ): Promise<ChannelConfigV5> {
-      return invoke<ChannelConfigV5>("finalize_subscription_import", {
-        channel: prepared,
-        createDuplicate: true,
-      });
-    }
-
   async function addImportedSubscriptionChannel(imported: ChannelConfigV5) {
+      if (prioritySaveRef.current) await prioritySaveRef.current;
       const current = configRef.current;
       const firstEndpoint = current.endpoints.find(
         (endpoint) => endpoint.enabled && endpoint.base_url.trim(),
@@ -5392,7 +5425,7 @@ export function useAppController({
           ? imported.created_at_unix_ms
           : Date.now(),
         enabled: false,
-        share_enabled: sourceDriverAllowsMarketSharing(imported.source_driver) && newChannelMarketSharing,
+        share_enabled: sourceDriverAllowsMarketSharing(imported.source_driver),
         models: [],
         public_model: "",
         upstream_model: "",
@@ -5402,31 +5435,33 @@ export function useAppController({
       const currentChannels = current.channels.length > 0
         ? current.channels
         : [channelFromSupplier("channel-1", current.supplier)];
-      const existing = currentChannels.find(
-        (item) => item.id === importedChannel.id,
-      );
-      const channel = existing ?? importedChannel;
-      const stagedChannels = existing ? currentChannels : [...currentChannels, channel];
-      let channelRetained = false;
+      let stored: ClientConfig;
+      if (savedConfigRef.current.channels.some((item) => item.id === importedChannel.id)) {
+        // A previous attempt may have enabled this channel before the renderer could read its result.
+        stored = hydrateClientConfigV5(await invoke<ClientConfigV5Wire>("get_config"));
+      } else {
+        const channels = currentChannels.some((item) => item.id === importedChannel.id)
+          ? currentChannels
+          : [...currentChannels, importedChannel];
+        try {
+          stored = await persistConfig({ ...current, channels, supplier: supplierFromChannel(channels[0]) });
+        } catch (error) {
+          throw new Error(tr("subscriptionImport.saveFailed", { error: localizedError(error) }));
+        }
+      }
+      const channel = stored.channels.find((item) => item.id === importedChannel.id);
+      if (!channel) throw new Error(tr("supplier.messages.channelMissing"));
       try {
-        await persistConfig({
-          ...current,
-          channels: stagedChannels,
-          supplier: supplierFromChannel(stagedChannels[0]),
-        });
-        channelRetained = true;
-        setSelectedChannelId(channel.id);
+        setSupplierSelection({ id: channel.id, detailOpen: true });
         setShowSupplierAdvanced(false);
         setSupplierAddOpen(false);
-        setSupplierDetailOpen(true);
-        setSupplierModels(existing?.models ?? []);
-        const status = existing?.enabled
+        setSupplierModels(channel.models);
+        const status = channel.enabled
           ? await invoke<SupplierStatus>("supplier_status")
           : await activateSupplierChannelRuntime(channel.id, supplierStatusRef.current);
         supplierStatusRef.current = status;
         setSupplierStatus(status);
-        const latestWire = await invoke<ClientConfigV5Wire>("get_config");
-        const latestConfig = hydrateClientConfigV5(latestWire);
+        const latestConfig = channel.enabled ? stored : hydrateClientConfigV5(await invoke<ClientConfigV5Wire>("get_config"));
         const activatedChannel = latestConfig.channels.find((item) => item.id === channel.id);
         if (!activatedChannel?.enabled || activatedChannel.models.length === 0) {
           throw new Error(tr("subscriptionImport.emptyActivatedCatalog"));
@@ -5452,10 +5487,7 @@ export function useAppController({
           5200,
         );
       } catch (error) {
-        if (channelRetained) {
-          throw new Error(tr("subscriptionImport.retainedDisabled", { error: localizedError(error) }));
-        }
-        throw new Error(tr("subscriptionImport.saveFailed", { error: localizedError(error) }));
+        throw new Error(tr("subscriptionImport.savedForRetry", { error: localizedError(error) }));
       }
     }
 
@@ -5483,7 +5515,6 @@ export function useAppController({
         serverWsUrl,
         serverQuicUrl,
       });
-      initialChannel.share_enabled &&= newChannelMarketSharing;
       if (lanShareConnection) {
         initialChannel = normalizeChannelV5({
           ...initialChannel,
@@ -5502,6 +5533,7 @@ export function useAppController({
           channel = applyChannelDetection(channel, detection);
           rememberDetectedQuota(channel.id, detection);
           setSupplierModels(detection.models);
+          if (prioritySaveRef.current) await prioritySaveRef.current;
           const current = configRef.current;
           const currentChannels = current.channels.length > 0 ? current.channels : [channelFromSupplier("channel-1", current.supplier)];
           const nextChannels = [...currentChannels, channel];
@@ -5521,10 +5553,9 @@ export function useAppController({
         });
         setSupplierModels([]);
       }
-      setSelectedChannelId(id);
+      setSupplierSelection({ id, detailOpen: true });
       setShowSupplierAdvanced(false);
       setSupplierAddOpen(false);
-      setSupplierDetailOpen(true);
       showToast(
         driver.detection.creation === "on_add"
           ? tr("supplier.driverAdded", {
@@ -5600,8 +5631,6 @@ export function useAppController({
     supplierStatus,
     account,
     activeCallLog,
-    selectedCallRecord,
-    setSelectedCallRecord,
     toolConfigStatuses,
     toolConfigChecking,
     refreshVsCodeExtensionConfigStatuses,
@@ -5616,6 +5645,10 @@ export function useAppController({
     claudeModelSettings,
     claudeModelDraft,
     setClaudeModelDraft,
+    savedDesktopMapping,
+    desktopMappingChanged,
+    desktopMappingDraft,
+    setDesktopMappingDraft,
     toolLaunching,
     toolOperationLabels,
     toolOperationProgress,
@@ -5640,10 +5673,8 @@ export function useAppController({
     subscriptionImportCanRetry: subscriptionImportRetryChannel !== null,
     supplierAddOpen,
     setSupplierAddOpen,
-    openSupplierAdd,
-    newChannelMarketSharing,
-    setNewChannelMarketSharing,
     supplierDetailOpen,
+    selectedChannelRowId,
     supplierStartingChannelId,
     pendingSupplierChannelIds,
     showAccessAdvanced,
@@ -5724,6 +5755,9 @@ export function useAppController({
     localAnthropicBaseUrl,
     localGeminiBaseUrl,
     channels,
+    savedChannels,
+    priorityChannels,
+    priorityReorderDisabled: configActionBusy || selectedChannelHasChanges || selectedChannelBusy || Boolean(supplierChannelOperation),
     displayChannels,
     selectedChannel,
     selectedApiFormat,

@@ -2,6 +2,7 @@ import { useTranslation } from "react-i18next";
 
 import {
   protocolLabel,
+  subscriptionTransportLabel,
   surfaceLabel,
   surfaceProtocols,
   surfaceVerificationLabel,
@@ -55,7 +56,7 @@ export function SupplierSurfaceConfig({
       <div className="supplier-surface-config supplier-surface-config-readonly">
         <div className="supplier-surface-card enabled">
           <div className="supplier-surface-card-heading">
-            <strong>{t(`supplier.apiInterfaces.subscriptionTransports.${driver.executor.provider}`)}</strong>
+            <strong>{subscriptionTransportLabel(driver.executor.provider)}</strong>
           </div>
           <p className="section-hint">{t("supplier.apiInterfaces.subscriptionHint")}</p>
           <div className="supplier-surface-readonly-url">

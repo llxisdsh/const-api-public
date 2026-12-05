@@ -422,6 +422,22 @@ pub(crate) fn protect_http(
     ) {
         return Ok(body);
     }
+    let raw = decoded_prompt(headers, &body)?;
+    let envelope =
+        if route.surface == crate::surface::ApiSurface::Gemini && route.operation == CountTokens {
+            PromptEnvelope::GeminiCountTokens
+        } else {
+            PromptEnvelope::Direct
+        };
+    let Some(masked) = protected_json(&raw, key, headers, envelope)? else {
+        return Ok(body);
+    };
+    headers.remove(CONTENT_ENCODING);
+    headers.remove(CONTENT_LENGTH);
+    Ok(masked.into())
+}
+
+pub(crate) fn decoded_prompt(headers: &HeaderMap, body: &Bytes) -> Result<Bytes, &'static str> {
     let limit = crate::MODEL_MESSAGE_MAX_BYTES;
     if body.len() > limit {
         return Err("prompt exceeds the local gateway limit");
@@ -438,8 +454,8 @@ pub(crate) fn protect_http(
     if enc.next().is_some() {
         return Err("unsupported layered prompt content encoding");
     }
-    let raw = if encoding.eq_ignore_ascii_case("identity") {
-        body.as_ref()
+    if encoding.eq_ignore_ascii_case("identity") {
+        Ok(body.clone())
     } else {
         let reader: Box<dyn Read + '_> = if encoding.eq_ignore_ascii_case("gzip") {
             Box::new(flate2::read::MultiGzDecoder::new(body.as_ref()))
@@ -458,20 +474,8 @@ pub(crate) fn protect_http(
         if decoded.len() > limit {
             return Err("decoded prompt exceeds the local gateway limit");
         }
-        decoded.as_slice()
-    };
-    let envelope =
-        if route.surface == crate::surface::ApiSurface::Gemini && route.operation == CountTokens {
-            PromptEnvelope::GeminiCountTokens
-        } else {
-            PromptEnvelope::Direct
-        };
-    let Some(masked) = protected_json(raw, key, headers, envelope)? else {
-        return Ok(body);
-    };
-    headers.remove(CONTENT_ENCODING);
-    headers.remove(CONTENT_LENGTH);
-    Ok(masked.into())
+        Ok(decoded.into())
+    }
 }
 
 pub(crate) fn protect_ws(

@@ -19,6 +19,8 @@
 
 body {
   font-feature-settings: "kern", "liga", "calt";
+  /* Hairline gap between CJK and Latin letters or digits where the copy has no space. */
+  text-autospace: normal;
 }
 
 ::selection {
@@ -31,7 +33,7 @@ td {
   font-variant-numeric: tabular-nums;
 }
 
-/* Shell and navigation: text-only, a short vermilion rule marks the page. */
+/* Shell and navigation: open paper list; vermilion icon and ink weight mark the current page. */
 
 aside > button {
   position: relative;
@@ -53,25 +55,8 @@ aside > button.active:hover,
 :root[data-theme="dark"] aside > button.active {
   background: transparent;
   color: var(--text);
-  font-weight: 560;
+  font-weight: 600;
   box-shadow: none;
-}
-
-/* The marker hangs just left of the icon so it stays attached to it in both
- * the labelled and the icon-only (narrow) sidebar. */
-aside > button .nav-icon {
-  position: relative;
-}
-
-aside > button.active .nav-icon::before {
-  position: absolute;
-  top: 3px;
-  bottom: 3px;
-  left: -9px;
-  width: 2px;
-  border-radius: 1px;
-  background: var(--accent);
-  content: "";
 }
 
 aside > button.active .nav-icon {
@@ -129,8 +114,8 @@ h2 {
   line-height: 1.25;
 }
 
-/* Quiet links: the text stays in the paragraph's voice; a hairline in the
- * accent says it can be followed. */
+/* Quiet links: the text stays in the paragraph's voice with a hairline
+ * underline in the same ink; hover and focus bring in the accent. */
 
 .inline-text-link,
 .about-legal-links .about-legal-link,
@@ -139,9 +124,10 @@ button.supplier-field-link,
 .market-channel-scope button {
   font-weight: 400;
   text-decoration-line: underline;
-  text-decoration-thickness: 1px;
-  text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent);
-  text-underline-offset: 3px;
+  text-decoration-thickness: 0.75px;
+  text-decoration-color: currentColor;
+  /* CJK glyphs sit lower than the Latin baseline; keep the rule off their strokes. */
+  text-underline-offset: 4px;
 }
 
 /* Links keep the voice of their context: inline links take the paragraph's
@@ -156,13 +142,19 @@ button.supplier-field-link,
 }
 
 .inline-text-link:hover,
-.about-legal-links button.about-legal-link:hover:not(:disabled),
+.inline-text-link:focus-visible,
+.about-legal-links .about-legal-link:hover:not(:disabled),
 .about-legal-links .about-legal-link:focus-visible,
 .supplier-command-metrics a.lan-share-model-page-entry:hover,
+.supplier-command-metrics a.lan-share-model-page-entry:focus-visible,
 button.supplier-field-link:hover,
-.market-channel-scope button:hover {
+button.supplier-field-link:focus-visible,
+.market-channel-scope button:hover,
+.market-channel-scope button:focus-visible {
   color: var(--accent);
+  text-decoration-thickness: 0.75px;
   text-decoration-color: currentColor;
+  text-underline-offset: 4px;
 }
 
 /* Commands: outlined pills; primary actions are set in ink. */
@@ -231,6 +223,13 @@ textarea:focus {
 
 /* Tool dock: flat paper tiles. The glass refraction/specular layers are
  * switched off; hover lifts the tile a hair instead. */
+
+/* Each 64px card centres a 48px tile. Pull the row out by that 8px inset so
+ * the first tile lines up with the section heading and the hint below. */
+.quick-grid {
+  width: calc(100% + 16px);
+  margin-inline: -8px;
+}
 
 .tool-dock-button,
 :root[data-theme="dark"] .tool-dock-button {
@@ -425,38 +424,97 @@ th {
   border-bottom: 0;
 }
 
+/* Row highlight stays inside the ledger's rule system: a square band that
+ * fills the row between its hairlines. Hover only tints the band; the opened
+ * row also darkens its own top and bottom rules. No curves, no side marks. */
 .supplier-channel-table .supplier-channel-row:where(:hover) {
-  background: color-mix(in srgb, var(--text) 2.5%, transparent);
+  background: transparent;
+}
+
+.supplier-channel-table:not(.priority-dragging) .supplier-channel-row:hover {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+
+:root[data-theme="dark"] .supplier-channel-table:not(.priority-dragging) .supplier-channel-row:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+.supplier-channel-table .supplier-channel-row.active,
+:root[data-theme="dark"] .supplier-channel-table .supplier-channel-row.active {
+  border-bottom-color: var(--border-strong);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  /* Painted over the previous row's hairline, so the band is ruled on both sides. */
+  box-shadow: 0 -1px 0 var(--border-strong);
+}
+
+:root[data-theme="dark"] .supplier-channel-table .supplier-channel-row.active {
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+}
+
+/* Rows sharing a priority overlap the rule above with their own dashed top
+ * border; darken that border instead of drawing a second line. */
+.supplier-channel-table .supplier-channel-row.priority-same-group.active {
+  border-top-style: solid;
+  border-top-color: var(--border-strong);
+  box-shadow: none;
+}
+
+.supplier-channel-row .supplier-channel-expand svg {
+  transition: transform 140ms ease;
+}
+
+.supplier-channel-table:not(.priority-dragging) .supplier-channel-row:where(:hover, .active) .supplier-channel-expand {
+  color: var(--text);
+}
+
+.supplier-channel-table:not(.priority-dragging) .supplier-channel-row:where(:hover, .active) .supplier-channel-expand svg {
+  transform: translateX(2px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .supplier-channel-row .supplier-channel-expand svg {
+    transition: none;
+  }
+
+  .supplier-channel-table:not(.priority-dragging) .supplier-channel-row:where(:hover, .active) .supplier-channel-expand svg {
+    transform: none;
+  }
 }
 
 .supplier-channel-row .channel-main strong {
-  font-family: var(--font-display);
-  font-size: 17px;
+  font-family: var(--font-sans);
+  font-size: 14px;
   font-weight: 500;
-  letter-spacing: -0.005em;
 }
 
 .supplier-channel-row .channel-main small {
   color: var(--subtle);
+  font-weight: 400;
+}
+
+/* Disabled channels keep their name, icon and priority handle at full ink;
+ * their figures are historical, so they step back to the metadata colour. */
+.supplier-channel-row:has(.channel-stat.pool .channel-value-chip.muted)
+  .channel-stat:is(.models, .latency, .active-requests) span {
+  color: var(--muted);
 }
 
 .call-record-row.active,
-.supplier-channel-row.active,
-:root[data-theme="dark"] .supplier-channel-row.active,
 .debug-target-row.selected,
 .route-candidate-row.selected {
-  --selection-surface: color-mix(in srgb, var(--text) 4%, transparent);
-  background: linear-gradient(
-    90deg,
-    var(--accent) 0,
-    var(--accent) 2px,
-    var(--selection-surface) 2px,
-    var(--selection-surface) 100%
-  );
+  --selection-surface: color-mix(in srgb, var(--text) 4.5%, transparent);
+  background: var(--selection-surface);
 }
 
+:root[data-theme="dark"] .call-record-row.active,
+:root[data-theme="dark"] .debug-target-row.selected,
+:root[data-theme="dark"] .route-candidate-row.selected {
+  --selection-surface: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
+/* Figures are separated by space, not vertical rules. */
 .supplier-command-metrics > .supplier-command-metric {
-  border-left-color: var(--art-rule);
+  border-left: 0;
   color: var(--muted);
 }
 
@@ -589,11 +647,13 @@ th {
   padding-inline: 0;
 }
 
-.account-center-trend-bars span.usage {
+.account-center-trend-bars span.usage,
+.account-center-trend-legend i.usage {
   background: color-mix(in srgb, var(--text) 82%, var(--bg));
 }
 
-.account-center-trend-bars span.supply {
+.account-center-trend-bars span.supply,
+.account-center-trend-legend i.supply {
   background: var(--accent);
 }
 
@@ -612,6 +672,19 @@ th {
 .account-center-billing-table th:first-child,
 .account-center-billing-table td:first-child {
   padding-left: 0;
+}
+
+/* Right-aligned amounts end on the same edge as the rule above them. */
+.account-center-trend-data th:last-child,
+.account-center-trend-data td:last-child,
+.account-center-billing-table th:last-child,
+.account-center-billing-table td:last-child {
+  padding-right: 0;
+}
+
+.account-center-fact-list strong,
+.account-center-finance-history li strong {
+  font-variant-numeric: lining-nums tabular-nums;
 }
 
 .account-center-trend-data td,

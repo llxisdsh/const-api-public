@@ -49,6 +49,9 @@ impl AccountRuntime {
     pub(crate) fn access_token(&self) -> Option<String> {
         None
     }
+    pub(crate) fn has_online_session(&self) -> bool {
+        false
+    }
     pub(crate) fn access_token_handle(&self) -> Arc<Mutex<String>> {
         Arc::new(Mutex::new(String::new()))
     }

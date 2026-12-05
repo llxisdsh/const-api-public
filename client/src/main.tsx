@@ -60,11 +60,10 @@ import { resolveSupplierModelPoolDetails } from "./supplierModelPool";
 import { SupplierRouteNotice } from "./components/SupplierRouteNotice";
 import { ChannelPriorityTable } from "./components/ChannelPriorityTable";
 import { OpenDesignImport } from "./components/OpenDesignImport";
+import { AntigravityCliSetup } from "./components/AntigravityCliSetup";
 import { DeviceCodeAuthorization } from "./components/DeviceCodeAuthorization";
 import { PageFindBar } from "./components/PageFindBar";
-import {
-  formatAccountUnsignedMoney,
-} from "./account/accountFormat";
+import { formatAccountMoney } from "./account/accountFormat";
 import {
   type AccountAuthMode,
   type AccountFundsEntryReason,
@@ -126,6 +125,7 @@ import {
   safetyDetailLabel,
   safetyStatusLabel,
   subscriptionProviderLabel,
+  subscriptionTransportLabel,
   subscriptionWizardTitle,
   supplierChannelTransportForChannel,
   supplierChannelDiagnostic,
@@ -148,14 +148,15 @@ import {
   updateStatusLabel
 } from "./appHelpers";
 import type {
-  DebugProtocol
+  DebugProtocol,
+  DevRequestRoute
 } from "./appTypes";
 import {
   CallLogModal,
   formatByteCount,
   responseKindLabel
 } from "./callLogs";
-import { claudeModelSettingsEqual } from "./claudeModelSettings";
+import { claudeModelListStatus, claudeModelSettingsEqual } from "./claudeModelSettings";
 import { useClientModePolicy, type ClientModePolicy } from "./clientModePolicy";
 import {
   BlockingConfirmDialog,
@@ -165,6 +166,7 @@ import {
   HiddenToolMenu,
   ModelInput,
   QuickCard,
+  BrandBadge,
   SupplierChoiceCard,
   TrackSwitch,
   ToolConfigDetailPanel,
@@ -215,13 +217,13 @@ import {
 } from "./runtimeProfile";
 import { installAutoHidingScrollbars } from "./scrollbarVisibility";
 import {
+  channelDisplayName,
   sourceDriverActionLabel,
   sourceDriverDescription,
   sourceDriverDisplayName,
   sourceDriverTitle,
 } from "./sourceDriverPresentation";
 import {
-  sourceDriverAllowsMarketSharing,
   sourceDriverById,
   type SourceDriver
 } from "./sourceDrivers";
@@ -397,8 +399,6 @@ function ProductApp({
     supplierStatus,
     account,
     activeCallLog,
-    selectedCallRecord,
-    setSelectedCallRecord,
     toolConfigStatuses,
     toolConfigChecking,
     refreshVsCodeExtensionConfigStatuses,
@@ -413,6 +413,10 @@ function ProductApp({
     claudeModelSettings,
     claudeModelDraft,
     setClaudeModelDraft,
+    savedDesktopMapping,
+    desktopMappingChanged,
+    desktopMappingDraft,
+    setDesktopMappingDraft,
     toolLaunching,
     toolOperationLabels,
     toolOperationProgress,
@@ -436,10 +440,8 @@ function ProductApp({
     subscriptionImportCanRetry,
     supplierAddOpen,
     setSupplierAddOpen,
-    openSupplierAdd,
-    newChannelMarketSharing,
-    setNewChannelMarketSharing,
     supplierDetailOpen,
+    selectedChannelRowId,
     supplierStartingChannelId,
     pendingSupplierChannelIds,
     showAccessAdvanced,
@@ -519,7 +521,10 @@ function ProductApp({
     localAnthropicBaseUrl,
     localGeminiBaseUrl,
     channels,
+    savedChannels,
     displayChannels,
+    priorityChannels,
+    priorityReorderDisabled,
     selectedChannel,
     selectedApiFormat,
     selectedModelOptions,
@@ -728,7 +733,7 @@ function ProductApp({
   );
   const usageBalanceLabel = usageBalance === null
     ? ""
-    : formatAccountUnsignedMoney(usageBalance, cnyPerUSD);
+    : formatAccountMoney(usageBalance, cnyPerUSD);
 
   const openAccountFunds = (reason: AccountFundsEntryReason = "onboarding") => {
     setRequestedAccountView({ view: "funds", token: Date.now(), reason });
@@ -906,6 +911,7 @@ function ProductApp({
     });
   }, [connectionGuideModels, modelCompatibilityPolicy.catalogModels]);
   const selectedSourceDriver = sourceDriverById(selectedChannel.source_driver);
+  const selectedChannelDisplayName = sourceDriverDisplayName(selectedSourceDriver, selectedChannel.name, selectedChannel.id);
   const [legalDocumentOpen, setLegalDocumentOpen] = useState<LegalDocumentId | null>(null);
   const [resetLocalDataConfirmOpen, setResetLocalDataConfirmOpen] = useState(false);
   const [resetLocalDataBusy, setResetLocalDataBusy] = useState(false);
@@ -1043,6 +1049,8 @@ function ProductApp({
       ? updateCheckedAt ? t("about.latest") : t("about.notChecked")
       : updateStatusLabel(updateState);
   const aboutUpdateDetail = aboutUpdateHint(updateState, appMeta.updateLastCheckedAt);
+  const devRequestRoute = clientModePolicy.runtime.developmentProfile ? config.development_request_route : undefined;
+  const devRouteOverride = devRequestRoute !== undefined && devRequestRoute !== "auto";
   const showInstallUpdateAction = clientModePolicy.capabilities.releaseUpdates
     && (updateState.status === "ready" || updateState.status === "ready_waiting_idle" || updateState.status === "installing");
   const activeLanguage = currentAppLanguage();
@@ -1121,7 +1129,8 @@ function ProductApp({
                   );
                   const protocolChanged = protocolState.changed;
                   const modelSettingsChanged = card.tool === "claude"
-                    && !claudeModelSettingsEqual(claudeModelSettings, claudeModelDraft);
+                    ? !claudeModelSettingsEqual(claudeModelSettings, claudeModelDraft)
+                    : card.tool === "claude-desktop" && desktopMappingChanged;
                   const codexModelsChanged = card.tool === "codex"
                     && codexModelSource !== codexModelSourceFromStatus(configStatus);
                   const configurationChanged = protocolChanged || modelSettingsChanged || codexModelsChanged;
@@ -1221,20 +1230,18 @@ function ProductApp({
                                   />
                                 )}
                               </div>
-                              {card.tool === "claude" && (
+                              {(card.tool === "claude" || card.tool === "claude-desktop") && (
                                 <div className="tool-dock-combined-section">
                                   <ClaudeModelSettingsPanel
+                                    desktop={card.tool === "claude-desktop"}
+                                    mappingNeedsRepair={card.tool === "claude-desktop" && configStatus?.details?.tool_model_mapping_needs_repair === "true"}
                                     onWatchModels={watchModelCompatibilityPolicy}
-                                    settings={claudeModelDraft}
+                                    settings={card.tool === "claude" ? claudeModelDraft : desktopMappingDraft ?? savedDesktopMapping}
                                     models={claudeModelOptions}
-                                    loading={modelCompatibilityPolicy.status === "idle"
-                                      || modelCompatibilityPolicy.status === "loading"}
-                                    changed={!claudeModelSettingsEqual(
-                                      claudeModelSettings,
-                                      claudeModelDraft,
-                                    )}
-                                    disabled={disabled}
-                                    onChange={setClaudeModelDraft}
+                                    modelStatus={claudeModelListStatus(modelCompatibilityPolicy, signedIn || account.status.state === "refreshing", account.statusReady)}
+                                    changed={modelSettingsChanged}
+                                    disabled={disabled || (card.tool === "claude-desktop" && !configStatus)}
+                                    onChange={card.tool === "claude" ? setClaudeModelDraft : setDesktopMappingDraft}
                                   />
                                 </div>
                               )}
@@ -1382,12 +1389,29 @@ function ProductApp({
                             type="checkbox"
                             checked={Boolean(config.prefer_local_supply)}
                             onChange={(event) => void saveRoutingPreference("prefer_local_supply", event.target.checked)}
-                            disabled={configActionBusy || routingPreferenceSaving.prefer_local_supply}
+                            disabled={configActionBusy || routingPreferenceSaving.prefer_local_supply || devRouteOverride}
                             aria-label={t("access.preferLocal")}
                           />
                           <span>
                             <strong>{t("access.preferLocal")}</strong>
                             <small>{t("access.preferLocalHint")}</small>
+                            {devRequestRoute && (clientModePolicy.presentation.showDevelopmentTools || devRouteOverride) && (
+                              <span className="dev-request-route">
+                                <label htmlFor="dev-request-route">{t("access.devRequestRoute")}</label>
+                                <select
+                                  id="dev-request-route"
+                                  aria-describedby="dev-request-route-hint"
+                                  value={devRequestRoute}
+                                  onChange={(event) => void saveRoutingPreference("development_request_route", event.target.value as DevRequestRoute)}
+                                  disabled={configActionBusy || routingPreferenceSaving.development_request_route}
+                                >
+                                  <option value="auto">{t("access.devRouteAuto")}</option>
+                                  <option value="platform_only">{t("access.devRoutePlatform")}</option>
+                                  <option value="local_only">{t("access.devRouteLocal")}</option>
+                                </select>
+                                <small id="dev-request-route-hint">{t("access.devRouteHint")}</small>
+                              </span>
+                            )}
                           </span>
                         </div>
                       </div>
@@ -1754,7 +1778,7 @@ function ProductApp({
                     </div>
                   </div>
                   <div className="actions">
-                    <button className="quiet" onClick={openSupplierAdd}>
+                    <button className="quiet" onClick={() => setSupplierAddOpen(true)}>
                       <Plus size={16} />{t("supplier.addChannel")}
                     </button>
                   </div>
@@ -1762,15 +1786,14 @@ function ProductApp({
                 {supplierStartupIssue && <DiagnosticNotice issue={supplierStartupIssue} />}
                 <ChannelPriorityTable
                   channels={displayChannels}
-                  allChannels={config.channels.length ? config.channels : displayChannels}
-                  disabled={configActionBusy || selectedChannelHasChanges || selectedChannelBusy}
-                  selectedId={selectedChannel.id}
-                  name={(channel) => sourceDriverDisplayName(sourceDriverById(channel.source_driver), channel.name, channel.id)}
+                  allChannels={priorityChannels}
+                  disabled={priorityReorderDisabled}
+                  selectedId={supplierDetailOpen ? selectedChannelRowId : ""}
+                  name={channelDisplayName}
                   onOpen={(id) => void openSupplierChannel(id)}
                   onSave={saveLocalChannelPriorities}
                   empty={t("supplier.noChannels")}
                   header={<>
-                    <span />
                     <span>{t("supplier.channel")}</span>
                     <span className="priority">{t("supplier.localPriority")}</span>
                     <span>{t("supplier.switch")}</span>
@@ -1799,17 +1822,16 @@ function ProductApp({
                         : 0;
                     const modelCountLabel = totalModelCount > 0 ? `${onlineModelCount}/${totalModelCount}` : "-";
                     const metrics = supplierChannelMetrics(supplierStatus, channel.id);
-                    const channelDisplayName = sourceDriverDisplayName(
-                      sourceDriverById(channel.source_driver),
-                      channel.name,
-                      channel.id,
-                    );
+                    const driver = sourceDriverById(channel.source_driver);
+                    const displayName = sourceDriverDisplayName(driver, channel.name, channel.id);
                     return (
                       <>
-                        <span className={`channel-state ${stateTone}`} title={`${t("supplier.status")}: ${runningLabel}`} />
-                        <div className="channel-main">
-                          <strong>{channelDisplayName}</strong>
-                          <small>{channelKindLabel(channel.kind)} · {modelDisplayName(channel.upstream_model || channel.public_model) || t("supplier.notSelected")}</small>
+                        <div className="channel-identity">
+                          <BrandBadge {...sourceDriverCardPresentation(driver)} />
+                          <div className="channel-main">
+                            <strong>{displayName}</strong>
+                            <small>{channelKindLabel(channel.kind)} · {modelDisplayName(channel.upstream_model || channel.public_model) || t("supplier.notSelected")}</small>
+                          </div>
                         </div>
                         {priorityHandle}
                         <div className="channel-stat pool">
@@ -1818,7 +1840,9 @@ function ProductApp({
                         </div>
                         <div className="channel-stat online">
                           <small>{t("supplier.status")}</small>
-                          <span className={`channel-value-chip ${stateTone}`} title={statusTooltip}>{runningLabel}</span>
+                          <span className={`channel-value-chip ${stateTone}`} title={statusTooltip}>
+                            <i className="channel-state" aria-hidden="true" />{runningLabel}
+                          </span>
                         </div>
                         <div className="channel-stat models">
                           <small>{t("supplier.model")}</small>
@@ -1835,8 +1859,8 @@ function ProductApp({
                         <button
                           type="button"
                           className="supplier-channel-expand"
-                          aria-label={`${t("common.open")} ${channelDisplayName}`}
-                          title={`${t("common.open")} ${channelDisplayName}`}
+                          aria-label={`${t("common.open")} ${displayName}`}
+                          title={`${t("common.open")} ${displayName}`}
                           onClick={(event) => {
                             event.stopPropagation();
                             void openSupplierChannel(channel.id);
@@ -1901,15 +1925,6 @@ function ProductApp({
                       role="tabpanel"
                       aria-labelledby={`supplier-add-tab-${supplierAddTab}`}
                     >
-                      {supplierAddTab !== "lan" && (supplierAddTab === "official" ? subscriptionCards : customCards)
-                        .some((driver) => sourceDriverAllowsMarketSharing(driver.id)) && (
-                        <div className="model-equivalence-check">
-                          <input type="checkbox" checked={newChannelMarketSharing}
-                            aria-label={t("supplier.shareWhenEnabled")}
-                            onChange={(event) => setNewChannelMarketSharing(event.target.checked)} />
-                          <span>{t("supplier.shareWhenEnabled")}</span>
-                        </div>
-                      )}
                       {supplierAddTab === "official" && (
                         <>
                           <div className="add-channel-group">
@@ -2040,26 +2055,27 @@ function ProductApp({
                       />
                     </div>
 
+                    {subscriptionWizardProvider === "antigravity" && <AntigravityCliSetup onOpenUrl={openExternalUrl} />}
                     {!["cursor", "opencode", "opendesign"].includes(subscriptionWizardProvider) && <div className="wizard-steps">
                       <div className={`wizard-step ${subscriptionOAuthSession ? "done" : "active"}`}>
                         <div className="wizard-step-index">1</div>
                         <div>
                           <strong>{t("supplier.oauthSteps.createTitle")}</strong>
-                          <span>{t("supplier.oauthSteps.createHint")}</span>
+                          <span>{t(subscriptionWizardProvider === "antigravity" ? "supplier.oauthSteps.agyCreateHint" : "supplier.oauthSteps.createHint")}</span>
                         </div>
                       </div>
                       <div className={`wizard-step ${subscriptionOAuthSession ? "active" : ""}`}>
                         <div className="wizard-step-index">2</div>
                         <div>
                           <strong>{t("supplier.oauthSteps.browserTitle")}</strong>
-                          <span>{t("supplier.oauthSteps.browserHint")}</span>
+                          <span>{t(subscriptionWizardProvider === "antigravity" ? "supplier.oauthSteps.agyBrowserHint" : "supplier.oauthSteps.browserHint")}</span>
                         </div>
                       </div>
                       <div className={`wizard-step ${subscriptionCallbackInput.trim() ? "active" : ""}`}>
                         <div className="wizard-step-index">3</div>
                         <div>
-                          <strong>{t("supplier.oauthSteps.importTitle")}</strong>
-                          <span>{t("supplier.oauthSteps.importHint")}</span>
+                          <strong>{t(subscriptionWizardProvider === "antigravity" ? "supplier.oauthSteps.agyImportTitle" : "supplier.oauthSteps.importTitle")}</strong>
+                          <span>{t(subscriptionWizardProvider === "antigravity" ? "supplier.oauthSteps.agyImportHint" : "supplier.oauthSteps.importHint")}</span>
                         </div>
                       </div>
                     </div>}
@@ -2133,11 +2149,12 @@ function ProductApp({
                             </div>
                           </div>
                           <label className="grid-wide">
-                            {t("supplier.callback")}
+                            {t(subscriptionWizardProvider === "antigravity" ? "supplier.oauthSteps.agyCode" : "supplier.callback")}
                             <input
                               value={subscriptionCallbackInput}
+                              disabled={subscriptionWizardBusy}
                               onChange={(event) => setSubscriptionCallbackInput(event.target.value)}
-                              placeholder={t("supplier.callbackPlaceholder")}
+                              placeholder={t(subscriptionWizardProvider === "antigravity" ? "supplier.oauthSteps.agyCode" : "supplier.callbackPlaceholder")}
                             />
                           </label>
                           <div className="wizard-actions grid-wide">
@@ -2180,10 +2197,11 @@ function ProductApp({
                             token JSON
                             <textarea
                               value={subscriptionTokenJson}
+                              disabled={subscriptionWizardBusy}
                               onChange={(event) => setSubscriptionTokenJson(event.target.value)}
                               placeholder='{"access_token":"...","refresh_token":"...","email":"..."}'
                             />
-                            <span className="field-hint">{t("supplier.manualImportHint")}</span>
+                            <span className="field-hint">{t(subscriptionWizardProvider === "antigravity" ? "supplier.agySetup.jsonHint" : "supplier.manualImportHint")}</span>
                           </label>
                           <div className="wizard-actions grid-wide">
                             <button className="primary" onClick={() => void importSubscriptionJson()} disabled={subscriptionWizardBusy || !subscriptionTokenJson.trim()} aria-busy={subscriptionWizardBusy}>
@@ -2211,11 +2229,7 @@ function ProductApp({
                   <div className="detail-drawer">
                     <div className="drawer-header">
                       <div>
-                        <h2 id="supplier-detail-title">{sourceDriverDisplayName(
-                          selectedSourceDriver,
-                          selectedChannel.name,
-                          selectedChannel.id,
-                        )}</h2>
+                        <h2 id="supplier-detail-title">{selectedChannelDisplayName}</h2>
                         <p>
                           {selectedChannel.source_driver === "lan_share"
                             ? t("lanShare.channelDescription")
@@ -2377,11 +2391,7 @@ function ProductApp({
                         <label>
                           {t("supplier.channelName")}
                           <input
-                            value={sourceDriverDisplayName(
-                              selectedSourceDriver,
-                              selectedChannel.name,
-                              selectedChannel.id,
-                            )}
+                            value={selectedChannelDisplayName}
                             onChange={(e) => updateSupplier({ name: e.target.value })}
                           />
                         </label>
@@ -2501,7 +2511,7 @@ function ProductApp({
                                     initialView: "offers",
                                     channel: {
                                       channelId: selectedChannel.id,
-                                      channelName: selectedChannel.name,
+                                      channelName: selectedChannelDisplayName,
                                     },
                                   })}
                                 >
@@ -2620,7 +2630,7 @@ function ProductApp({
                               <strong>{t(selectedSourceDriver.subscriptionContract
                                 ? "supplier.advanced.subscriptionInterfaceTitle" : "supplier.advanced.surfaceTitle")}</strong>
                               <small>{selectedSourceDriver.executor.type === "retained_subscription"
-                                ? t(`supplier.apiInterfaces.subscriptionTransports.${selectedSourceDriver.executor.provider}`)
+                                ? subscriptionTransportLabel(selectedSourceDriver.executor.provider)
                                 : selectedSurfaceBindings.map((binding) => surfaceLabel(binding.surface)).join(" / ") || t("supplier.advanced.notConfigured")}</small>
                             </span>
                             <ChevronDown className="advanced-disclosure-chevron" aria-hidden="true" size={17} />
@@ -2769,7 +2779,8 @@ function ProductApp({
                             </select>
                             <span className="field-hint">{t("supplier.advanced.primaryUpstreamProtocolHint")}</span>
                           </label>)}
-                          {(selectedSourceDriver.executor.type === "http_surface" || selectedChannel.source_driver === "openai_subscription") && (
+                          {((selectedSourceDriver.executor.type === "http_surface" && selectedSourceDriver.category !== "subscription")
+                            || selectedChannel.source_driver === "openai_subscription") && (
                             <label>
                               {t("supplier.advanced.userAgentProfile")}
                               <select
@@ -2793,7 +2804,7 @@ function ProductApp({
                           )}
                           <div className="checkbox-field">
                             <span>{t("supplier.advanced.networkConnection")}</span>
-                            <span className="model-equivalence-check supplier-proxy-control">
+                            <span className="model-equivalence-check supplier-connection-control">
                               <input type="checkbox"
                                 checked={selectedChannel.use_system_proxy ?? false}
                                 aria-label={t("supplier.advanced.useSystemProxy")}
@@ -2805,6 +2816,27 @@ function ProductApp({
                           </div>
                           {selectedChannel.kind === "subscription_adapter" && (
                             <>
+                              {selectedChannel.source_driver === "gemini_subscription" && (
+                                <div className="checkbox-field">
+                                  <span>{t("supplier.advanced.subscriptionConnection")}</span>
+                                  <span className="model-equivalence-check supplier-connection-control">
+                                    <input type="checkbox" checked disabled
+                                      aria-label={t("supplier.advanced.antigravityAgy")}
+                                      aria-describedby="antigravity-agy-hint" />
+                                    <span>{t("supplier.advanced.antigravityAgy")}</span>
+                                  </span>
+                                  <span id="antigravity-agy-hint" className="field-hint">{t("supplier.advanced.antigravityAgyHint")}</span>
+                                  <label className="model-equivalence-check supplier-connection-control">
+                                    <input type="checkbox" checked={selectedChannel.subscription.agy_forward_system ?? false}
+                                      aria-describedby="agy-forward-system-hint"
+                                      onChange={(event) => updateSupplier({
+                                        subscription: { ...selectedChannel.subscription, agy_forward_system: event.target.checked },
+                                      })} />
+                                    <span>{t("supplier.advanced.agyForwardSystem")}</span>
+                                  </label>
+                                  <span id="agy-forward-system-hint" className="field-hint">{t("supplier.advanced.agyForwardSystemHint")}</span>
+                                </div>
+                              )}
                               {selectedChannel.source_driver === "claude_subscription" && (
                                 <div>
                                   <TrackSwitch label={t("supplier.advanced.claudeFast")} describedBy="claude-fast-hint"
@@ -2825,7 +2857,7 @@ function ProductApp({
                                     : selectedChannel.subscription.platform === "kiro"
                                       ? "Kiro"
                                     : selectedChannel.subscription.platform === "cursor"
-                                      ? "Cursor"
+                                      ? "Grok Build"
                                     : selectedChannel.subscription.platform === "opencode"
                                       ? "OpenCode"
                                     : selectedChannel.subscription.platform === "opendesign"
@@ -2901,16 +2933,16 @@ function ProductApp({
 
               {supplierModelPoolOpen && supplierDetailOpen && (
                 <React.Suspense fallback={null}><SupplierModelPoolDialog
-                  channelName={sourceDriverDisplayName(
-                    selectedSourceDriver,
-                    selectedChannel.name,
-                    selectedChannel.id,
-                  )}
+                  key={selectedChannel.id}
+                  channelName={selectedChannelDisplayName}
                   observedModels={selectedChannel.models.length > 0
                     ? selectedChannel.models
                     : [selectedChannelModel].filter(Boolean)}
                   routeStatus={selectedChannelRouteStatus}
                   platformRegistered={selectedChannel.share_enabled && selectedChannelTransport?.platform_registered === true}
+                  loadWorkspaceMedia={selectedChannel.source_driver === "opendesign_api"
+                    ? () => invoke("opendesign_workspace_media_models", { channelId: selectedChannel.id })
+                    : undefined}
                   onClose={() => setSupplierModelPoolOpen(false)}
                   onCopy={copyText}
                 /></React.Suspense>
@@ -3554,10 +3586,11 @@ function ProductApp({
           )}
           {activeCallLog && (
             <CallLogModal
+              key={activeCallLog.source}
               log={activeCallLog}
-              selected={selectedCallRecord}
+              localChannels={savedChannels}
+              localClientId={config.client_id}
               cnyPerUSD={account.status.display_cny_per_usd}
-              onSelect={setSelectedCallRecord}
               onClose={closeCallLog}
             />
           )}
@@ -3648,7 +3681,7 @@ function ProductApp({
                   onChooseLocal={chooseLocalMode}
                   onAddModelChannel={() => {
                     setTab("supplier");
-                    window.requestAnimationFrame(openSupplierAdd);
+                    window.requestAnimationFrame(() => setSupplierAddOpen(true));
                   }}
                   onReviewModelChannel={() => {
                     setTab("supplier");

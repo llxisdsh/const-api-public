@@ -69,12 +69,14 @@ impl ProtocolAdapter for GeminiNativeAdapter {
             })?;
         let mut request = CanonicalRequestV2::new(&model);
         request.metadata.source_protocol = Some(ProtocolKind::GeminiNative);
-        request.instructions =
-            decode_system_instruction(body.get("systemInstruction"), context, &model)?;
+        request.instructions = decode_system_instruction(
+            gemini_field(body, "systemInstruction", "system_instruction"),
+            context,
+            &model,
+        )?;
         request.turns = decode_contents(contents, context, &model)?;
         request.tools = decode_tools(body.get("tools"))?;
-        request.tool_choice =
-            decode_tool_choice(body.pointer("/toolConfig/functionCallingConfig"))?;
+        request.tool_choice = decode_tool_choice(function_calling_config(body))?;
         request.response_format = decode_response_format(body)?;
         request.reasoning = decode_reasoning(body, context, &model);
         request.generation = decode_generation(body);
@@ -106,9 +108,15 @@ impl ProtocolAdapter for GeminiNativeAdapter {
         }
         if !request.tools.is_empty() {
             body["tools"] = encode_tools(&request.tools, plan)?;
-            body["toolConfig"] = json!({
-                "functionCallingConfig": encode_tool_choice(&request.tool_choice)
-            });
+            if body["tools"].as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool.get("functionDeclarations").is_some())
+            }) {
+                body["toolConfig"] = json!({
+                    "functionCallingConfig": encode_tool_choice(&request.tool_choice)
+                });
+            }
         }
         encode_generation(&mut body, request)?;
         replay_request_extensions(&mut body, &request.extensions, context, &request.model);
@@ -515,11 +523,12 @@ fn decode_parts(
                     let data = part
                         .get("inlineData")
                         .or_else(|| part.get("inline_data"))
+                        .or_else(|| gemini_field(part, "fileData", "file_data"))
                         .ok_or_else(|| {
                             AdapterError::new(
                                 "capability_mismatch",
                                 &media_path,
-                                "function response media requires inlineData",
+                                "function response media requires inlineData or fileData",
                             )
                         })?;
                     // Other protocols have no Gemini $ref/displayName binding.
@@ -601,22 +610,18 @@ fn decode_parts(
             continue;
         }
         if let Some(data) = part.get("fileData").or_else(|| part.get("file_data")) {
-            let media_type = required_string(
-                data.get("mimeType").or_else(|| data.get("mime_type")),
-                &format!("{path}.fileData.mimeType"),
-                "media_type_missing",
-            )?;
+            let media_type = gemini_field(data, "mimeType", "mime_type").and_then(Value::as_str);
             let file_uri = required_string(
                 data.get("fileUri").or_else(|| data.get("file_uri")),
                 &format!("{path}.fileData.fileUri"),
                 "file_uri_missing",
             )?;
             blocks.push(media_block(
-                &media_type,
+                media_type.unwrap_or_default(),
                 MediaSource::ProviderFileId {
                     provider: "gemini".to_string(),
                     id: file_uri,
-                    media_type: Some(media_type.clone()),
+                    media_type: media_type.map(str::to_owned),
                 },
             ));
             push_part_extras(
@@ -921,6 +926,15 @@ fn decode_tools(value: Option<&Value>) -> Result<Vec<ToolDefinition>, AdapterErr
     Ok(output)
 }
 
+fn gemini_field<'a>(object: &'a Value, json: &str, proto: &str) -> Option<&'a Value> {
+    object.get(json).or_else(|| object.get(proto))
+}
+
+fn function_calling_config(body: &Value) -> Option<&Value> {
+    gemini_field(body, "toolConfig", "tool_config")
+        .and_then(|cfg| gemini_field(cfg, "functionCallingConfig", "function_calling_config"))
+}
+
 fn decode_tool_choice(value: Option<&Value>) -> Result<ToolChoice, AdapterError> {
     let Some(value) = value else {
         return Ok(ToolChoice::Auto);
@@ -986,8 +1000,9 @@ fn normalize_gemini_schema_types(schema: &mut Value) {
     }
 }
 
-fn decode_response_format(body: &Value) -> Result<ResponseFormat, AdapterError> {
-    let config = body.get("generationConfig").unwrap_or(&Value::Null);
+pub(crate) fn decode_response_format(body: &Value) -> Result<ResponseFormat, AdapterError> {
+    let config =
+        gemini_field(body, "generationConfig", "generation_config").unwrap_or(&Value::Null);
     let mime = config
         .get("responseMimeType")
         .or_else(|| config.get("response_mime_type"))
@@ -1025,15 +1040,16 @@ fn decode_response_format(body: &Value) -> Result<ResponseFormat, AdapterError> 
 }
 
 fn decode_reasoning(body: &Value, context: &AdapterContext, model: &str) -> ReasoningConfig {
-    let thinking = body.pointer("/generationConfig/thinkingConfig");
+    let thinking = gemini_field(body, "generationConfig", "generation_config")
+        .and_then(|g| gemini_field(g, "thinkingConfig", "thinking_config"));
     let budget = thinking
-        .and_then(|value| value.get("thinkingBudget"))
+        .and_then(|value| gemini_field(value, "thinkingBudget", "thinking_budget"))
         .and_then(Value::as_u64);
     let level = thinking
-        .and_then(|value| value.get("thinkingLevel"))
+        .and_then(|value| gemini_field(value, "thinkingLevel", "thinking_level"))
         .and_then(Value::as_str);
     let include = thinking
-        .and_then(|value| value.get("includeThoughts"))
+        .and_then(|value| gemini_field(value, "includeThoughts", "include_thoughts"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mode = if thinking.is_none() || budget == Some(0) {
@@ -1052,8 +1068,11 @@ fn decode_reasoning(body: &Value, context: &AdapterContext, model: &str) -> Reas
     if let Some(thinking) = thinking {
         let mut extra = thinking.as_object().cloned().unwrap_or_default();
         extra.remove("thinkingBudget");
+        extra.remove("thinking_budget");
         extra.remove("thinkingLevel");
+        extra.remove("thinking_level");
         extra.remove("includeThoughts");
+        extra.remove("include_thoughts");
         if !extra.is_empty() {
             provider_extensions.push(provider_extension(
                 "thinking_config_extra",
@@ -1078,31 +1097,32 @@ fn decode_reasoning(body: &Value, context: &AdapterContext, model: &str) -> Reas
 }
 
 fn decode_generation(body: &Value) -> GenerationConfig {
-    let config = body.get("generationConfig").unwrap_or(&Value::Null);
+    let config =
+        gemini_field(body, "generationConfig", "generation_config").unwrap_or(&Value::Null);
     GenerationConfig {
-        max_output_tokens: config.get("maxOutputTokens").and_then(Value::as_u64),
+        max_output_tokens: gemini_field(config, "maxOutputTokens", "max_output_tokens")
+            .and_then(Value::as_u64),
         temperature: config.get("temperature").and_then(Value::as_f64),
-        top_p: config.get("topP").and_then(Value::as_f64),
-        top_k: config.get("topK").and_then(Value::as_u64),
-        frequency_penalty: config.get("frequencyPenalty").and_then(Value::as_f64),
-        presence_penalty: config.get("presencePenalty").and_then(Value::as_f64),
+        top_p: gemini_field(config, "topP", "top_p").and_then(Value::as_f64),
+        top_k: gemini_field(config, "topK", "top_k").and_then(Value::as_u64),
+        frequency_penalty: gemini_field(config, "frequencyPenalty", "frequency_penalty")
+            .and_then(Value::as_f64),
+        presence_penalty: gemini_field(config, "presencePenalty", "presence_penalty")
+            .and_then(Value::as_f64),
         seed: config.get("seed").and_then(Value::as_i64),
-        stop: config
-            .get("stopSequences")
+        stop: gemini_field(config, "stopSequences", "stop_sequences")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect(),
-        service_tier: body
-            .get("serviceTier")
+        service_tier: gemini_field(body, "serviceTier", "service_tier")
             .and_then(Value::as_str)
             .map(str::to_string),
         latency_mode: None,
         verbosity: None,
-        modalities: config
-            .get("responseModalities")
+        modalities: gemini_field(config, "responseModalities", "response_modalities")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
@@ -1129,10 +1149,14 @@ fn decode_request_extensions(
         "model",
         "contents",
         "systemInstruction",
+        "system_instruction",
         "tools",
         "toolConfig",
+        "tool_config",
         "generationConfig",
+        "generation_config",
         "serviceTier",
+        "service_tier",
     ];
     for (name, value) in body
         .as_object()
@@ -1146,7 +1170,11 @@ fn decode_request_extensions(
         // Dropping them can restart a continuation or enable server-side logging.
         let criticality = if matches!(
             name.as_str(),
-            "cachedContent" | "continuationToken" | "store"
+            "cachedContent"
+                | "cached_content"
+                | "continuationToken"
+                | "continuation_token"
+                | "store"
         ) {
             ExtensionCriticality::Critical
         } else {
@@ -1160,22 +1188,35 @@ fn decode_request_extensions(
             criticality,
         ));
     }
-    if let Some(config) = body.get("generationConfig").and_then(Value::as_object) {
+    if let Some(config) =
+        gemini_field(body, "generationConfig", "generation_config").and_then(Value::as_object)
+    {
         let known = [
             "maxOutputTokens",
+            "max_output_tokens",
             "temperature",
             "topP",
+            "top_p",
             "topK",
+            "top_k",
             "frequencyPenalty",
+            "frequency_penalty",
             "presencePenalty",
+            "presence_penalty",
             "seed",
             "stopSequences",
+            "stop_sequences",
             "responseMimeType",
+            "response_mime_type",
             "responseJsonSchema",
+            "response_json_schema",
             "_responseJsonSchema",
             "responseSchema",
+            "response_schema",
             "responseModalities",
+            "response_modalities",
             "thinkingConfig",
+            "thinking_config",
         ];
         for (name, value) in config {
             if !known.contains(&name.as_str()) {
@@ -1189,7 +1230,7 @@ fn decode_request_extensions(
             }
         }
     }
-    if let Some(system) = body.get("systemInstruction") {
+    if let Some(system) = gemini_field(body, "systemInstruction", "system_instruction") {
         scan_gemini_content(
             &mut extensions,
             system,
@@ -1238,10 +1279,6 @@ fn decode_request_extensions(
                     "parameters",
                     "parametersJsonSchema",
                     "parameters_json_schema",
-                    "response",
-                    "responseJsonSchema",
-                    "response_json_schema",
-                    "behavior",
                 ],
                 &format!("$.tools[{tool_index}].functionDeclarations[{declaration_index}]"),
                 context,
@@ -1252,8 +1289,8 @@ fn decode_request_extensions(
     collect_nested_unknown_fields(
         &mut extensions,
         "gemini_native",
-        body.get("toolConfig"),
-        &["functionCallingConfig", "retrievalConfig"],
+        gemini_field(body, "toolConfig", "tool_config"),
+        &["functionCallingConfig", "function_calling_config"],
         "$.toolConfig",
         context,
         model,
@@ -1261,8 +1298,8 @@ fn decode_request_extensions(
     collect_nested_unknown_fields(
         &mut extensions,
         "gemini_native",
-        body.pointer("/toolConfig/functionCallingConfig"),
-        &["mode", "allowedFunctionNames"],
+        function_calling_config(body),
+        &["mode", "allowedFunctionNames", "allowed_function_names"],
         "$.toolConfig.functionCallingConfig",
         context,
         model,
@@ -1362,7 +1399,7 @@ fn provider_extension(
     }
 }
 
-fn decode_finish(candidate: &Value) -> FinishDetail {
+pub(crate) fn decode_finish(candidate: &Value) -> FinishDetail {
     let original = candidate
         .get("finishReason")
         .and_then(Value::as_str)
@@ -1370,6 +1407,7 @@ fn decode_finish(candidate: &Value) -> FinishDetail {
     let reason = match original.as_deref() {
         None | Some("") | Some("FINISH_REASON_UNSPECIFIED") => FinishReason::Unknown,
         Some("STOP") => FinishReason::Stop,
+        Some("FUNCTION_CALL") => FinishReason::ToolCalls,
         Some("MAX_TOKENS") => FinishReason::Length,
         Some("SAFETY")
         | Some("RECITATION")
@@ -1396,7 +1434,7 @@ fn decode_finish(candidate: &Value) -> FinishDetail {
     }
 }
 
-fn decode_usage(value: Option<&Value>) -> Result<Usage, AdapterError> {
+pub(crate) fn decode_usage(value: Option<&Value>) -> Result<Usage, AdapterError> {
     let value = value.unwrap_or(&Value::Null);
     let mut usage = Usage {
         input_tokens: usage_value(value, "promptTokenCount")?,
@@ -1773,6 +1811,9 @@ fn encode_contents(turns: &[Turn], plan: &ConversionPlan) -> Result<Vec<Value>, 
             }
         }
         let parts = encode_blocks(&turn.blocks, plan, &block_path)?;
+        if parts.is_empty() {
+            continue;
+        }
         contents.push(json!({
             "role": role,
             "parts": parts,
@@ -1963,7 +2004,11 @@ fn feature_action_is(plan: &ConversionPlan, path: &str, disposition: FeatureDisp
 
 fn tool_result_response(content: &[ContentBlock]) -> Value {
     if let [ContentBlock::Text(text)] = content {
-        return serde_json::from_str(&text.text).unwrap_or_else(|_| json!({"content":text.text}));
+        return match serde_json::from_str::<Value>(&text.text) {
+            Ok(object @ Value::Object(_)) => object,
+            Ok(value) => json!({"output": value}),
+            Err(_) => json!({"content": text.text}),
+        };
     }
     let text = content
         .iter()
@@ -2015,12 +2060,13 @@ fn encode_media(source: &MediaSource, path: &str) -> Result<Value, AdapterError>
             provider,
             id,
             media_type,
-        } if matches!(provider.as_str(), "gemini" | "google") => Ok(json!({
-            "fileData":{
-                "mimeType":media_type.as_deref().unwrap_or_else(|| guess_media_type(id)),
-                "fileUri":id
+        } if matches!(provider.as_str(), "gemini" | "google") => {
+            let mut file = json!({"fileUri":id});
+            if let Some(mime) = media_type {
+                file["mimeType"] = json!(mime);
             }
-        })),
+            Ok(json!({"fileData":file}))
+        }
         MediaSource::ProviderFileId { provider, .. } => Err(AdapterError::new(
             "provider_file_incompatible",
             path,
@@ -2031,18 +2077,6 @@ fn encode_media(source: &MediaSource, path: &str) -> Result<Value, AdapterError>
             path,
             "Gemini fileData requires a Gemini file URI, not a generic remote URL",
         )),
-    }
-}
-
-fn guess_media_type(id: &str) -> &'static str {
-    if id.contains("video") {
-        "video/mp4"
-    } else if id.contains("audio") {
-        "audio/mpeg"
-    } else if id.contains("image") {
-        "image/png"
-    } else {
-        "application/octet-stream"
     }
 }
 
@@ -2090,11 +2124,12 @@ fn encode_tools(tools: &[ToolDefinition], plan: &ConversionPlan) -> Result<Value
                 } else {
                     prepare_gemini_tool_schema(tool.input_schema)
                 };
-                declarations.push(json!({
-                    "name":tool.name,
-                    "description":tool.description,
-                    "parametersJsonSchema":input_schema,
-                }));
+                let mut declaration =
+                    json!({"name":tool.name, "parametersJsonSchema":input_schema});
+                if let Some(description) = tool.description {
+                    declaration["description"] = json!(description);
+                }
+                declarations.push(declaration);
             }
             ToolDefinition::Hosted(tool) => {
                 let name = tool.name.unwrap_or_else(|| match tool.kind {
@@ -2318,7 +2353,7 @@ pub(crate) fn gemini_thinking_config(
                 "reasoning_disable_approximated",
                 "Gemini 2.5 Pro cannot disable thinking; used its minimum 128-token budget.",
             );
-        } else {
+        } else if !model.starts_with("gemini-2.0-") || model.contains("thinking") {
             thinking.insert("thinkingBudget".to_string(), json!(0));
         }
     } else if let Some(budget) = reasoning.token_budget.filter(|_| !gemini_4) {
@@ -2327,9 +2362,18 @@ pub(crate) fn gemini_thinking_config(
         // boundary. In particular, Flash-Lite supports 0 or 512..=24576,
         // while Pro cannot disable thinking with a zero budget.
         let bounds = match model.as_str() {
-            "gemini-2.5-pro" => Some((128, 32_768)),
-            "gemini-2.5-flash-lite" if budget > 0 => Some((512, 24_576)),
-            "gemini-2.5-flash" => Some((0, 24_576)),
+            m if m == "gemini-2.5-pro" || m.starts_with("gemini-2.5-pro-preview") => {
+                Some((128, 32_768))
+            }
+            m if budget > 0
+                && (m == "gemini-2.5-flash-lite"
+                    || m.starts_with("gemini-2.5-flash-lite-preview")) =>
+            {
+                Some((512, 24_576))
+            }
+            m if m == "gemini-2.5-flash" || m.starts_with("gemini-2.5-flash-preview") => {
+                Some((0, 24_576))
+            }
             _ => None,
         };
         let effective_budget = bounds.map_or(budget, |(min, max)| budget.clamp(min, max));
@@ -2371,16 +2415,20 @@ pub(crate) fn gemini_thinking_config(
                 );
                 Some("LOW")
             } else {
-                if matches!(
-                    effort,
-                    ReasoningEffort::XHigh | ReasoningEffort::Max | ReasoningEffort::Ultra
-                ) {
+                // GenerateContent supports XHIGH on these wire models.
+                let supports_xhigh = matches!(
+                    model.as_str(),
+                    "gemini-4-neon" | "gemini-4-neon-cyber-permissive" | "gemini-4-hydrogen"
+                );
+                if matches!(effort, ReasoningEffort::Max | ReasoningEffort::Ultra)
+                    || (effort == ReasoningEffort::XHigh && !supports_xhigh)
+                {
                     warn(
                         "reasoning_effort_approximated",
-                        "Gemini thinking levels stop at HIGH; used HIGH for the requested higher effort.",
+                        "Used the highest thinking level the target Gemini model supports.",
                     );
                 }
-                effort.gemini_level()
+                effort.gemini_level(supports_xhigh)
             };
             if let Some(level) = level {
                 thinking.insert("thinkingLevel".to_string(), json!(level));
@@ -2580,7 +2628,7 @@ fn encode_finish_reason(reason: FinishReason) -> &'static str {
     }
 }
 
-fn encode_usage(usage: &Usage) -> Value {
+pub(crate) fn encode_usage(usage: &Usage) -> Value {
     let mut value = json!({});
     insert_usage(&mut value, "promptTokenCount", &usage.input_tokens);
     insert_usage(
@@ -2677,7 +2725,8 @@ fn replay_response_extensions(
                     }
                 }
             }
-            name => body[name] = extension.value.clone(),
+            name if extension.nested_path().is_none() => body[name] = extension.value.clone(),
+            _ => {}
         }
     }
 }

@@ -5,6 +5,15 @@ use serde_json::{Map, Value};
 
 pub(crate) const MAX_OBSERVATION_BYTES: usize = 256 * 1024;
 
+pub(crate) fn responses_spend_limit_code(code: &str) -> bool {
+    matches!(
+        code,
+        "api_key_spend_limit_exceeded"
+            | "project_spend_limit_exceeded"
+            | "organization_spend_limit_exceeded"
+    )
+}
+
 /// Terminal Responses request failures, including SSE/WS events without an HTTP
 /// error status. A session budget is not an account quota; changing suppliers or
 /// honoring a Retry-After hint cannot repair this request. See Codex's
@@ -518,14 +527,17 @@ pub(crate) fn observe_value(status: u16, value: &Value, model: Option<&str>) -> 
             "availability.policy_capacity.v1",
         ),
         "cyber_policy" => ("cyber_policy", "request", "policy.cyber.v1"),
-        "content_policy_violation" | "image_content_policy_violation" | "refusal" => {
-            ("content_policy", "request", "policy.content.v1")
+        "content_policy_violation"
+        | "image_content_policy_violation"
+        | "bio_policy"
+        | "misalignment_policy_violation"
+        | "refusal" => ("content_policy", "request", "policy.content.v1"),
+        code if responses_spend_limit_code(code) => {
+            ("account_quota", "channel", "quota.account.v1")
         }
         "enforced_spend_limit_reached"
         | "insufficient_quota"
         | "credit_balance_exhausted"
-        | "organization_spend_limit_exceeded"
-        | "project_spend_limit_exceeded"
         | "organization_usage_limit_exceeded"
         | "usage_limit_reached"
         | "payment_required" => ("account_quota", "channel", "quota.account.v1"),

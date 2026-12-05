@@ -380,6 +380,16 @@ impl Actor {
                             // Never bill cumulative turn usage again on continuation.
                             if !self.split_turn {
                                 self.emit(Event::UsageUpdate(Box::new(usage))).await?;
+                            } else if cfg!(debug_assertions)
+                                && let (Some(input), Some(read)) =
+                                    (usage.input_tokens.value, usage.cache_read_tokens.value)
+                            {
+                                log::info!(
+                                    "[const-api][cursor] split_turn_cache model={} input_tokens={} cache_read_tokens={}",
+                                    self.model,
+                                    input,
+                                    read
+                                );
                             }
                             self.done(FinishReason::Stop).await?;
                             return Ok(true);
@@ -388,9 +398,7 @@ impl Actor {
                     }
                 }
             } else if number == 7 {
-                anyhow::bail!(
-                    "capability_mismatch: Cursor requested an unsupported interactive approval"
-                );
+                self.write(decline_interaction(body)?).await?;
             }
         }
         Ok(false)
@@ -572,9 +580,52 @@ fn exec_result(id: u64, exec: &str, kind: u32, result: Vec<u8>) -> Vec<u8> {
         &[w::int(1, id), w::bytes(15, exec), w::bytes(kind, result)],
     )
 }
+
+#[derive(Debug)]
+pub(crate) struct UnsupportedOperation(&'static str, u32);
+
+impl std::fmt::Display for UnsupportedOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "The CONST Cursor adapter cannot handle {} (field {})",
+            self.0, self.1
+        )
+    }
+}
+
+impl std::error::Error for UnsupportedOperation {}
+
+fn decline_interaction(query: &[u8]) -> Result<Vec<u8>> {
+    let fields = w::fields(query)?;
+    let id = u32::try_from(w::integer(&fields, 1).unwrap_or(0))
+        .context("invalid Cursor interaction query id")?;
+    let &(kind, _) = fields
+        .iter()
+        .rev()
+        .find(|(n, v)| *n != 1 && matches!(v, ValueRef::Bytes(_)))
+        .context("Cursor interaction query has no operation")?;
+    // AgentService InteractionResponse echoes the query ID and oneof field.
+    // Only send a negative result. The caller retains control of its own tools.
+    let reason = w::bytes(1, "Interactive approval is unavailable through this API.");
+    let result = match kind {
+        // WebSearch, SwitchMode, WebFetch, McpAuth, GenerateImage, ReplaceEnv, ConnectScm.
+        2 | 4 | 9 | 11 | 12 | 13 | 14 => w::bytes(2, reason),
+        3 => w::bytes(1, w::bytes(3, reason)), // AskQuestion.result.rejected
+        7 => w::bytes(1, w::bytes(2, reason)), // CreatePlan.result.error
+        10 => w::bytes(3, reason),             // PRManagement.rejected
+        // SetupVm only defines success. Unknown queries also need explicit support.
+        _ => return Err(UnsupportedOperation("an interactive request", kind).into()),
+    };
+    Ok(w::message(
+        6,
+        &[w::int(1, u64::from(id)), w::bytes(kind, result)],
+    ))
+}
+
 fn reject_exec(id: u64, exec: &str, kind: u32, args: &[u8]) -> Result<Vec<u8>> {
     let fields = w::fields(args)?;
-    let path = w::string(&fields, 1)?;
+    let path = || w::string(&fields, 1);
     let reason = "Local execution is unavailable. Use the provided CONST MCP tools.";
     let (target, result) = match kind {
         2 | 14 | 52 => (
@@ -582,7 +633,7 @@ fn reject_exec(id: u64, exec: &str, kind: u32, args: &[u8]) -> Result<Vec<u8>> {
             w::message(
                 if kind == 14 { 5 } else { 4 },
                 &[
-                    w::bytes(1, path),
+                    w::bytes(1, path()?),
                     w::bytes(2, w::string(&fields, 2)?),
                     w::bytes(3, reason),
                 ],
@@ -590,18 +641,18 @@ fn reject_exec(id: u64, exec: &str, kind: u32, args: &[u8]) -> Result<Vec<u8>> {
         ),
         3 | 4 => (
             kind,
-            w::message(6, &[w::bytes(1, path), w::bytes(2, reason)]),
+            w::message(6, &[w::bytes(1, path()?), w::bytes(2, reason)]),
         ),
         7 | 8 => (
             kind,
-            w::message(3, &[w::bytes(1, path), w::bytes(2, reason)]),
+            w::message(3, &[w::bytes(1, path()?), w::bytes(2, reason)]),
         ),
         16 => (
             kind,
             w::message(
                 3,
                 &[
-                    w::bytes(1, path),
+                    w::bytes(1, path()?),
                     w::bytes(2, w::string(&fields, 2)?),
                     w::bytes(3, reason),
                 ],
@@ -609,10 +660,10 @@ fn reject_exec(id: u64, exec: &str, kind: u32, args: &[u8]) -> Result<Vec<u8>> {
         ),
         20 => (
             kind,
-            w::message(2, &[w::bytes(1, path), w::bytes(2, reason)]),
+            w::message(2, &[w::bytes(1, path()?), w::bytes(2, reason)]),
         ),
         5 | 9 | 23 => (kind, w::message(2, &[w::bytes(1, reason)])),
-        _ => anyhow::bail!("capability_mismatch: unsupported Cursor exec operation {kind}"),
+        _ => return Err(UnsupportedOperation("an execution request", kind).into()),
     };
     Ok(exec_result(id, exec, target, result))
 }

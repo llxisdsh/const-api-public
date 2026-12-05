@@ -38,6 +38,7 @@ describe("information refresh projection", () => {
   it("keeps the selected model and complete semantic evidence returned by the metadata-only backend", () => {
     const original = channel();
     const refreshed = result(["vendor/first", "vendor/selected", "vendor/new"]);
+    refreshed.suggested_test_model = "vendor/new";
     refreshed.model_capability_evidence = [{
       protocol: "openai_responses", model_pattern: "vendor/selected", custom_tool: true,
       verification_state: "verified", verified_at_unix: 42,
@@ -48,6 +49,17 @@ describe("information refresh projection", () => {
     expect(merged.model_capability_evidence).toEqual(refreshed.model_capability_evidence);
     expect(merged.detection_evidence).toEqual(refreshed.detection_evidence);
     expect(merged.surfaces).toEqual(original.surfaces);
+  });
+
+  it("uses the offered low-cost suggestion when the saved default retires", () => {
+    const refreshed = result(["gemini-4-carbon", "gemini-4-hydrogen"]);
+    refreshed.suggested_test_model = "gemini-4-hydrogen";
+    const merged = applyChannelDetection(channel("gemini_subscription"), refreshed);
+    expect(merged.models).toEqual(refreshed.models);
+    expect(merged.default_model).toBe("gemini-4-hydrogen");
+    expect(merged.upstream_model).toBe("gemini-4-hydrogen");
+    refreshed.suggested_test_model = "absent";
+    expect(applyChannelDetection(channel(), refreshed).default_model).toBe("gemini-4-carbon");
   });
 
   it("accepts an authoritative empty OpenRouter account catalog without resurrecting a stale default", () => {

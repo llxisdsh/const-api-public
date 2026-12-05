@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -12,17 +12,41 @@ use crate::protocol::kind::ProtocolKind;
 use super::sse::{SseDecoder, SseFrame};
 use super::{StreamConversionNotice, StreamError};
 
+#[derive(Default)]
+struct PendingChatTool {
+    id: Option<String>,
+    signature: Option<String>,
+    custom: bool,
+    arguments: String,
+}
+
+impl PendingChatTool {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.arguments.len()
+            + self.id.as_ref().map_or(0, String::len)
+            + self.signature.as_ref().map_or(0, String::len)
+    }
+}
+
 pub(crate) struct StreamParser {
     protocol: ProtocolKind,
     model: String,
     decoder: SseDecoder,
     started: bool,
     done: bool,
-    chat_finish: Option<(FinishReason, String)>,
+    pending_finish: Option<(FinishReason, String)>,
+    responses_reasoning_text: HashSet<u32>,
+    responses_summary_parts: HashSet<(u32, u32)>,
+    anthropic_input_tokens: Option<u64>,
+    anthropic_hosted_blocks: HashSet<u64>,
     next_index: u32,
     blocks: HashMap<String, u32>,
+    active_part: Option<(&'static str, u32)>,
     open_blocks: BTreeMap<u32, ContentBlockKind>,
     tool_headers: HashMap<u32, BlockHeader>,
+    pending_chat_tools: HashMap<u64, PendingChatTool>,
+    pending_chat_bytes: usize,
     has_refusal: bool,
     notices: Vec<StreamConversionNotice>,
 }
@@ -35,11 +59,18 @@ impl StreamParser {
             decoder: SseDecoder::default(),
             started: false,
             done: false,
-            chat_finish: None,
+            pending_finish: None,
+            responses_reasoning_text: HashSet::new(),
+            responses_summary_parts: HashSet::new(),
+            anthropic_input_tokens: None,
+            anthropic_hosted_blocks: HashSet::new(),
             next_index: 0,
             blocks: HashMap::new(),
+            active_part: None,
             open_blocks: BTreeMap::new(),
             tool_headers: HashMap::new(),
+            pending_chat_tools: HashMap::new(),
+            pending_chat_bytes: 0,
             has_refusal: false,
             notices: Vec::new(),
         }
@@ -53,7 +84,7 @@ impl StreamParser {
     pub(crate) fn finish(&mut self) -> Result<Vec<CanonicalStreamEvent>, StreamError> {
         let frames = self.decoder.finish()?;
         let mut events = self.parse_frames(frames)?;
-        if let Some((reason, original)) = self.chat_finish.take() {
+        if let Some((reason, original)) = self.pending_finish.take() {
             self.finish_events(reason, Some(original), Usage::default(), &mut events);
         }
         Ok(events)
@@ -73,8 +104,12 @@ impl StreamParser {
                 continue;
             }
             if frame.data.trim() == "[DONE]" {
-                if let Some((reason, original)) = self.chat_finish.take() {
+                if let Some((reason, original)) = self.pending_finish.take() {
                     self.finish_events(reason, Some(original), Usage::default(), &mut events);
+                    continue;
+                }
+                if self.protocol == ProtocolKind::GeminiNative {
+                    // GenerateContent uses its candidate or prompt feedback to signal completion.
                     continue;
                 }
                 let reason = if self.tool_headers.is_empty() {
@@ -114,12 +149,12 @@ impl StreamParser {
                 }
             }
             match self.protocol {
-                ProtocolKind::OpenAiChat => self.parse_chat(&value, &mut events),
+                ProtocolKind::OpenAiChat => self.parse_chat(&value, &mut events)?,
                 ProtocolKind::OpenAiResponses => {
                     self.parse_responses(frame.event.as_deref(), &value, &mut events)
                 }
                 ProtocolKind::AnthropicMessages => self.parse_anthropic(&value, &mut events),
-                ProtocolKind::GeminiNative => self.parse_gemini(&value, &mut events),
+                ProtocolKind::GeminiNative => self.parse_gemini(&value, &mut events)?,
             }
         }
         Ok(events)
@@ -203,6 +238,32 @@ impl StreamParser {
         }
     }
 
+    // Chat and Gemini text/thought parts have no wire index. Finish each run before
+    // its successor so Messages can stream the next part immediately.
+    fn ensure_part(
+        &mut self,
+        key: &'static str,
+        header: BlockHeader,
+        events: &mut Vec<CanonicalStreamEvent>,
+    ) -> u32 {
+        if let Some((active, index)) = self.active_part
+            && active == key
+        {
+            return index;
+        }
+        self.close_part(events);
+        let index = self.ensure_block(key, header, events);
+        self.active_part = Some((key, index));
+        index
+    }
+
+    fn close_part(&mut self, events: &mut Vec<CanonicalStreamEvent>) {
+        if let Some((key, index)) = self.active_part.take() {
+            self.blocks.remove(key);
+            self.close_block(index, events);
+        }
+    }
+
     fn finish_events(
         &mut self,
         reason: FinishReason,
@@ -222,6 +283,18 @@ impl StreamParser {
         events: &mut Vec<CanonicalStreamEvent>,
     ) {
         if self.done {
+            return;
+        }
+        if !self.pending_chat_tools.is_empty()
+            && matches!(reason, FinishReason::Stop | FinishReason::ToolCalls)
+        {
+            self.provider_error(
+                &serde_json::json!({
+                    "type":"tool_name_missing",
+                    "message":"The upstream chat stream completed a tool call without its name."
+                }),
+                events,
+            );
             return;
         }
         self.ensure_start(None, None, None, events);
@@ -249,10 +322,14 @@ impl StreamParser {
         self.done = true;
     }
 
-    fn parse_chat(&mut self, value: &Value, events: &mut Vec<CanonicalStreamEvent>) {
+    fn parse_chat(
+        &mut self,
+        value: &Value,
+        events: &mut Vec<CanonicalStreamEvent>,
+    ) -> Result<(), StreamError> {
         if let Some(error) = value.get("error") {
             self.provider_error(error, events);
-            return;
+            return Ok(());
         }
         self.ensure_start(
             value.get("id").and_then(Value::as_str).map(str::to_string),
@@ -274,7 +351,7 @@ impl StreamParser {
             .and_then(Value::as_array)
             .and_then(|choices| choices.first())
         else {
-            return;
+            return Ok(());
         };
         let delta = choice.get("delta").unwrap_or(&Value::Null);
         if let Some(text) = delta
@@ -282,7 +359,7 @@ impl StreamParser {
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
         {
-            let index = self.ensure_block("chat:text", text_header(), events);
+            let index = self.ensure_part("chat:text", text_header(), events);
             events.push(CanonicalStreamEvent::TextDelta {
                 index,
                 text: text.to_string(),
@@ -294,7 +371,7 @@ impl StreamParser {
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
         {
-            let index = self.ensure_block("chat:reasoning", reasoning_header(), events);
+            let index = self.ensure_part("chat:reasoning", reasoning_header(), events);
             events.push(CanonicalStreamEvent::ReasoningDelta {
                 index,
                 text: text.to_string(),
@@ -305,7 +382,7 @@ impl StreamParser {
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
         {
-            let index = self.ensure_block("chat:refusal", refusal_header(), events);
+            let index = self.ensure_part("chat:refusal", refusal_header(), events);
             events.push(CanonicalStreamEvent::RefusalDelta {
                 index,
                 text: text.to_string(),
@@ -324,35 +401,24 @@ impl StreamParser {
             let wire_index = tool
                 .get("index")
                 .and_then(Value::as_u64)
-                .unwrap_or(tool_position as u64) as u32;
+                .unwrap_or(tool_position as u64);
+            self.close_part(events);
             let key = format!("chat:tool:{wire_index}");
             let existing = self
                 .blocks
                 .get(&key)
                 .and_then(|index| self.tool_headers.get(index));
+            let mut prefix = self.pending_chat_tools.remove(&wire_index);
+            if let Some(prefix) = &prefix {
+                self.pending_chat_bytes -= prefix.retained_bytes();
+            }
             let custom = tool.get("type").and_then(Value::as_str) == Some("custom")
                 || tool.get("custom").is_some()
+                || prefix.as_ref().is_some_and(|prefix| prefix.custom)
                 || existing.is_some_and(|header| header.tool_kind == Some(ToolKind::Custom));
             let function = tool
                 .get(if custom { "custom" } else { "function" })
                 .unwrap_or(&Value::Null);
-            let mut header = tool_header(
-                tool.get("id")
-                    .and_then(Value::as_str)
-                    .or_else(|| existing.and_then(|header| header.call_id.as_deref()))
-                    .unwrap_or("call_stream"),
-                function
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .or_else(|| existing.and_then(|header| header.name.as_deref()))
-                    .unwrap_or("tool"),
-                None,
-            );
-            header.tool_kind = Some(if custom {
-                ToolKind::Custom
-            } else {
-                ToolKind::Function
-            });
             let signature = tool
                 .pointer("/extra_content/google/thought_signature")
                 .or_else(|| tool.pointer("/extra_content/google/thoughtSignature"))
@@ -361,29 +427,87 @@ impl StreamParser {
                         .then_some(shared_gemini_signature)
                         .flatten()
                 });
-            if let Some(signature) = signature.cloned() {
+            let id = tool
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty());
+            let arguments = function
+                .get(if custom { "input" } else { "arguments" })
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| existing.and_then(|header| header.name.as_deref()));
+            let Some(name) = name else {
+                // A Chat delta may carry the ID or start the arguments before naming the tool.
+                let mut prefix = prefix.unwrap_or_default();
+                if let Some(id) = id {
+                    prefix.id = Some(id.to_owned());
+                }
+                if let Some(sig) = signature.and_then(Value::as_str) {
+                    prefix.signature = Some(sig.to_owned());
+                }
+                prefix.custom = custom;
+                let total = self
+                    .pending_chat_bytes
+                    .saturating_add(prefix.retained_bytes())
+                    .saturating_add(arguments.len());
+                if total > super::MAX_STREAM_BYTES {
+                    return Err(StreamError::new(
+                        "stream_buffer_limit",
+                        "unnamed Chat tool calls exceeded the stream buffer limit",
+                    ));
+                }
+                prefix.arguments.push_str(arguments);
+                self.pending_chat_bytes = total;
+                self.pending_chat_tools.insert(wire_index, prefix);
+                continue;
+            };
+            let mut header = tool_header(
+                id.or_else(|| prefix.as_ref().and_then(|p| p.id.as_deref()))
+                    .or_else(|| existing.and_then(|header| header.call_id.as_deref()))
+                    .unwrap_or("call_stream"),
+                name,
+                None,
+            );
+            header.tool_kind = Some(if custom {
+                ToolKind::Custom
+            } else {
+                ToolKind::Function
+            });
+            if let Some(signature) = signature.cloned().or_else(|| {
+                prefix
+                    .as_mut()
+                    .and_then(|p| p.signature.take())
+                    .map(Value::String)
+            }) {
                 header
                     .artifacts
                     .push(gemini_signature_artifact(signature, true, &self.model));
             }
             let index = self.ensure_block(key, header, events);
-            if let Some(data) = function
-                .get(if custom { "input" } else { "arguments" })
-                .and_then(Value::as_str)
-                .filter(|data| !data.is_empty())
-            {
+            if let Some(prefix) = prefix.filter(|p| !p.arguments.is_empty()) {
                 events.push(CanonicalStreamEvent::ToolArgumentsDelta {
                     index,
-                    data: data.to_string(),
+                    data: prefix.arguments,
+                });
+            }
+            if !arguments.is_empty() {
+                events.push(CanonicalStreamEvent::ToolArgumentsDelta {
+                    index,
+                    data: arguments.to_string(),
                 });
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-            self.chat_finish = Some((finish_from_chat(reason), reason.to_string()));
+            self.pending_finish = Some((finish_from_chat(reason), reason.to_string()));
         }
+        Ok(())
     }
 
-    fn parse_responses(
+    pub(super) fn parse_responses(
         &mut self,
         event_name: Option<&str>,
         value: &Value,
@@ -464,8 +588,16 @@ impl StreamParser {
             }
             "response.reasoning_text.delta" => {
                 if let Some(text) = value.get("delta").and_then(Value::as_str) {
-                    let index =
-                        self.ensure_block("responses:reasoning", reasoning_header(), events);
+                    let item = value
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let index = self.ensure_block(
+                        format!("responses:reasoning:{item}"),
+                        reasoning_header(),
+                        events,
+                    );
+                    self.responses_reasoning_text.insert(index);
                     events.push(CanonicalStreamEvent::ReasoningDelta {
                         index,
                         text: text.to_string(),
@@ -474,16 +606,37 @@ impl StreamParser {
             }
             "response.reasoning_summary_text.delta" => {
                 if let Some(text) = value.get("delta").and_then(Value::as_str) {
-                    let index =
-                        self.ensure_block("responses:reasoning", reasoning_header(), events);
+                    let item = value
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let index = self.ensure_block(
+                        format!("responses:reasoning:{item}"),
+                        reasoning_header(),
+                        events,
+                    );
+                    let part = value
+                        .get("summary_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32;
+                    self.responses_summary_parts.insert((index, part));
                     events.push(CanonicalStreamEvent::ReasoningSummaryDelta {
                         index,
-                        part: value
-                            .get("summary_index")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as u32,
+                        part,
                         text: text.to_string(),
                     });
+                }
+            }
+            "response.output_item.done" => {
+                if let Some(item) = value
+                    .get("item")
+                    .filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
+                {
+                    let wire_index = value
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    self.parse_responses_reasoning_snapshot(wire_index, item, events);
                 }
             }
             "response.output_item.added" => {
@@ -558,6 +711,65 @@ impl StreamParser {
         }
     }
 
+    fn parse_responses_reasoning_snapshot(
+        &mut self,
+        wire_index: u64,
+        item: &Value,
+        events: &mut Vec<CanonicalStreamEvent>,
+    ) {
+        let key = format!("responses:reasoning:{wire_index}");
+        if self
+            .blocks
+            .get(&key)
+            .is_some_and(|index| !self.open_blocks.contains_key(index))
+        {
+            return;
+        }
+        let index = self.ensure_block(key, reasoning_header(), events);
+        if let Some(parts) = item.get("content").and_then(Value::as_array)
+            && !self.responses_reasoning_text.contains(&index)
+        {
+            let text = parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect::<String>();
+            if !text.is_empty() {
+                self.responses_reasoning_text.insert(index);
+                events.push(CanonicalStreamEvent::ReasoningDelta { index, text });
+            }
+        }
+        if let Some(parts) = item.get("summary").and_then(Value::as_array) {
+            for (part, summary) in parts.iter().enumerate() {
+                let part = part as u32;
+                if let Some(text) = summary.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                    && self.responses_summary_parts.insert((index, part))
+                {
+                    events.push(CanonicalStreamEvent::ReasoningSummaryDelta {
+                        index,
+                        part,
+                        text: text.to_owned(),
+                    });
+                }
+            }
+        }
+        match item.get("encrypted_content") {
+            Some(Value::String(data)) if !data.is_empty() => {
+                events.push(CanonicalStreamEvent::ArtifactDelta {
+                    index, kind: ArtifactKind::OpenAiEncryptedReasoning, data: data.clone(),
+                });
+                // The completed response can repeat this entire finished item.
+                self.close_block(index, events);
+            }
+            Some(value) if !value.is_string() && !value.is_null() => self.notices.push(StreamConversionNotice {
+                code: "response_artifact_omitted_in_stream_adaptation",
+                path: format!("$.response.output[{wire_index}].encrypted_content"),
+                summary: "Non-text encrypted reasoning could not be represented by the canonical SSE bridge".to_string(),
+            }),
+            _ => {}
+        }
+    }
+
     fn parse_responses_completed_output(
         &mut self,
         response: &Value,
@@ -603,52 +815,7 @@ impl StreamParser {
                     }
                 }
                 Some("reasoning") => {
-                    let key = "responses:reasoning".to_string();
-                    let existed = self.blocks.contains_key(&key);
-                    let index = self.ensure_block(key, reasoning_header(), events);
-                    if !existed {
-                        let text = item
-                            .get("content")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|part| part.get("text").and_then(Value::as_str))
-                            .collect::<String>();
-                        if !text.is_empty() {
-                            events.push(CanonicalStreamEvent::ReasoningDelta { index, text });
-                        }
-                        for (part, summary) in item
-                            .get("summary")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|part| part.get("text").and_then(Value::as_str))
-                            .enumerate()
-                        {
-                            events.push(CanonicalStreamEvent::ReasoningSummaryDelta {
-                                index,
-                                part: part as u32,
-                                text: summary.to_string(),
-                            });
-                        }
-                    }
-                    if let Some(encrypted) = item.get("encrypted_content") {
-                        if let Some(data) = encrypted.as_str() {
-                            events.push(CanonicalStreamEvent::ArtifactDelta {
-                                index,
-                                kind: ArtifactKind::OpenAiEncryptedReasoning,
-                                data: data.to_string(),
-                            });
-                        } else if !encrypted.is_null() {
-                            self.notices.push(StreamConversionNotice {
-                                code: "response_artifact_omitted_in_stream_adaptation",
-                                path: format!(
-                                    "$.response.output[{wire_index}].encrypted_content"
-                                ),
-                                summary: "Non-text encrypted reasoning could not be represented by the canonical SSE bridge".to_string(),
-                            });
-                        }
-                    }
+                    self.parse_responses_reasoning_snapshot(wire_index as u64, item, events)
                 }
                 Some("function_call" | "custom_tool_call") => {
                     let key = format!("responses:tool:{wire_index}");
@@ -684,7 +851,10 @@ impl StreamParser {
             "error" => self.provider_error(value.get("error").unwrap_or(value), events),
             "message_start" => {
                 let message = value.get("message").unwrap_or(&Value::Null);
-                let usage = usage_from_anthropic(message.get("usage"), None);
+                self.anthropic_input_tokens = message
+                    .pointer("/usage/input_tokens")
+                    .and_then(Value::as_u64);
+                let usage = usage_from_anthropic(message.get("usage"), self.anthropic_input_tokens);
                 if usage != Usage::default() {
                     events.push(CanonicalStreamEvent::UsageUpdate(Box::new(usage)));
                 }
@@ -705,7 +875,16 @@ impl StreamParser {
                 self.ensure_start(None, None, None, events);
                 let wire_index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
                 let block = value.get("content_block").unwrap_or(&Value::Null);
-                let (key, header) = match block.get("type").and_then(Value::as_str) {
+                let kind = block.get("type").and_then(Value::as_str);
+                // Provider-executed tools are not calls for the downstream agent to run.
+                // The parser already records a conversion notice for these private blocks.
+                if kind.is_some_and(|k| {
+                    matches!(k, "server_tool_use" | "mcp_tool_use") || k.ends_with("_tool_result")
+                }) {
+                    self.anthropic_hosted_blocks.insert(wire_index);
+                    return;
+                }
+                let (key, header) = match kind {
                     Some("thinking") => (format!("anthropic:{wire_index}"), reasoning_header()),
                     Some("redacted_thinking") => {
                         let mut header = reasoning_header();
@@ -734,6 +913,16 @@ impl StreamParser {
                     _ => (format!("anthropic:{wire_index}"), text_header()),
                 };
                 let index = self.ensure_block(key, header, events);
+                if kind == Some("tool_use")
+                    && let Some(input) = block
+                        .get("input")
+                        .filter(|value| value.as_object().is_some_and(|o| !o.is_empty()))
+                {
+                    events.push(CanonicalStreamEvent::ToolArgumentsDelta {
+                        index,
+                        data: input.to_string(),
+                    });
+                }
                 if let Some(text) = block
                     .get("text")
                     .and_then(Value::as_str)
@@ -770,6 +959,9 @@ impl StreamParser {
             }
             "content_block_delta" => {
                 let wire_index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+                if self.anthropic_hosted_blocks.contains(&wire_index) {
+                    return;
+                }
                 let key = format!("anthropic:{wire_index}");
                 let delta = value.get("delta").unwrap_or(&Value::Null);
                 match delta.get("type").and_then(Value::as_str) {
@@ -819,6 +1011,9 @@ impl StreamParser {
             }
             "content_block_stop" => {
                 let wire_index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+                if self.anthropic_hosted_blocks.remove(&wire_index) {
+                    return;
+                }
                 if let Some(index) = self.blocks.get(&format!("anthropic:{wire_index}")).copied() {
                     self.close_block(index, events);
                 } else {
@@ -836,12 +1031,17 @@ impl StreamParser {
             }
             "message_delta" => {
                 let original = value.pointer("/delta/stop_reason").and_then(Value::as_str);
-                self.finish_events(
-                    finish_from_anthropic(original),
-                    original.map(str::to_string),
-                    usage_from_anthropic(None, value.get("usage")),
-                    events,
-                );
+                let usage = usage_from_anthropic(value.get("usage"), self.anthropic_input_tokens);
+                if let Some(reason) = original {
+                    self.finish_events(
+                        finish_from_anthropic(original),
+                        Some(reason.to_owned()),
+                        usage,
+                        events,
+                    );
+                } else if value.get("usage").is_some() {
+                    events.push(CanonicalStreamEvent::UsageUpdate(Box::new(usage)));
+                }
             }
             "message_stop" => self.finish_events(
                 if self.tool_headers.is_empty() {
@@ -857,11 +1057,15 @@ impl StreamParser {
         }
     }
 
-    fn parse_gemini(&mut self, value: &Value, events: &mut Vec<CanonicalStreamEvent>) {
+    fn parse_gemini(
+        &mut self,
+        value: &Value,
+        events: &mut Vec<CanonicalStreamEvent>,
+    ) -> Result<(), StreamError> {
         let response = value.get("response").unwrap_or(value);
         if let Some(error) = response.get("error") {
             self.provider_error(error, events);
-            return;
+            return Ok(());
         }
         self.ensure_start(
             response
@@ -875,16 +1079,28 @@ impl StreamParser {
             None,
             events,
         );
-        let usage = usage_from_gemini(response.get("usageMetadata"));
+        let usage = crate::protocol::adapters::decode_gemini_usage(response.get("usageMetadata"))
+            .map_err(|error| StreamError::new(error.code(), error.to_string()))?;
         if usage != Usage::default() {
             events.push(CanonicalStreamEvent::UsageUpdate(Box::new(usage)));
+        }
+        if self.pending_finish.is_some() {
+            // A final usage-only chunk may follow the actual finish reason.
+            return Ok(());
         }
         let Some(candidate) = response
             .get("candidates")
             .and_then(Value::as_array)
             .and_then(|candidates| candidates.first())
         else {
-            return;
+            if let Some(reason) = response
+                .pointer("/promptFeedback/blockReason")
+                .and_then(Value::as_str)
+                .filter(|reason| !reason.is_empty() && *reason != "BLOCK_REASON_UNSPECIFIED")
+            {
+                self.pending_finish = Some((FinishReason::ContentFilter, reason.to_owned()));
+            }
+            return Ok(());
         };
         if response
             .get("continuationToken")
@@ -896,7 +1112,7 @@ impl StreamParser {
                 "type":"unsupported_gemini_continuation",
                 "message":"Gemini long-decode continuation requires native GenerateContent with unchanged contents; cross-protocol streaming cannot resume this response."
             }), events);
-            return;
+            return Ok(());
         }
         for part in candidate
             .pointer("/content/parts")
@@ -909,7 +1125,7 @@ impl StreamParser {
                 .or_else(|| part.get("thought_signature"))
                 .cloned();
             if part.get("thought").and_then(Value::as_bool) == Some(true) {
-                let index = self.ensure_block("gemini:reasoning", reasoning_header(), events);
+                let index = self.ensure_part("gemini:reasoning", reasoning_header(), events);
                 if let Some(text) = part.get("text").and_then(Value::as_str) {
                     events.push(CanonicalStreamEvent::ReasoningDelta {
                         index,
@@ -922,6 +1138,7 @@ impl StreamParser {
                         kind: ArtifactKind::GeminiThoughtSignature,
                         data: data.to_string(),
                     });
+                    self.close_part(events);
                 }
                 continue;
             }
@@ -931,6 +1148,7 @@ impl StreamParser {
             {
                 // GenerateContent sends complete FunctionCall parts. A new
                 // chunk's part 0 is not a continuation of the previous part 0.
+                self.close_part(events);
                 let key = format!("gemini:tool:{}", self.next_index);
                 let call_id = call
                     .get("id")
@@ -958,13 +1176,14 @@ impl StreamParser {
                     index,
                     data: serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_string()),
                 });
+                self.close_block(index, events);
             } else if let Some(text) = part.get("text").and_then(Value::as_str) {
                 // Empty deltas are placeholders, not assistant history. Gemini
                 // may also stream a signature with empty text; keep that state.
                 if text.is_empty() && signature.is_none() {
                     continue;
                 }
-                let index = self.ensure_block("gemini:text", text_header(), events);
+                let index = self.ensure_part("gemini:text", text_header(), events);
                 events.push(CanonicalStreamEvent::TextDelta {
                     index,
                     text: text.to_string(),
@@ -975,17 +1194,30 @@ impl StreamParser {
                         kind: ArtifactKind::GeminiThoughtSignature,
                         data: data.to_string(),
                     });
+                    self.close_part(events);
                 }
             }
         }
-        if let Some(original) = candidate.get("finishReason").and_then(Value::as_str) {
-            self.finish_events(
-                finish_from_gemini(original, !self.tool_headers.is_empty()),
-                Some(original.to_string()),
-                Usage::default(),
-                events,
-            );
+        let finish = crate::protocol::adapters::decode_gemini_finish(candidate);
+        if let Some(original) = finish
+            .original_reason
+            .filter(|reason| !reason.is_empty() && reason != "FINISH_REASON_UNSPECIFIED")
+        {
+            let reason = if finish.reason == FinishReason::Stop && !self.tool_headers.is_empty() {
+                FinishReason::ToolCalls
+            } else {
+                finish.reason
+            };
+            if reason == FinishReason::Error {
+                self.provider_error(&serde_json::json!({
+                    "status": original,
+                    "message": candidate.get("finishMessage").and_then(Value::as_str).unwrap_or(&original),
+                }), events);
+            } else {
+                self.pending_finish = Some((reason, original));
+            }
         }
+        Ok(())
     }
 
     fn provider_error(&mut self, value: &Value, events: &mut Vec<CanonicalStreamEvent>) {
@@ -1357,46 +1589,31 @@ fn usage_from_responses(value: Option<&Value>) -> Usage {
     .with_inclusive_reasoning_output()
 }
 
-fn usage_from_anthropic(start: Option<&Value>, delta: Option<&Value>) -> Usage {
-    let start = start.unwrap_or(&Value::Null);
-    let delta = delta.unwrap_or(&Value::Null);
-    let counter = |key: &str| {
-        delta
-            .get(key)
-            .and_then(Value::as_u64)
-            .or_else(|| start.get(key).and_then(Value::as_u64))
-    };
-    let input = counter("input_tokens");
+fn usage_from_anthropic(value: Option<&Value>, initial_input: Option<u64>) -> Usage {
+    let value = value.unwrap_or(&Value::Null);
+    let counter = |key: &str| value.get(key).and_then(Value::as_u64);
+    let input = counter("input_tokens").or(initial_input);
     let output = counter("output_tokens");
     let cache_creation = reported(counter("cache_creation_input_tokens"));
     Usage {
         input_tokens: reported(input),
         output_tokens: reported(output),
-        total_tokens: reported(input.zip(output).map(|(a, b)| a + b)),
+        total_tokens: input
+            .zip(output)
+            .map_or_else(UsageValue::default, |(input, output)| UsageValue {
+                value: Some(input.saturating_add(output)),
+                source: UsageProvenance::Derived,
+            }),
         cache_read_tokens: reported(counter("cache_read_input_tokens")),
         cache_write_tokens: cache_creation.clone(),
         cache_creation_tokens: cache_creation,
         reasoning_tokens: reported(
-            delta
+            value
                 .pointer("/output_tokens_details/thinking_tokens")
-                .or_else(|| start.pointer("/output_tokens_details/thinking_tokens"))
                 .and_then(Value::as_u64),
         ),
         ..Usage::default()
     }
-}
-
-fn usage_from_gemini(value: Option<&Value>) -> Usage {
-    let value = value.unwrap_or(&Value::Null);
-    Usage {
-        input_tokens: reported(value.get("promptTokenCount").and_then(Value::as_u64)),
-        output_tokens: reported(value.get("candidatesTokenCount").and_then(Value::as_u64)),
-        total_tokens: reported(value.get("totalTokenCount").and_then(Value::as_u64)),
-        cache_read_tokens: reported(value.get("cachedContentTokenCount").and_then(Value::as_u64)),
-        reasoning_tokens: reported(value.get("thoughtsTokenCount").and_then(Value::as_u64)),
-        ..Usage::default()
-    }
-    .with_separate_reasoning_output()
 }
 
 fn finish_from_chat(reason: &str) -> FinishReason {
@@ -1428,17 +1645,6 @@ fn finish_from_anthropic(reason: Option<&str>) -> FinishReason {
         Some("refusal") => FinishReason::Refusal,
         Some("pause_turn") => FinishReason::PauseTurn,
         _ => FinishReason::Stop,
-    }
-}
-
-fn finish_from_gemini(reason: &str, has_tools: bool) -> FinishReason {
-    match reason {
-        "MAX_TOKENS" => FinishReason::Length,
-        "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" => FinishReason::ContentFilter,
-        "FUNCTION_CALL" => FinishReason::ToolCalls,
-        "STOP" if has_tools => FinishReason::ToolCalls,
-        "STOP" => FinishReason::Stop,
-        _ => FinishReason::Unknown,
     }
 }
 

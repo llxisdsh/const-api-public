@@ -116,6 +116,22 @@ describe("SupplierModelPoolSummary", () => {
 });
 
 describe("SupplierModelPoolDialog", () => {
+  test("opens the workspace catalog on demand, retries failures and reuses a successful result", async () => {
+    const load = vi.fn().mockRejectedValueOnce("HTTP 403").mockResolvedValueOnce({ image: ["vendor/Image.v1"] });
+    render(<SupplierModelPoolDialog channelName="Cloud" observedModels={["chat"]} platformRegistered={false}
+      loadWorkspaceMedia={load} onCopy={vi.fn()} onClose={vi.fn()} />);
+    const summary = screen.getByText("OpenDesign 工作区媒体目录");
+    expect(load).not.toHaveBeenCalled();
+    fireEvent.click(summary);
+    expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 403");
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("vendor/Image.v1")).toBeVisible();
+    fireEvent.click(summary);
+    fireEvent.click(summary);
+    expect(screen.getByRole("textbox")).toHaveValue("已发现 (1)\nchat");
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
   test("shows a local model list without stale listing groups or platform notices", () => {
     render(<SupplierModelPoolDialog
       channelName="Local" observedModels={["vendor/model-a"]}
@@ -125,6 +141,7 @@ describe("SupplierModelPoolDialog", () => {
     expect(screen.getByRole("heading", { name: "模型列表" })).toBeInTheDocument();
     expect(screen.getByRole("textbox")).toHaveValue("已发现 (1)\nmodel-a");
     expect(screen.queryByText("尚无平台目录回执")).not.toBeInTheDocument();
+    expect(screen.queryByText("OpenDesign 工作区媒体目录")).not.toBeInTheDocument();
   });
   test.each(["OpenRouter", "OpenAI", "Claude", "Antigravity", "Custom endpoint"])(
     "%s displays and copies only model names within every admission group",

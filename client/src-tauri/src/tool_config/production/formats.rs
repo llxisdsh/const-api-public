@@ -83,7 +83,7 @@ fn const_api_local_tool_url_surface(value: &str) -> Option<&str> {
     port.parse::<u16>().ok()?;
     match surface {
         "" | "v1" | "anthropic" | "gemini" => Some(surface),
-        "anthropic/v1" => Some("anthropic"),
+        "anthropic/v1" | "tools/claude-desktop/anthropic" => Some("anthropic"),
         "gemini/v1beta" => Some("gemini"),
         _ => None,
     }
@@ -370,7 +370,7 @@ fn detect_opencode_tool_protocol(root: &serde_json::Value) -> Option<ToolProtoco
     opencode_package_protocol(package)
 }
 
-fn claude_desktop_inference_models(
+pub(crate) fn claude_desktop_inference_models(
     config: &crate::model::ClientConfig,
     models: &[ToolModelInfo],
 ) -> Vec<serde_json::Value> {
@@ -404,7 +404,7 @@ fn claude_desktop_inference_models(
             // Desktop's schema uses a capability, never a literal [1m] ID.
             // Explicit false matters for Claude IDs whose vendor default is 1M
             // but whose configured compatible routes have a smaller window.
-            serde_json::json!({"name": route, "labelOverride": route, "supports1m": supports_1m, "prefer1m": supports_1m})
+            serde_json::json!({"name": route, "labelOverride": route, "supports1m": supports_1m})
         })
         .collect()
 }

@@ -368,13 +368,27 @@ fn append_artifact(
     }
 }
 
-fn event_size(event: &CanonicalStreamEvent) -> usize {
+pub(super) fn event_size(event: &CanonicalStreamEvent) -> usize {
     match event {
-        CanonicalStreamEvent::BlockStart { block, .. } => block
-            .artifacts
-            .iter()
-            .map(|artifact| artifact.payload.to_string().len())
-            .sum(),
+        CanonicalStreamEvent::BlockStart { block, .. } => {
+            let labels = [
+                &block.call_id,
+                &block.name,
+                &block.source_item_id,
+                &block.tool_namespace,
+            ]
+            .into_iter()
+            .flatten()
+            .map(String::len)
+            .sum::<usize>();
+            labels.saturating_add(
+                block
+                    .artifacts
+                    .iter()
+                    .map(|item| item.payload.to_string().len())
+                    .sum(),
+            )
+        }
         CanonicalStreamEvent::TextDelta { text, .. }
         | CanonicalStreamEvent::ReasoningDelta { text, .. }
         | CanonicalStreamEvent::ReasoningSummaryDelta { text, .. }

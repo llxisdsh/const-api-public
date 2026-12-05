@@ -29,7 +29,13 @@ pub(crate) async fn forward_subscription_supplier_request_with_headers(
     upstream_override: Option<&str>,
     request_headers: Option<&reqwest::header::HeaderMap>,
 ) -> serde_json::Map<String, serde_json::Value> {
-    let cache_identity = subscription_body_cache_identity(body);
+    // This convenience path (including channel probes) has no trusted caller
+    // scope. A body-provided label cannot authorize an agy session checkout.
+    let cache_identity = if config.subscription.antigravity_agy {
+        None
+    } else {
+        subscription_body_cache_identity(body)
+    };
     forward_subscription_supplier_request_with_capacity(
         client,
         config,
@@ -137,6 +143,10 @@ pub(crate) async fn forward_subscription_supplier_request_with_capacity(
                 )
                 .await
             }
+            "antigravity" if channel.subscription.antigravity_agy => {
+                Ok(forward_antigravity_acp(config, path, body, cache_identity, None).await?
+                    .expect("buffered ACP execution returns a wire response"))
+            }
             "antigravity" => {
                 forward_antigravity_subscription_request_with_cache_identity(
                     client,
@@ -178,7 +188,9 @@ pub(crate) async fn forward_subscription_supplier_request_with_capacity(
     let payload = result.unwrap_or_else(|err: anyhow::Error| {
         if let Some(error) = oauth_wire_error_from_anyhow(&err) {
             subscription_wire_error_response(error.status, error.error_type, &error.message)
-        } else if crate::upstream_transport::is_ambiguous_transport_error(&err) {
+        } else if crate::upstream_transport::is_ambiguous_transport_error(&err)
+            || err.chain().any(|cause| structured_capability_mismatch(&cause.to_string()).is_some())
+        {
             supplier_execution_error_payload(&err)
         } else {
             subscription_wire_error_response(502, "subscription_executor_error", &err.to_string())
@@ -556,26 +568,12 @@ fn insert_subscription_wire_metadata(
     if !windows.is_empty() {
         insert_official_quota_windows(payload, &windows);
     }
-    let (error_kind, body_retry_after) = classify_subscription_failure(status, body);
     if !payload.contains_key("quota_source") {
         if let Some(signal) = parse_subscription_error_quota_signal(body) {
             insert_official_quota_windows(payload, &[signal.to_quota_window()]);
         }
     }
-    insert_subscription_policy_metadata(payload, &error_kind, &borrowed);
-    if (200..300).contains(&status) {
-        return;
-    }
-    insert_subscription_model_failure_evidence(payload, status, body);
-    let retry_after = parse_subscription_retry_after(&borrowed).unwrap_or(body_retry_after);
-    if !error_kind.is_empty() && error_kind != "cyber_policy" {
-        payload.insert("error_kind".to_string(), error_kind.into());
-        payload.insert("safe_to_retry_other_channel".to_string(), true.into());
-        payload.insert("safe_to_retry_same_channel".to_string(), false.into());
-    }
-    if retry_after > 0 {
-        payload.insert("retry_after_seconds".to_string(), retry_after.into());
-    }
+    insert_subscription_failure_metadata(payload, status, body, &borrowed);
 }
 
 fn subscription_wire_error_response(
@@ -739,6 +737,29 @@ fn subscription_stream_execution_error(
     })
 }
 
+fn subscription_stream_terminal_payload(
+    upstream_error: Option<serde_json::Map<String, serde_json::Value>>,
+    converter: &InboundSseStreamConverter,
+    read_error: Option<&anyhow::Error>,
+    timed_out: bool,
+    started: bool,
+    output: bool,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    if read_error.is_none()
+        && let Some(error) = subscription_stream_execution_error(converter, timed_out, started, output)
+    {
+        return Some(supplier_execution_error_payload(&error));
+    }
+    // A provider can send a complete error event immediately before losing the connection.
+    if let Some(mut payload) = upstream_error {
+        attach_failed_stream_delivery(&mut payload, started, output);
+        return Some(payload);
+    }
+    read_error.map(|cause| {
+        supplier_execution_error_payload(&upstream_stream_read_failure(cause, started, output))
+    })
+}
+
 pub(crate) fn append_subscription_wire_audit(
     config: &SupplierConfig,
     path: &str,
@@ -871,21 +892,23 @@ fn antigravity_runtime_urls(upstream_override: Option<&str>, operation: &str) ->
     {
         return vec![url.to_string()];
     }
-    [ANTIGRAVITY_DAILY_API_BASE_URL, ANTIGRAVITY_API_BASE_URL]
-        .into_iter()
-        .map(|base| {
-            let suffix = if operation == "streamGenerateContent" {
-                "?alt=sse"
-            } else {
-                ""
-            };
-            format!("{base}/v1internal:{operation}{suffix}")
-        })
-        .collect()
+    let suffix = if operation == "streamGenerateContent" {
+        "?alt=sse"
+    } else {
+        ""
+    };
+    let url = |base: &str| format!("{base}/v1internal:{operation}{suffix}");
+    #[cfg(test)]
+    if let Some(base) = retained_subscription_upstream_override("antigravity_rpc_base") {
+        return vec![url(&base)];
+    }
+    [ANTIGRAVITY_DAILY_API_BASE_URL, ANTIGRAVITY_API_BASE_URL].map(url).into()
 }
 
 fn antigravity_runtime_should_fallback(status: u16) -> bool {
-    matches!(status, 404 | 408 | 429) || status >= 500
+    // Both endpoints use the same account. Return its rate limit and wait
+    // instructions to the caller before it decides whether to retry.
+    matches!(status, 404 | 408) || status >= 500
 }
 
 const GROK_RESPONSES_PING_COMMENT: &[u8] = b": ping\n\n";
@@ -1150,6 +1173,7 @@ include!("subscription/claude.rs");
 mod claude_fast_tests;
 
 include!("subscription/antigravity.rs");
+include!("subscription/antigravity_acp.rs");
 include!("subscription/kiro.rs");
 include!("subscription/cursor.rs");
 
@@ -1177,7 +1201,7 @@ async fn read_subscription_response_body(response: reqwest::Response) -> Result<
         // after an OAuth refresh. Explicit HTTP rejections keep their policy.
         let error = error.without_url();
         if accepted {
-            crate::upstream_transport::UpstreamTransportError::AmbiguousRequest(error).into()
+            crate::upstream_transport::UpstreamTransportError::AmbiguousResponseBody(error).into()
         } else {
             error.into()
         }
@@ -1417,6 +1441,21 @@ fn openai_responses_completed_body_from_sse(raw: &str) -> Result<String> {
 #[cfg(test)]
 mod buffered_response_tests {
     use super::*;
+
+    #[test]
+    fn wire_and_buffered_subscription_rejections_agree_on_retry_permission() {
+        for (status, body, retry) in [
+            (400, r#"{"error":{"status":"INVALID_ARGUMENT","message":"invalid input"}}"#, false),
+            (429, r#"{"error":{"message":"rate limit reached"}}"#, true),
+        ] {
+            let wire = subscription_wire_response_payload(status, "application/json", body.into());
+            let buffered = subscription_http_response_payload(status, "application/json", body.into());
+            for payload in [wire, buffered] {
+                assert_eq!(payload["safe_to_retry_other_channel"], retry);
+                assert_eq!(payload["safe_to_retry_same_channel"], false);
+            }
+        }
+    }
 
     #[test]
     fn subscription_adapters_preserve_selected_effort_and_unspecified_defaults() {
@@ -1735,11 +1774,12 @@ mod buffered_response_tests {
         )
         .expect("persist continuation");
 
-        let loaded =
+        let (loaded, stored_bytes) =
             load_codex_http_continuation_from_path(&path, "hashed-scope-and-response", 1_000_001)
                 .expect("load continuation")
                 .expect("persisted continuation present");
         assert_eq!(loaded, state);
+        assert_eq!(stored_bytes, state.serialized().unwrap().len());
     }
 
     fn assert_only_v2_wire(payload: &serde_json::Map<String, serde_json::Value>) {
@@ -2226,6 +2266,7 @@ mod buffered_response_tests {
     #[test]
     fn codex_response_request_uses_adapter_identity_and_preserves_turn_state() {
         let mut inbound = reqwest::header::HeaderMap::new();
+        inbound.insert("x-codex-exclude", "tools,usage,usage.attribution".parse().unwrap());
         inbound.insert("originator", "codex_vscode".parse().unwrap());
         inbound.insert("user-agent", "codex_vscode/1.2.3".parse().unwrap());
         inbound.insert("x-codex-turn-state", "turn-state-1".parse().unwrap());
@@ -2249,6 +2290,7 @@ mod buffered_response_tests {
         assert_eq!(request.headers()["user-agent"], identity.user_agent);
         assert_eq!(request.headers()["version"], identity.version);
         assert_eq!(request.headers()["x-codex-turn-state"], "turn-state-1");
+        assert_eq!(request.headers()["x-codex-exclude"], "tools,usage.attribution");
         assert!(!request.headers().contains_key("x-oai-attestation"));
         assert!(!request.headers().contains_key("x-not-codex"));
     }
@@ -3698,6 +3740,84 @@ header"}"#,
     }
 
     #[test]
+    fn antigravity_exclusive_bounds_intersect_and_handle_protobuf_precision() {
+        use serde_json::json;
+        for (mut schema, want_min, want_max) in [
+            (json!({"type":"number","minimum":3,"exclusiveMinimum":2,"maximum":6,"exclusiveMaximum":7}), Some(3.0), Some(6.0)),
+            (json!({"$schema":"http://json-schema.org/draft-04/schema#","type":"integer","minimum":-1.5,"exclusiveMinimum":true,"maximum":3,"exclusiveMaximum":false}), Some(-1.0), Some(3.0)),
+            (json!({"type":"integer","exclusiveMinimum":9007199254740995_i64,"exclusiveMaximum":9007199254740997_i64}), Some(9007199254740996.0), Some(9007199254740996.0)),
+        ] {
+            lower_antigravity_parameter_schema(&mut schema, false).unwrap();
+            assert_eq!(schema["minimum"].as_f64(), want_min);
+            assert_eq!(schema["maximum"].as_f64(), want_max);
+            assert!(schema.get("exclusiveMinimum").is_none() && schema.get("exclusiveMaximum").is_none());
+        }
+        let mut impossible = json!({"type":"number","exclusiveMinimum":f64::MAX});
+        assert!(lower_antigravity_parameter_schema(&mut impossible, false).is_err());
+    }
+
+    #[test]
+    fn antigravity_tool_constraints_preserve_argument_types_and_literal_data() {
+        use serde_json::json;
+        let literal = json!({"propertyNames":"instance key","const":false});
+        let mut schema = json!({"type":"object","properties":{
+            "const":{"description":"A tag","enum":["read","write"],"const":"read"},
+            "settings":{"type":"object","description":"Settings","default":literal,
+                "propertyNames":{"pattern":"^opt_"}},
+            "empty":{"type":"object","propertyNames":false},
+            "enabled":{"const":false},
+            "size":{"const":5,"minimum":1,"maximum":9},
+            "precise":{"const":9007199254740993_u64},
+            "record":{"const":literal},
+            "choice":{"any_of":[{"type":"STRING","const":"kept"}]},
+            "legacy":{"$schema":"http://json-schema.org/draft-04/schema#","type":"object",
+                "propertyNames":false,"properties":{"flag":{"type":"boolean","const":false}}}
+        },"required":["const"]});
+        lower_antigravity_parameter_schema(&mut schema, false).unwrap();
+        let props = &schema["properties"];
+        assert_eq!(
+            props["const"],
+            json!({"type":"string","description":"A tag","enum":["read"]})
+        );
+        assert_eq!(schema["required"], json!(["const"]));
+        assert_eq!(props["settings"]["default"], literal);
+        assert!(props["settings"].get("propertyNames").is_none());
+        let description = props["settings"]["description"].as_str().unwrap();
+        assert!(description.contains("Settings") && description.contains("^opt_"));
+        assert_eq!(
+            props["empty"],
+            json!({"type":"object","maxProperties":0,"description":"propertyNames: false"})
+        );
+        assert_eq!(
+            props["enabled"],
+            json!({"type":"boolean","description":"const: false"})
+        );
+        assert_eq!(
+            props["size"],
+            json!({"type":"integer","minimum":5,"maximum":5,"description":"const: 5"})
+        );
+        assert_eq!(
+            props["precise"],
+            json!({"type":"integer","description":"const: 9007199254740993"})
+        );
+        assert_eq!(props["record"]["type"], "object");
+        assert!(
+            props["record"]["description"]
+                .as_str()
+                .unwrap()
+                .contains(&literal.to_string())
+        );
+        assert_eq!(
+            props["choice"]["any_of"][0],
+            json!({"type":"STRING","enum":["kept"]})
+        );
+        assert_eq!(
+            props["legacy"],
+            json!({"type":"object","properties":{"flag":{"type":"boolean"}}})
+        );
+    }
+
+    #[test]
     fn antigravity_count_tokens_normalizes_only_its_envelope_and_controls() {
         let body = serde_json::json!({
             "contents": [{"parts": [{"text": "ignored when nested request exists"}]}],
@@ -3706,6 +3826,14 @@ header"}"#,
                 "contents": [{"parts": [{"text": "count this"}]}],
                 "cachedContent": "cachedContents/owned",
                 "futureGenerationOption": {"keep": true},
+                "tools": [{"functionDeclarations":[{"name":"draw","parametersJsonSchema":{
+                    "$schema":"https://json-schema.org/draft/2020-12/schema","type":"object",
+                    "properties":{"count":{"type":"integer","exclusiveMinimum":0,
+                        "x-mcp-header":"X-Fixture-Count","$comment":"annotation"},
+                        "propertyNames":{"type":"object","propertyNames":{"type":"string"},
+                            "properties":{"const":{"anyOf":[{"const":"local"},{"type":"integer"}]}},
+                            "default":{"propertyNames":"data","const":false}}}
+                }}]}],
                 "stream": true, "safety_settings": [],
                 "tool_config": {}, "session_id": "generation-only"
             }
@@ -3718,6 +3846,12 @@ header"}"#,
         assert_eq!(native["cachedContent"], "cachedContents/owned");
         assert_eq!(native["futureCounterOption"], true);
         assert_eq!(native["futureGenerationOption"]["keep"], true);
+        assert_eq!(native["tools"][0]["functionDeclarations"][0]["parameters"], serde_json::json!({
+            "type":"object","properties":{"count":{"type":"integer","minimum":1.0},
+                "propertyNames":{"type":"object",
+                    "properties":{"const":{"anyOf":[{"type":"string","enum":["local"]},{"type":"integer"}]}},
+                    "default":{"propertyNames":"data","const":false}}}
+        }));
         assert!(native.get("generate_content_request").is_none());
         assert_eq!(
             omitted,

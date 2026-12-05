@@ -130,18 +130,35 @@ pub(crate) fn supplier_register_payload(
     models = availability::effective_models(&channel, models);
     let images = crate::image_models::ChannelImages::new(&channel);
     let media = crate::media_models::ChannelMedia::new(&channel);
+    if config.source_driver == crate::source_driver::SourceDriverId::Openrouter {
+        native_capabilities.push(SupplierCapabilityEvidence {
+            feature: "image_cost_receipt".into(),
+            model_pattern: Some("*".into()),
+            state: "supported".into(),
+            source: "driver_contract".into(),
+            protocol: "openai_responses".into(),
+            capability_layer: "model_wire".into(),
+            observed_at_unix: 0,
+            release_status: Some("supported".into()),
+            token_limit: None,
+            target_protocol: None,
+            conversion_level: None,
+        });
+    }
     for model in &models {
         let image_contract = images.model(model).filter(|ops| ops.generate || ops.edit);
         let operations = image_contract.into_iter().flat_map(|ops| {
             [(crate::image_models::GENERATE, ops.generate), (crate::image_models::EDIT, ops.edit)]
         }).chain(media.model(model).names().map(|op| (op, true)));
         for (operation, enabled) in operations {
-            let source = if config.source_driver == crate::source_driver::SourceDriverId::Openrouter
-                && matches!(operation, crate::image_models::GENERATE | crate::image_models::EDIT)
+            let openrouter = config.source_driver == crate::source_driver::SourceDriverId::Openrouter;
+            if openrouter && enabled
+                && matches!(operation, crate::image_models::GENERATE | crate::image_models::EDIT | crate::media_models::VIDEO)
+                && !supported_operations.iter().any(|item| item == operation)
             {
-                if enabled && !supported_operations.iter().any(|item| item == operation) {
-                    supported_operations.push(operation.to_owned());
-                }
+                supported_operations.push(operation.to_owned());
+            }
+            let source = if openrouter && matches!(operation, crate::image_models::GENERATE | crate::image_models::EDIT) {
                 "openrouter_images"
             } else {
                 "driver_contract"
@@ -204,6 +221,9 @@ pub(crate) fn supplier_register_payload(
     if let Some(observation) = availability::health_observation(&channel_from_supplier(channel_id.clone(), config)) {
         payload.insert("health_observation".into(), serde_json::json!(observation));
     }
+    if config.source_driver == crate::source_driver::SourceDriverId::GeminiSubscription && config.subscription.antigravity_agy {
+        payload.insert("checks_prepared_context".into(), true.into());
+    }
     let failures = local_failure::snapshot(&channel_from_supplier(channel_id.clone(), config));
     if !failures.is_empty() {
         payload.insert("local_failure_observations".into(), failures.into());
@@ -263,25 +283,30 @@ pub(crate) fn supplier_register_payload(
 fn supplier_supported_operations(config: &SupplierConfig) -> Vec<String> {
     let execution_kind = crate::channel_executor::execution_kind_for_source(config.source_driver)
         .unwrap_or(crate::source_driver::ExecutionKind::HttpSurface);
-    let bound_surfaces = if execution_kind == crate::source_driver::ExecutionKind::HttpSurface {
+    let (bound_surfaces, responses_websocket) = if execution_kind == crate::source_driver::ExecutionKind::HttpSurface {
         let channel_id = if config.channel_id.trim().is_empty() {
             config.node_id.trim()
         } else {
             config.channel_id.trim()
         };
         let channel = crate::channel_from_supplier(channel_id.to_string(), config);
-        crate::channel_surface::normalize_channel_surface_bindings(&channel)
+        let can_serve_responses = crate::channel_surface::channel_surface_target(
+            &channel, crate::surface::ApiSurface::OpenAi,
+            Some(crate::protocol::kind::ProtocolKind::OpenAiResponses), false,
+        ).is_some();
+        let surfaces = crate::channel_surface::normalize_channel_surface_bindings(&channel)
             .into_iter()
             .map(|binding| binding.surface)
-            .collect::<std::collections::HashSet<_>>()
+            .collect::<std::collections::HashSet<_>>();
+        (surfaces, can_serve_responses)
     } else {
-        std::collections::HashSet::new()
+        (std::collections::HashSet::new(), admit_subscription_responses_stream(config.source_driver).is_ok())
     };
     let mut operations = crate::surface::registered_supplier_http_operations()
         .into_iter()
         .filter(|(_, operation, _)| crate::openrouter::supports_operation(config.source_driver, *operation))
-        // Register Images only from the actual account models above. Video
-        // settlement needs elapsed seconds; owners can still read existing jobs.
+        // Register image and video creation only for actual account models.
+        // Status remains available independently for previously accepted jobs.
         .filter(|(_, op, _)| !(config.source_driver == crate::source_driver::SourceDriverId::Openrouter
             && matches!(op, crate::surface::ApiOperation::ImagesGenerations
                 | crate::surface::ApiOperation::ImagesEdits | crate::surface::ApiOperation::VideosCreate)))
@@ -308,18 +333,6 @@ fn supplier_supported_operations(config: &SupplierConfig) -> Vec<String> {
         })
         .map(|(surface, operation, _)| format!("{}.{}", surface.as_str(), operation.as_str()))
         .collect::<Vec<_>>();
-    let responses_websocket = match config.source_driver {
-        crate::source_driver::SourceDriverId::OpenAiSubscription => true,
-        crate::source_driver::SourceDriverId::OpenAiApi => {
-            bound_surfaces.contains(&crate::surface::ApiSurface::OpenAi)
-                && crate::detection::responses_features::operation_support(&config.detection_checks, "openai.responses_websocket") == Some(true)
-        }
-        _ => bound_surfaces.contains(&crate::surface::ApiSurface::OpenAi)
-            && crate::detection::responses_features::operation_support(&config.detection_checks, "openai.responses_websocket") == Some(true),
-    };
-    if responses_websocket {
-        operations.push("openai.responses_websocket".to_string());
-    }
     if config.source_driver == crate::source_driver::SourceDriverId::OpenAiSubscription {
         operations.push("openai.realtime_live_connect".to_string());
         operations.push("openai.realtime_live_call_create".to_string());
@@ -357,9 +370,22 @@ fn supplier_supported_operations(config: &SupplierConfig) -> Vec<String> {
             | "anthropic.count_tokens" | "gemini.count_tokens" | "openai.responses_input_tokens")
             || crate::detection::responses_features::operation_support(&config.detection_checks, operation) == Some(true));
     }
+    // Describes the supplier tunnel endpoint, including execution through a
+    // streaming adapter. A provider's native WebSocket probe remains separate.
+    if responses_websocket {
+        operations.push("openai.responses_websocket".to_string());
+    }
     operations.sort_unstable();
     operations.dedup();
     operations
+}
+
+pub(crate) fn admit_subscription_responses_stream(driver: crate::source_driver::SourceDriverId) -> Result<()> {
+    crate::source_driver::admit_subscription_operation(
+        driver, crate::surface::ApiSurface::OpenAi, crate::surface::ApiOperation::Responses,
+        Some(crate::protocol::kind::ProtocolKind::OpenAiResponses),
+        crate::source_driver::SubscriptionResponseMode::Sse,
+    ).map(|_| ())
 }
 
 fn supplier_surface_bindings(config: &SupplierConfig, channel_id: &str) -> Vec<serde_json::Value> {
@@ -450,6 +476,21 @@ fn supplier_native_capability_evidence(
             let release_status = (!profile.release_status.trim().is_empty())
                 .then(|| profile.release_status.trim().to_ascii_lowercase());
             let release_status_value = release_status.as_deref().unwrap_or("supported");
+            // The marker retains the source catalog contract after a gateway's
+            // qualified wire ID is projected to its reviewed public name.
+            if capability_layer == "model_wire"
+                && matches!(source.as_str(), "provider_metadata" | "live_probe" | "user_declaration")
+                && matches!(config.source_driver, crate::source_driver::SourceDriverId::OpencodeConsole | crate::source_driver::SourceDriverId::CustomEndpoint | crate::source_driver::SourceDriverId::Openrouter)
+                && let Some(operation) = crate::media_models::catalog_native_operation(config.source_driver, &profile)
+            {
+                evidence.push(SupplierCapabilityEvidence {
+                    feature: format!("operation:{operation}"),
+                    token_limit: None, state: "supported".into(), source: source.clone(),
+                    capability_layer: capability_layer.clone(), model_pattern: model_pattern.clone(),
+                    protocol: protocol.clone(), observed_at_unix, target_protocol: None,
+                    conversion_level: None, release_status: release_status.clone(),
+                });
+            }
             for (feature, supported, unsupported) in [
                 ("non_stream_json", profile.non_stream_json, profile.catalog_protocol_supported == Some(false)),
                 ("stream", profile.stream_sse, profile.stream_sse_unsupported || profile.catalog_protocol_supported == Some(false)),
@@ -651,6 +692,8 @@ fn supplier_capability_evidence_source(
         "verified" => "live_probe",
         "declared" if profile.capability_layer == "driver"
             && matches!(config.executor, crate::model::ChannelExecutorLocator::RetainedSubscription { .. }) => "driver_contract",
+        "declared" if config.source_driver == crate::source_driver::SourceDriverId::OpencodeConsole
+            && profile.catalog_metadata => "provider_metadata",
         "declared" if source_driver_owns_provider_metadata(config.source_driver) => {
             "provider_metadata"
         }
@@ -848,7 +891,11 @@ fn supplier_server_side_compaction_model_patterns(
 }
 
 fn supplier_provider_kind(config: &SupplierConfig) -> String {
-    match config.source_driver {
+    provider_kind_for_driver(config.source_driver).to_string()
+}
+
+fn provider_kind_for_driver(driver: crate::source_driver::SourceDriverId) -> &'static str {
+    match driver {
         crate::source_driver::SourceDriverId::OpenAiApi
         | crate::source_driver::SourceDriverId::OpenAiSubscription => "openai",
         crate::source_driver::SourceDriverId::AnthropicApi
@@ -902,7 +949,6 @@ fn supplier_provider_kind(config: &SupplierConfig) -> String {
         | crate::source_driver::SourceDriverId::CustomEndpoint
         | crate::source_driver::SourceDriverId::Omniroute => "custom",
     }
-    .to_string()
 }
 
 fn supplier_endpoint_kind(config: &SupplierConfig) -> String {
@@ -976,6 +1022,12 @@ fn supplier_protocol_capabilities(config: &SupplierConfig) -> Vec<serde_json::Va
                 "protocol": protocol,
                 "non_stream_json": true
             });
+            // Signed Gemini history pins the next request to its native protocol.
+            // The Antigravity adapter implements streamGenerateContent even before
+            // the first capability probe. Explicit profiles take precedence above.
+            if subscription_provider == "antigravity" && protocol == "gemini_native" {
+                capability["stream_sse"] = serde_json::json!(true);
+            }
             let hosted_tools = supplier_native_hosted_tools_for_protocol(
                 config,
                 &protocol,
@@ -1211,6 +1263,33 @@ mod surface_operation_evidence_tests {
     use super::*;
 
     #[test]
+    fn openrouter_registers_video_creation_only_with_an_observed_video_model() {
+        let mut channel = crate::channel_from_supplier("router".into(), &crate::default_supplier_config());
+        channel.set_source_driver(crate::source_driver::SourceDriverId::Openrouter);
+        channel.surface_bindings = crate::source_driver_surface_bindings(channel.source_driver(), "https://openrouter.ai/api/v1");
+        for binding in &mut channel.surface_bindings {
+            binding.verification.state = "verified".into();
+        }
+        let model = "google/veo-3.1";
+        channel.models = vec![model.into()];
+        for video in [false, true] {
+            channel.capability_profiles = vec![ChannelCapabilityProfile {
+                protocol: "openai_responses".into(),
+                model_pattern: model.into(),
+                capability_layer: "model_wire".into(),
+                verification_state: "declared".into(),
+                catalog_media_operations: crate::media_models::MediaOperations { video, speech: false },
+                ..Default::default()
+            }];
+            let config = crate::supplier_from_channel(&channel);
+            let payload = supplier_register_payload(&SupplierAgentConfig::single(config.clone()), &config);
+            let ops = payload["supported_operations"].as_array().unwrap();
+            assert_eq!(ops.iter().any(|op| op == crate::media_models::VIDEO), video);
+            assert!(ops.iter().any(|op| op == "openai.videos_get"));
+        }
+    }
+
+    #[test]
     fn openai_subscription_registers_images_without_claiming_video_operations() {
         let mut channel = crate::channel_from_supplier(
             "subscription-images".into(),
@@ -1350,6 +1429,91 @@ mod surface_operation_evidence_tests {
     }
 
     #[test]
+    fn multisurface_channels_register_native_gemini_images_only_for_confirmed_endpoints() {
+        use crate::coding_gateway::ConsoleImageApi;
+        let mut config = crate::default_config().supplier;
+        config.source_driver = crate::source_driver::SourceDriverId::OpencodeConsole;
+        config.models = vec!["gemini-image".into(), "other-image".into()];
+        config.capability_profiles = [
+            ("gemini-image", ConsoleImageApi::Gemini),
+            ("other-image", ConsoleImageApi::Openai),
+        ]
+        .into_iter()
+        .map(|(id, api)| ChannelCapabilityProfile {
+            model_pattern: id.into(),
+            protocol: "gemini_native".into(),
+            capability_layer: "model_wire".into(),
+            catalog_metadata: true,
+            catalog_protocol_supported: Some(true),
+            verification_state: "declared".into(),
+            image_input: true,
+            image_output: true,
+            opencode_image_api: Some(api),
+            ..Default::default()
+        })
+        .collect();
+        let evidence = supplier_native_capability_evidence(&config, &["gemini_native".into()]);
+        let declared: Vec<_> = evidence
+            .iter()
+            .filter(|e| e.feature == "operation:gemini.generate_content.image")
+            .map(|e| {
+                (
+                    e.model_pattern.as_deref(),
+                    e.source.as_str(),
+                    e.state.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            declared,
+            [(Some("gemini-image"), "provider_metadata", "supported")]
+        );
+
+        config.source_driver = crate::source_driver::SourceDriverId::CustomEndpoint;
+        for profile in &mut config.capability_profiles {
+            profile.opencode_image_api = None;
+        }
+        config.capability_profiles[1].catalog_protocol_supported = None;
+        let evidence = supplier_native_capability_evidence(&config, &["gemini_native".into()]);
+        let declared: Vec<_> = evidence
+            .iter()
+            .filter(|e| e.feature == "operation:gemini.generate_content.image")
+            .map(|e| (e.model_pattern.as_deref(), e.source.as_str()))
+            .collect();
+        assert_eq!(declared, [(Some("gemini-image"), "user_declaration")]);
+    }
+
+    #[test]
+    fn openrouter_music_registration_uses_the_original_catalog_identity() {
+        let mut config = crate::default_config().supplier;
+        config.source_driver = crate::source_driver::SourceDriverId::Openrouter;
+        config.models = vec!["lyria-3-clip-preview".into(), "audio-chat".into()];
+        config.capability_profiles = config
+            .models
+            .iter()
+            .zip(["google/lyria-3-clip-preview", "other/lyria-3-clip-preview"])
+            .map(|(id, wire)| ChannelCapabilityProfile {
+                model_pattern: id.clone(),
+                protocol: "openai_chat".into(),
+                capability_layer: "model_wire".into(),
+                catalog_metadata: true,
+                catalog_source_model: Some(wire.into()),
+                catalog_protocol_supported: Some(true),
+                verification_state: "declared".into(),
+                audio_output: true,
+                ..Default::default()
+            })
+            .collect();
+        let evidence = supplier_native_capability_evidence(&config, &["openai_chat".into()]);
+        let music: Vec<_> = evidence
+            .iter()
+            .filter(|e| e.feature == "operation:openai.chat_completions.music")
+            .map(|e| e.model_pattern.as_deref())
+            .collect();
+        assert_eq!(music, [Some("lyria-3-clip-preview")]);
+    }
+
+    #[test]
     fn numeric_catalog_limits_are_exact_scoped_and_survive_registration_json() {
         let mut channel = crate::default_config().channels.remove(0);
         channel.capability_profiles = vec![ChannelCapabilityProfile {
@@ -1408,7 +1572,7 @@ mod surface_operation_evidence_tests {
     }
 
     #[test]
-    fn openai_api_requires_verified_responses_websocket_support() {
+    fn supplier_accepts_responses_websocket_with_or_without_native_upstream_support() {
         let mut channel = crate::channel_from_supplier("openai-api".into(), &crate::default_supplier_config());
         channel.set_source_driver(crate::source_driver::SourceDriverId::OpenAiApi);
         channel.surface_bindings = crate::source_driver_surface_bindings(
@@ -1417,7 +1581,9 @@ mod surface_operation_evidence_tests {
         );
         channel.models = vec!["gpt-5.6-luna".into()];
         let operations = supplier_supported_operations(&crate::supplier_from_channel(&channel));
-        assert!(!operations.contains(&"openai.responses_websocket".into()));
+        assert!(operations.contains(&"openai.responses_websocket".into()));
+        assert_eq!(crate::detection::responses_features::operation_support(
+            &channel.detection_checks, "openai.responses_websocket"), None);
 
         channel.detection_checks.push(ChannelDetectionCheck {
             name: "responses_operation".into(),

@@ -374,6 +374,7 @@ async fn forward_openai_subscription_realtime_call(
     body: bytes::Bytes,
     native_frameless: bool,
 ) -> Result<warp::reply::Response> {
+    let inbound_bytes = body.len();
     let payload = normalize_openai_subscription_realtime_call_payload(
         inbound_headers,
         body,
@@ -383,14 +384,17 @@ async fn forward_openai_subscription_realtime_call(
         .map_err(crate::channel_executor::surface_operation_not_supported_error)?;
     let upstream_model = payload.upstream_model.clone();
     let url = codex_realtime_calls_url()?;
-    let mut response = send_openai_subscription_realtime_call(
+    let path = if native_frameless { "/v1/live" } else { "/v1/realtime/calls" };
+    let call = crate::supplier::http_usage::Call::start(channel, path, &upstream_model, &upstream_model,
+        "openai_responses", Some(inbound_bytes), Some(payload.body.len()), false, true);
+    let mut response = crate::supplier::http_usage::Call::response(call, send_openai_subscription_realtime_call(
         client,
         channel,
         &url,
         inbound_headers,
         payload,
     )
-    .await?;
+    .await)?;
     response.headers_mut().remove(reqwest::header::SET_COOKIE);
     response_from_reqwest_with_upstream_model(response, false, Some(&upstream_model)).await
 }

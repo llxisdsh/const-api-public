@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -60,9 +60,11 @@ pub(crate) struct FeatureUse {
 }
 
 pub(crate) fn extract_required_features(request: &CanonicalRequestV2) -> Vec<FeatureUse> {
-    let mut features = BTreeMap::<Feature, String>::new();
+    // Encoder actions address individual fields. Repeated uses of the same
+    // feature need their own action, including each developer instruction.
+    let mut features = BTreeSet::<(Feature, String)>::new();
     let mut insert = |feature, path: String| {
-        features.entry(feature).or_insert(path);
+        features.insert((feature, path));
     };
 
     if request.stream {
@@ -195,7 +197,7 @@ fn extract_function_features(
     if tool.cache_policy.is_some() {
         insert(Feature::CacheControl, format!("{path}.cache_policy"));
     }
-    if tool.defer_loading.is_some() {
+    if tool.defer_loading == Some(true) {
         insert(Feature::ToolDeferLoading, format!("{path}.defer_loading"));
     }
     if !tool.allowed_callers.is_empty() {
@@ -345,22 +347,27 @@ mod tests {
     #[test]
     fn extracts_cache_control_from_function_tool_definition() {
         let mut request = CanonicalRequestV2::new("claude-test");
-        request.tools.push(ToolDefinition::Function(FunctionTool {
-            name: "lookup".to_string(),
-            description: None,
-            input_schema: json!({"type":"object"}),
-            strict: None,
-            cache_policy: Some(CachePolicy::Ephemeral1h),
-            defer_loading: None,
-            allowed_callers: Vec::new(),
-            input_examples: Vec::new(),
-            eager_input_streaming: None,
-        }));
+        for name in ["lookup", "read"] {
+            request.tools.push(ToolDefinition::Function(FunctionTool {
+                name: name.to_string(),
+                description: None,
+                input_schema: json!({"type":"object"}),
+                strict: None,
+                cache_policy: Some(CachePolicy::Ephemeral1h),
+                defer_loading: None,
+                allowed_callers: Vec::new(),
+                input_examples: Vec::new(),
+                eager_input_streaming: None,
+            }));
+        }
 
         let features = extract_required_features(&request);
 
-        assert!(features.iter().any(|feature| {
-            feature.feature == Feature::CacheControl && feature.path == "tools[0].cache_policy"
-        }));
+        let paths: Vec<_> = features
+            .iter()
+            .filter(|usage| usage.feature == Feature::CacheControl)
+            .map(|usage| usage.path.as_str())
+            .collect();
+        assert_eq!(paths, ["tools[0].cache_policy", "tools[1].cache_policy"]);
     }
 }

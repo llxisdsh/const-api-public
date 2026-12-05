@@ -71,6 +71,7 @@ mod account;
 mod local_policy;
 
 mod announcements;
+mod antigravity_cli;
 mod antigravity_models;
 mod autostart;
 mod bun_transport;
@@ -143,6 +144,7 @@ mod surface;
 mod surface_wire;
 mod tool_config;
 mod tool_model_injection;
+mod tool_model_mapping;
 mod tool_model_metadata;
 mod update_activity;
 mod update_relaunch;
@@ -184,7 +186,6 @@ use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-#[cfg(test)]
 use std::collections::HashMap;
 #[cfg(test)]
 use std::fs;
@@ -275,11 +276,11 @@ const GROK_MODELS_URL: &str = "https://cli-chat-proxy.grok.com/v1/models";
 const GROK_RESPONSES_URL: &str = "https://cli-chat-proxy.grok.com/v1/responses";
 const GROK_BILLING_WEEKLY_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const GROK_BILLING_MONTHLY_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing";
-// Official https://x.ai/cli/stable, checked 2026-11-20.
-const GROK_CLI_VERSION: &str = "1.0.89";
-const GROK_CLI_USER_AGENT: &str = "xai-grok-workspace/1.0.89";
+// Official https://x.ai/cli/stable, checked 2026-12-05.
+const GROK_CLI_VERSION: &str = "1.0.104";
+const GROK_CLI_USER_AGENT: &str = "xai-grok-workspace/1.0.104";
 const GROK_CLI_CLIENT_IDENTIFIER: &str = "grok-shell";
-const GROK_BILLING_USER_AGENT: &str = "grok-pager/1.0.89 grok-shell/1.0.89 (macos; aarch64)";
+const GROK_BILLING_USER_AGENT: &str = "grok-pager/1.0.104 grok-shell/1.0.104 (macos; aarch64)";
 const ANTIGRAVITY_OAUTH_CLIENT_ID: &str = match option_env!("CONST_LOCAL_ANTIGRAVITY_CLIENT_ID") { Some(value) => value, None => "" };
 const ANTIGRAVITY_OAUTH_CLIENT_SECRET: &str = match option_env!("CONST_LOCAL_ANTIGRAVITY_CLIENT_SECRET") { Some(value) => value, None => "" };
 const ANTIGRAVITY_OAUTH_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -291,7 +292,7 @@ const ANTIGRAVITY_REDIRECT_URI: &str = "http://localhost:51121/oauth-callback";
 const ANTIGRAVITY_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
 // Current Antigravity Hub version used when an updater override is absent;
 // checked against the official updater manifest on 2026-11-20.
-const ANTIGRAVITY_DEFAULT_USER_AGENT_VERSION: &str = "2.33.0";
+const ANTIGRAVITY_DEFAULT_USER_AGENT_VERSION: &str = "2.38.0";
 const ANTIGRAVITY_GOOG_API_CLIENT: &str = "gl-node/22.21.1";
 const SKIP_LOCAL_SHORT_CIRCUIT_HEADER: &str = "x-const-api-skip-local";
 const USE_LOCAL_SHORT_CIRCUIT_HEADER: &str = "x-const-api-use-local";
@@ -714,6 +715,11 @@ impl DesktopLifecycle {
 }
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--internal-agy-tool-gate"))
+    {
+        return antigravity_cli::tools::run_gate();
+    }
     let mode = match parse_args(std::env::args_os().skip(1)) {
         Ok(Invocation::Desktop(mode)) => mode,
         Ok(Invocation::Cli(command)) => return command.run(),
@@ -1061,8 +1067,11 @@ async fn run_desktop_host(
             get_config,
             save_config,
             save_routing_preference,
+            set_development_request_route,
             image_cli::image_command_usage,
             save_supplier_config,
+            save_supplier_channel,
+            save_local_channel_priorities,
             get_lan_share_status,
             model_discovery::get_model_presentation,
             model_discovery::get_available_model_directory,
@@ -1149,11 +1158,13 @@ async fn run_desktop_host(
             scan_subscription_credentials,
             import_subscription_credential,
             create_subscription_oauth_session,
+            antigravity_cli::setup::check_antigravity_cli,
             muse_code_auth::create_muse_code_auth_session,
             muse_code_auth::poll_muse_code_auth_session,
             opencode::create_opencode_auth_session,
             opencode::poll_opencode_auth_session,
             opendesign::import_opendesign_local_credential,
+            opendesign::opendesign_workspace_media_models,
             copilot::create_copilot_auth_session,
             copilot::poll_copilot_auth_session,
             cursor::auth::create_cursor_auth_session,
@@ -1595,6 +1606,78 @@ async fn save_supplier_config(
     config_for_renderer(&authoritative)
 }
 
+#[tauri::command]
+async fn save_supplier_channel(
+    state: State<'_, AppState>,
+    channel: ChannelConfig,
+    base_channel: ChannelConfig,
+    reuse_model_evidence: bool,
+) -> Result<ChannelConfig, String> {
+    let id = &channel.id;
+    let (saved, ()) = commit_config_update(&state.config_path, &state.proxy_config, |current| {
+        apply_renderer_supplier_channel(current, &channel, &base_channel, reuse_model_evidence)
+    })
+    .map_err(|err| err.to_string())?;
+    saved
+        .channels
+        .into_iter()
+        .find(|c| &c.id == id)
+        .ok_or_else(|| "saved channel missing from config".to_string())
+}
+
+fn apply_renderer_supplier_channel(
+    current: &mut ClientConfig,
+    channel: &ChannelConfig,
+    base_channel: &ChannelConfig,
+    reuse_model_evidence: bool,
+) -> Result<()> {
+    let existing = current
+        .channels
+        .iter()
+        .find(|c| c.id == channel.id)
+        .context("channel was removed while editing")?;
+    anyhow::ensure!(channel.id == base_channel.id, "channel IDs differ");
+    // A result belongs to the connection that was checked. Omitted evidence
+    // can be reused only if the edit also keeps that connection.
+    anyhow::ensure!(
+        channel_detection_inputs_match(existing, base_channel)
+            && (!reuse_model_evidence || channel_detection_inputs_match(channel, base_channel)),
+        "channel connection changed while editing; reload the configuration"
+    );
+    apply_renderer_supplier_config(
+        current,
+        std::slice::from_ref(channel),
+        std::slice::from_ref(base_channel),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+async fn save_local_channel_priorities(
+    state: State<'_, AppState>,
+    priorities: HashMap<String, std::num::NonZeroU32>,
+) -> Result<(), String> {
+    commit_config_update(&state.config_path, &state.proxy_config, |config| {
+        apply_local_channel_priorities(&mut config.channels, &priorities);
+        Ok(())
+    })
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
+fn apply_local_channel_priorities(
+    channels: &mut [ChannelConfig],
+    priorities: &HashMap<String, std::num::NonZeroU32>,
+) {
+    for channel in channels.iter_mut() {
+        if let Some(priority) = priorities.get(&channel.id) {
+            channel.v2.local_priority = Some(priority.get());
+        }
+    }
+    // Persist the tier order for older clients and keep ties stable.
+    channels.sort_by_key(|c| c.v2.local_priority);
+}
+
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RoutingPreference {
@@ -1642,6 +1725,22 @@ fn save_routing_preference_authoritatively(
         RoutingPreference::ProtectOutgoingSecrets => config.protect_outgoing_secrets,
         RoutingPreference::ConfigureImageSkill => config.configure_image_skill,
     })
+}
+
+#[tauri::command]
+async fn set_development_request_route(
+    state: State<'_, AppState>,
+    route: DevRequestRoute,
+) -> Result<DevRequestRoute, String> {
+    if !dev_request_route_available() {
+        return Err("request route testing requires the Dev profile".to_string());
+    }
+    let (config, ()) = commit_config_update(&state.config_path, &state.proxy_config, |config| {
+        config.development_request_route = route;
+        Ok(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(config.development_request_route)
 }
 
 #[tauri::command]
@@ -1767,6 +1866,18 @@ fn apply_renderer_supplier_config(
                 .local_priority
                 .or(current_channel.v2.local_priority);
             if let Some(base) = baseline.iter().find(|channel| channel.id == merged.id) {
+                if incoming_channel.v2.local_priority == base.v2.local_priority {
+                    merged.v2.local_priority = current_channel.v2.local_priority;
+                }
+                // Older renderers omit this field. An unrelated edit must also
+                // preserve a newer preference saved for the same channel.
+                if merged.subscription.agy_forward_system.is_none()
+                    || merged.subscription.agy_forward_system
+                        == base.subscription.agy_forward_system
+                {
+                    merged.subscription.agy_forward_system =
+                        current_channel.subscription.agy_forward_system;
+                }
                 preserve_unedited_channel_observations(&mut merged, base, current_channel);
             }
             *current_channel = merged;
@@ -1835,6 +1946,9 @@ fn access_config_update(config: &ClientConfig) -> AccessConfigUpdate {
 fn config_for_renderer(config: &ClientConfig) -> Result<serde_json::Value, String> {
     let mut value = serde_json::to_value(config).map_err(|err| err.to_string())?;
     if let Some(object) = value.as_object_mut() {
+        if !dev_request_route_available() {
+            object.remove("development_request_route");
+        }
         object.remove("account_device_api_key");
         object.remove("model_compatibility_profiles");
         object.insert(
@@ -2357,8 +2471,18 @@ async fn fetch_supplier_route_plan(
 }
 
 #[tauri::command]
-async fn detect_channel_upstream(channel: ChannelConfig) -> Result<ChannelDetectionResult, String> {
-    detect_channel(channel).await.map_err(|err| err.to_string())
+async fn detect_channel_upstream(
+    state: State<'_, AppState>,
+    channel: ChannelConfig,
+) -> Result<ChannelDetectionResult, String> {
+    let config = state
+        .proxy_config
+        .snapshot()
+        .map_err(|err| err.to_string())?;
+    supplier::availability::ProbeModelOrder::from_config(Some(&config))
+        .scope(Box::pin(detect_channel(channel)))
+        .await
+        .map_err(|err| err.to_string())
 }
 
 #[tauri::command]
@@ -2425,7 +2549,15 @@ async fn import_subscription_credential(
 async fn create_subscription_oauth_session(
     state: State<'_, AppState>,
     provider: String,
+    use_system_proxy: Option<bool>,
 ) -> Result<SubscriptionOAuthSession, String> {
+    if provider == "antigravity" {
+        let proxy =
+            subscription_import_proxy(&provider, use_system_proxy).map_err(|e| e.to_string())?;
+        return antigravity_cli::login::start(proxy)
+            .await
+            .map_err(|e| format!("{e:#}"));
+    }
     let mut session =
         create_subscription_oauth_session_data(&provider).map_err(|err| err.to_string())?;
     session.auto_callback = state
@@ -2456,6 +2588,7 @@ async fn cancel_subscription_oauth_callback(
     state: State<'_, AppState>,
     oauth_state: String,
 ) -> Result<(), String> {
+    antigravity_cli::login::cancel(&oauth_state);
     state
         .subscription_oauth_callbacks
         .cancel(&oauth_state)
@@ -2472,6 +2605,11 @@ async fn exchange_subscription_oauth_code(
     redirect_uri: String,
     use_system_proxy: Option<bool>,
 ) -> Result<ChannelConfig, String> {
+    if provider == "antigravity" {
+        return antigravity_cli::login::finish(&state, &code_or_callback)
+            .await
+            .map_err(|e| format!("{e:#}"));
+    }
     exchange_subscription_oauth_code_to_channel(
         &provider,
         &code_or_callback,
@@ -3025,12 +3163,18 @@ async fn execute_tool_config_operation(
     action: String,
     protocol: Option<String>,
     claude_model_settings: Option<ClaudeModelSettings>,
+    tool_model_mapping: Option<tool_model_mapping::ModelMap>,
     codex_model_source: Option<CodexModelSource>,
     remove_mode: Option<String>,
     confirmation_token: Option<String>,
     restart: bool,
 ) -> Result<ToolConfigOperationResponse, String> {
     let action = ToolConfigAction::parse(&action).map_err(|err| err.to_string())?;
+    if tool_model_mapping.is_some()
+        && (tool != "claude-desktop" || action != ToolConfigAction::Apply)
+    {
+        return Err("tool model mapping is supported only when configuring Claude Desktop".into());
+    }
     let remove_mode = match action {
         ToolConfigAction::Remove => {
             ToolConfigRemoveMode::parse_for_tool(&tool, remove_mode.as_deref())
@@ -3091,6 +3235,7 @@ async fn execute_tool_config_operation(
                 remove_mode,
                 protocol,
                 claude_model_settings,
+                tool_model_mapping,
                 confirmation_token,
             )
             .await
@@ -3289,6 +3434,7 @@ async fn execute_tool_config_operation_inner(
     remove_mode: ToolConfigRemoveMode,
     protocol: Option<String>,
     claude_model_settings: Option<ClaudeModelSettings>,
+    tool_model_mapping: Option<tool_model_mapping::ModelMap>,
     confirmation_token: Option<String>,
 ) -> Result<ToolConfigOperationResponse, String> {
     ensure_tool_config_operation_active(operation, "configuration load")
@@ -3340,7 +3486,7 @@ async fn execute_tool_config_operation_inner(
         let models = fetch_local_platform_models_for_operation(&cfg, operation, tool).await?;
         let protocol = resolve_tool_protocol_for_models(tool, requested_protocol, &models)
             .map_err(|err| err.to_string())?;
-        let settings = claude_settings_with_context(&cfg, &settings, &models);
+        let settings = claude_settings_with_context(&settings, Some((&cfg, &models)));
         let context_digest = tool_config_operation_context_digest(
             &state.config_path,
             &api_key,
@@ -3618,9 +3764,19 @@ async fn execute_tool_config_operation_inner(
             },
         )
     } else if tool == "claude-desktop" {
-        let models =
+        if let Some(mapping) = &tool_model_mapping {
+            crate::tool_model_mapping::validate(mapping).map_err(|e| e.to_string())?;
+        }
+        let models = if tool_model_mapping
+            .as_ref()
+            .is_some_and(|map| map.is_empty())
+        {
+            // Removing bindings must also work when the old target is offline.
+            fetch_local_platform_models_for_operation(&cfg, operation, tool).await?
+        } else {
             require_tool_model_snapshot_for_operation(&cfg, operation, tool, "Claude Desktop")
-                .await?;
+                .await?
+        };
         let protocol = resolve_tool_protocol_for_models(tool, requested_protocol, &models)
             .map_err(|err| err.to_string())?;
         let context_digest = tool_config_operation_context_digest(
@@ -3628,7 +3784,7 @@ async fn execute_tool_config_operation_inner(
             &api_key,
             &urls,
             Some(protocol),
-            &format!("{models:?}"),
+            &format!("{models:?}:{tool_model_mapping:?}"),
         );
         execute_previewed_tool_config_operation(
             operation,
@@ -3642,6 +3798,7 @@ async fn execute_tool_config_operation_inner(
                     &api_key,
                     &models,
                     &cfg,
+                    tool_model_mapping.as_ref(),
                 )?;
                 attach_tool_protocol(&mut result, protocol);
                 Ok(result)
@@ -3908,10 +4065,7 @@ async fn fetch_local_platform_model_payload_for_operation(
     };
     let timeout = tool_config_operation_stage_timeout(operation, "model refresh", refresh_timeout)
         .map_err(|err| err.to_string())?;
-    let urls = tool_config_urls(cfg)?;
-    let request = short_http_client()
-        .get(format!("{}/models", urls.openai))
-        .header("Authorization", local_proxy_auth_header(cfg))
+    let request = model_discovery::tool_catalog_request(cfg)?
         .timeout(timeout)
         .send();
     let response = tokio::select! {

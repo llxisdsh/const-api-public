@@ -1,3 +1,5 @@
+use crate::tool_model_metadata::RouteTokenLimits;
+
 impl ProxyRuntime {
     pub(crate) fn status(&self) -> ProxyStatus {
         let platform = self
@@ -625,11 +627,12 @@ pub(crate) async fn proxy_request(
     method: warp::http::Method,
     path: warp::path::FullPath,
     raw_query: Option<String>,
-    headers: warp::http::HeaderMap,
+    mut headers: warp::http::HeaderMap,
     body: bytes::Bytes,
     shared: Arc<ProxyShared>,
 ) -> Result<warp::reply::Response, Infallible> {
-    let path_str = path.as_str();
+    let desktop_path = crate::tool_model_mapping::desktop_path(path.as_str());
+    let path_str = desktop_path.unwrap_or(path.as_str());
     let has_query = raw_query.is_some();
     let raw_query = raw_query.unwrap_or_default();
     if path_str == "/" {
@@ -792,6 +795,34 @@ pub(crate) async fn proxy_request(
         LocalProxyRequestIdentity::Owner { .. } => None,
         LocalProxyRequestIdentity::LanShareMember { member, .. } => Some(member.clone()),
     };
+    // Tool preferences belong to the authenticated owner of this local profile.
+    // Never pass its private routing header through to a supplier or platform.
+    if desktop_path.is_some() && member.is_some() {
+        return Ok(error_response(StatusCode::FORBIDDEN, "tool model mapping requires the local owner key"));
+    }
+    let desktop_models = desktop_path.filter(|_| method == warp::http::Method::GET)
+        .and_then(|p| p.strip_prefix("/anthropic/v1/models")).filter(|suffix| suffix.is_empty() || suffix.starts_with('/'));
+    let desktop_message = desktop_path.is_some() && method == warp::http::Method::POST
+        && matches!(path_str, "/anthropic/v1/messages" | "/anthropic/v1/messages/count_tokens");
+    let bad_mapping = |error: anyhow::Error| local_surface_error_response(crate::surface::ApiSurface::Anthropic,
+        StatusCode::BAD_REQUEST, &error.to_string()).unwrap_or_else(|_| error_response(StatusCode::BAD_REQUEST, "invalid tool model mapping"));
+    let mapping = match crate::tool_model_mapping::take_header(&mut headers, desktop_message || desktop_models.is_some()) {
+        Ok(map) => map,
+        Err(error) => return Ok(bad_mapping(error)),
+    };
+    let body = if let Some(map) = mapping.as_ref().filter(|_| desktop_message) {
+        let mapped = crate::outgoing_secrets::decoded_prompt(&headers, &body)
+            .map_err(anyhow::Error::msg)
+            .and_then(|decoded| crate::tool_model_mapping::rewrite_body(decoded, map));
+        match mapped {
+            Ok(mapped) => {
+                headers.remove(warp::http::header::CONTENT_ENCODING);
+                headers.remove(warp::http::header::CONTENT_LENGTH);
+                mapped
+            }
+            Err(error) => return Ok(bad_mapping(error)),
+        }
+    } else { body };
     let request_config;
     if let Some(member) = member.as_ref() {
         if path_str.starts_with("/api/") {
@@ -892,7 +923,6 @@ pub(crate) async fn proxy_request(
         return Ok(response);
     };
 
-    let mut headers = headers;
     let body = if request_config.protect_outgoing_secrets {
         match crate::outgoing_secrets::protect_http(method.as_str(), path_str, &mut headers, body, identity.api_key()) {
             Ok(body) => body,
@@ -913,11 +943,17 @@ pub(crate) async fn proxy_request(
     let lan_share_metering = member.as_ref().and_then(|_| {
         lan_share_metering_for_request(&method_for_log, path_str, &request_body_for_log)
     });
+    if desktop_models.is_some() {
+        headers.insert(crate::model_discovery::CATALOG_HEADER, warp::http::HeaderValue::from_static(crate::model_discovery::TOOL_CONFIG_VIEW));
+        headers.insert(warp::http::header::ACCEPT_ENCODING, warp::http::HeaderValue::from_static("identity"));
+        headers.remove(warp::http::header::IF_NONE_MATCH);
+        headers.remove(warp::http::header::IF_MODIFIED_SINCE);
+    }
     let response = match forward_with_failover_with_query_presence(
         method,
-        path_str,
-        &raw_query,
-        has_query,
+        if desktop_models.is_some() { "/v1/models" } else { path_str },
+        if desktop_models.is_some() { "" } else { &raw_query },
+        has_query && desktop_models.is_none(),
         headers,
         body,
         &request_config,
@@ -929,6 +965,12 @@ pub(crate) async fn proxy_request(
         Ok(resp) => resp,
         Err(err) => proxy_execution_error_response(&err),
     };
+    let response = if let (Some(suffix), Some(map)) = (desktop_models, mapping.as_ref()) {
+        if response.status().is_success() {
+            desktop_directory_response(response, &request_config, map, suffix, &raw_query).await
+                .unwrap_or_else(|_| error_response(StatusCode::BAD_GATEWAY, "could not read the model catalog"))
+        } else { response }
+    } else { response };
     crate::client_toasts::record_platform_toast(&response);
     let _ = write_local_proxy_recent_request_status(
         &method_for_log,
@@ -966,6 +1008,68 @@ pub(crate) async fn proxy_request(
         response,
         update_activity_guard,
     ))
+}
+
+async fn desktop_directory_response(
+    response: warp::reply::Response,
+    config: &ClientConfig,
+    map: &crate::tool_model_mapping::ModelMap,
+    suffix: &str,
+    query: &str,
+) -> Result<warp::reply::Response> {
+    use crate::surface::ApiSurface::Anthropic;
+    #[derive(serde::Deserialize)]
+    struct Page { limit: Option<usize>, before_id: Option<String>, after_id: Option<String> }
+    let raw = response.into_body().collect().await?.to_bytes();
+    let inventory: serde_json::Value = serde_json::from_slice(&raw)?;
+    anyhow::ensure!(inventory["data"].is_array(), "invalid model inventory");
+    let mut rows = crate::tool_model_mapping::directory_rows(config, &inventory, map);
+    let payload = if let Some(detail) = suffix.strip_prefix('/') {
+        let mut bytes = detail.bytes();
+        while let Some(b) = bytes.next() {
+            if b == b'%' && !(bytes.next().is_some_and(|v| v.is_ascii_hexdigit())
+                && bytes.next().is_some_and(|v| v.is_ascii_hexdigit())) {
+                return local_surface_error_response(Anthropic, StatusCode::BAD_REQUEST, "invalid model ID encoding");
+            }
+        }
+        let Ok(id) = urlencoding::decode(detail) else {
+            return local_surface_error_response(Anthropic, StatusCode::BAD_REQUEST, "invalid model ID encoding");
+        };
+        let requested = crate::config::without_context_hint(&id);
+        let picker = crate::tool_model_mapping::picker_id(requested, map);
+        let matches = |row: &serde_json::Value, id: &str| row["id"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(id));
+        let Some(row) = rows.iter().find(|row| matches(row, requested))
+            .or_else(|| rows.iter().find(|row| matches(row, picker))) else {
+            return local_surface_error_response(Anthropic, StatusCode::NOT_FOUND, "model not found");
+        };
+        row.clone()
+    } else {
+        let page: Page = match serde_urlencoded::from_str(query) {
+            Ok(page) => page,
+            Err(_) => return local_surface_error_response(Anthropic, StatusCode::BAD_REQUEST, "invalid model page"),
+        };
+        let limit = page.limit.unwrap_or(20);
+        if !(1..=1000).contains(&limit) || (page.before_id.is_some() && page.after_id.is_some()) {
+            return local_surface_error_response(Anthropic, StatusCode::BAD_REQUEST, "invalid model page");
+        }
+        let cursor = page.before_id.as_ref().or(page.after_id.as_ref());
+        let position = cursor.and_then(|id| rows.iter().position(|r| r["id"].as_str() == Some(id)));
+        if cursor.is_some() && position.is_none() {
+            return local_surface_error_response(Anthropic, StatusCode::BAD_REQUEST, "unknown model cursor");
+        }
+        let (range, more) = if page.before_id.is_some() {
+            let end = position.expect("validated cursor");
+            (end.saturating_sub(limit)..end, end > limit)
+        } else {
+            let start = position.map_or(0, |n| n + 1);
+            let end = (start + limit).min(rows.len());
+            (start..end, end < rows.len())
+        };
+        let mut list = models_payload_for_surface(Anthropic, rows.drain(range).collect());
+        list["has_more"] = more.into();
+        list
+    };
+    Ok(warp::reply::with_header(warp::reply::json(&payload), "cache-control", "no-store").into_response())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1175,6 +1279,29 @@ pub(crate) async fn forward_with_failover(
     .await
 }
 
+impl DevRequestRoute {
+    fn skips_local(self, headers: &warp::http::HeaderMap) -> bool {
+        match self {
+            Self::PlatformOnly => true,
+            Self::LocalOnly => false,
+            Self::Auto => routing_header_enabled(headers, SKIP_LOCAL_SHORT_CIRCUIT_HEADER),
+        }
+    }
+
+    fn requests_local(self, headers: &warp::http::HeaderMap) -> bool {
+        match self {
+            Self::PlatformOnly => false,
+            Self::LocalOnly => true,
+            Self::Auto => routing_header_enabled(headers, USE_LOCAL_SHORT_CIRCUIT_HEADER),
+        }
+    }
+}
+
+fn routing_header_enabled(headers: &warp::http::HeaderMap, name: &str) -> bool {
+    headers.get(name).and_then(|value| value.to_str().ok())
+        .is_some_and(|value| matches!(value, "1" | "true" | "yes"))
+}
+
 async fn forward_with_failover_with_query_presence(
     method: warp::http::Method,
     path: &str,
@@ -1190,21 +1317,21 @@ async fn forward_with_failover_with_query_presence(
     if let Some(response) = try_platform_voice_hangup(&method, path, &headers, shared).await {
         return Ok(response);
     }
-    if platform_allowed && is_platform_voice_call(&method, path) {
-        if let Some(response) = try_platform_voice_call(path, raw_query, &headers, &body, config, shared).await? {
-            return Ok(response);
-        }
-    }
-    let skip_local_short_circuit = headers
-        .get(SKIP_LOCAL_SHORT_CIRCUIT_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| matches!(value, "1" | "true" | "yes"))
-        .unwrap_or(false);
-    let explicit_local_short_circuit = headers
-        .get(USE_LOCAL_SHORT_CIRCUIT_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| matches!(value, "1" | "true" | "yes"))
-        .unwrap_or(false);
+    // The Dev override belongs to the consumer. Management traffic and LAN
+    // members retain their own authentication and routing rules.
+    let route = if platform_allowed && !path.starts_with("/api/") {
+        config.development_request_route
+    } else {
+        DevRequestRoute::Auto
+    };
+    let api_route = crate::surface::resolve_api_route(method.as_str(), path, false);
+    let is_model_catalog = api_route.as_ref()
+        .is_some_and(|route| route.operation == crate::surface::ApiOperation::ListModels);
+    // Tool configuration also reads the signed-in platform's presentation rules.
+    // Ordinary discovery and execution still obey the selected supply scope.
+    let tool_config_catalog = is_model_catalog && headers.get(crate::model_discovery::CATALOG_HEADER)
+        .is_some_and(|view| view == crate::model_discovery::TOOL_CONFIG_VIEW);
+    let platform_allowed = platform_allowed && (route != DevRequestRoute::LocalOnly || tool_config_catalog);
     let platform_api_key = if platform_allowed {
         shared
             .platform_api_key
@@ -1215,26 +1342,48 @@ async fn forward_with_failover_with_query_presence(
         String::new()
     };
     let platform_authenticated = !platform_api_key.trim().is_empty();
-    let local_request_allowed = !path.starts_with("/api/") && !skip_local_short_circuit;
-    let api_route = crate::surface::resolve_api_route(method.as_str(), path, false);
+    if route == DevRequestRoute::PlatformOnly && !platform_authenticated {
+        return Ok(error_response(StatusCode::UNAUTHORIZED, "sign in to use the platform-only request route"));
+    }
+    if platform_allowed && is_platform_voice_call(&method, path) {
+        if let Some(response) = try_platform_voice_call(path, raw_query, &headers, &body, config, shared).await? {
+            return Ok(response);
+        }
+    }
+    let local_request_allowed = !path.starts_with("/api/") && !route.skips_local(&headers);
+    if route == DevRequestRoute::PlatformOnly && api_route.as_ref().is_some_and(|api_route| {
+        shared.local_resource_owners.owns_request_resource(api_route, path, &body)
+    }) {
+        return Ok(error_response(StatusCode::CONFLICT, "the referenced resource belongs to a local channel"));
+    }
     let video_create = api_route.as_ref().is_some_and(|route| route.operation == crate::surface::ApiOperation::VideosCreate);
-    if local_request_allowed && api_route.as_ref()
+    let check_local_generation = local_request_allowed && api_route.as_ref()
         .is_some_and(|route| matches!(route.operation, crate::surface::ApiOperation::ChatCompletions
             | crate::surface::ApiOperation::Responses | crate::surface::ApiOperation::Messages
-            | crate::surface::ApiOperation::GenerateContent | crate::surface::ApiOperation::StreamGenerateContent)) {
-        if let Some(model) = request_model_from_body(&body)
+            | crate::surface::ApiOperation::GenerateContent | crate::surface::ApiOperation::StreamGenerateContent));
+    let anthropic_message = method == warp::http::Method::POST
+        && matches!(path, "/anthropic/v1/messages" | "/anthropic/v1/messages/count_tokens");
+    if check_local_generation || anthropic_message {
+        let decoded = (anthropic_message && headers.contains_key(warp::http::header::CONTENT_ENCODING))
+            .then(|| crate::outgoing_secrets::decoded_prompt(&headers, &body).ok()).flatten();
+        if let Some(model) = request_model_from_body(decoded.as_ref().unwrap_or(&body))
             .or_else(|| requested_model_from_body_or_path("{}", path)) {
-            for channel in config.channels.iter().filter(|channel| channel.enabled) {
-                // Only real generation demand can schedule a paid due-group recheck;
-                // browsing models, refreshing metadata and count_tokens cannot.
-                crate::supplier::availability::allows(channel, &model);
+            if anthropic_message && crate::tool_model_mapping::is_picker_alias(&model) {
+                return local_surface_error_response(crate::surface::ApiSurface::Anthropic, StatusCode::BAD_REQUEST,
+                    "this Desktop model mapping is no longer configured");
+            }
+            if check_local_generation {
+                for channel in config.channels.iter().filter(|channel| channel.enabled) {
+                    // Only real generation demand can schedule a paid due-group recheck.
+                    crate::supplier::availability::allows(channel, &model);
+                }
             }
         }
     }
     let requires_local_backend = api_route.as_ref().is_some_and(|route| crate::surface::api_operation_requires_local_backend(route.operation));
     let local_first = local_request_allowed
         && (requires_local_backend
-            || explicit_local_short_circuit
+            || route.requests_local(&headers)
             || config.prefer_local_supply
             || !platform_authenticated);
     let local_after_platform = local_request_allowed && platform_authenticated && !local_first;
@@ -1245,9 +1394,6 @@ async fn forward_with_failover_with_query_presence(
             )
         });
     let is_model_control = model_control_route.is_some();
-    let is_model_catalog = model_control_route
-        .as_ref()
-        .is_some_and(|route| route.operation == crate::surface::ApiOperation::ListModels);
     let compact_catalog = headers.get(crate::model_discovery::CATALOG_HEADER)
         .and_then(|value| value.to_str().ok()) != Some("full-v1");
     if is_model_catalog {
@@ -1272,7 +1418,7 @@ async fn forward_with_failover_with_query_presence(
         let local_has_model = route.operation == crate::surface::ApiOperation::GetModel
             && local_model_for_route(config, route, &local_model_entries).is_some();
         if local_request_allowed && (!platform_authenticated || (local_first && local_has_model)) {
-            return local_model_control_response(config, route, &local_model_entries, compact_catalog);
+            return local_model_control_response(config, route, &local_model_entries, compact_catalog, "fallback");
         }
     }
 
@@ -1290,7 +1436,19 @@ async fn forward_with_failover_with_query_presence(
 
     // Same-model channel failover is independent of optional cross-model
     // substitution. The staged router gates only its compatibility stage.
-    if local_request_allowed && model_request_uses_fidelity_stages(&method, path, &body) {
+    if (local_request_allowed || route == DevRequestRoute::PlatformOnly)
+        && model_request_uses_fidelity_stages(&method, path, &body)
+    {
+        use ModelSupplyScope::{Local, Platform};
+        let scopes: &[ModelSupplyScope] = if route == DevRequestRoute::PlatformOnly {
+            &[Platform]
+        } else if !platform_authenticated {
+            &[Local]
+        } else if local_first {
+            &[Local, Platform]
+        } else {
+            &[Platform, Local]
+        };
         return forward_model_request_by_fidelity(
             method,
             path,
@@ -1301,7 +1459,7 @@ async fn forward_with_failover_with_query_presence(
             config,
             shared,
             &platform_api_key,
-            local_first,
+            scopes,
         )
         .await;
     }
@@ -1351,6 +1509,9 @@ async fn forward_with_failover_with_query_presence(
         }
     }
 
+    // Keep local models usable on a failed settings read. Restricted injection
+    // must distinguish that failure from an intentionally empty admin list.
+    let missing_policy_source = if tool_config_catalog && platform_authenticated { "unavailable" } else { "fallback" };
     let endpoint_count = config
         .endpoints
         .iter()
@@ -1375,7 +1536,7 @@ async fn forward_with_failover_with_query_presence(
             .as_ref()
             .filter(|_| local_request_allowed)
         {
-            return local_model_control_response(config, route, &local_model_entries, compact_catalog);
+            return local_model_control_response(config, route, &local_model_entries, compact_catalog, missing_policy_source);
         }
         if let Some(err) = local_err {
             return Err(err);
@@ -1536,7 +1697,7 @@ async fn forward_with_failover_with_query_presence(
         .as_ref()
         .filter(|_| local_request_allowed)
     {
-        return local_model_control_response(config, route, &local_model_entries, compact_catalog);
+        return local_model_control_response(config, route, &local_model_entries, compact_catalog, missing_policy_source);
     }
     if let Some(err) = local_err {
         return Err(err);
@@ -1674,6 +1835,8 @@ fn model_route_failure_priority(response: &warp::reply::Response) -> u8 {
 	}
 	let status = response.status();
     match status {
+        StatusCode::BAD_REQUEST if response.headers().get("x-const-error-code")
+            .is_some_and(|code| code == "context_length_exceeded") => 75,
         StatusCode::PAYMENT_REQUIRED => 100,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => 90,
         StatusCode::LOCKED | StatusCode::TOO_MANY_REQUESTS => 80,
@@ -1918,28 +2081,29 @@ async fn forward_model_request_by_fidelity(
     config: &ClientConfig,
     shared: &Arc<ProxyShared>,
     platform_api_key: &str,
-    prefer_local: bool,
+    scopes: &[ModelSupplyScope],
 ) -> Result<warp::reply::Response> {
-    let scopes = if prefer_local {
-        [ModelSupplyScope::Local, ModelSupplyScope::Platform]
-    } else {
-        [ModelSupplyScope::Platform, ModelSupplyScope::Local]
-    };
 	let mut failures = ModelRouteFailures::default();
     let mut platform_routes_blocked = false;
     let mut budget = UpstreamAttemptBudget::default();
     let mut attempted_local_routes = HashSet::new();
     let mut capacity_excluded_local_channels = HashSet::new();
-    let affinity_key = local_model_route_affinity_key(path, &headers, &body).unwrap_or_default();
-    let preference_context = local_model_route_preference_context(
+    let affinity_key = if scopes.contains(&ModelSupplyScope::Local) {
+        local_model_route_affinity_key(path, &headers, &body).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let preference_context = (!affinity_key.is_empty()).then(|| local_model_route_preference_context(
         config,
         !platform_api_key.trim().is_empty(),
-        prefer_local,
-    );
-    let preferred_local_route =
-        shared.preferred_local_model_route(&affinity_key, preference_context, now_unix());
-    let proves_model_health = crate::surface::resolve_api_route(method.as_str(), path, false)
-        .is_some_and(|route| local_operation_proves_model_health(route.operation));
+        scopes.first() == Some(&ModelSupplyScope::Local),
+    ));
+    let preferred_local_route = preference_context.and_then(|context| {
+        shared.preferred_local_model_route(&affinity_key, context, now_unix())
+    });
+    let proves_model_health = preferred_local_route.is_some()
+        && crate::surface::resolve_api_route(method.as_str(), path, false)
+            .is_some_and(|route| local_operation_proves_model_health(route.operation));
 
     for match_mode in [ModelMatchMode::ExactOnly, ModelMatchMode::CompatibleOnly] {
         if match_mode == ModelMatchMode::CompatibleOnly {
@@ -1955,7 +2119,7 @@ async fn forward_model_request_by_fidelity(
                 break;
             }
         }
-		for scope in scopes {
+		for &scope in scopes {
 			if matches!(scope, ModelSupplyScope::Platform) && platform_routes_blocked {
 				continue;
 			}
@@ -2105,7 +2269,7 @@ async fn attempt_local_model_route(
     match_mode: ModelMatchMode,
     required_route_key: Option<&str>,
     affinity_key: &str,
-    preference_context: LocalModelRoutePreferenceContext,
+    preference_context: Option<LocalModelRoutePreferenceContext>,
     attempted_route_keys: &mut HashSet<String>,
     capacity_excluded_channel_ids: &mut HashSet<String>,
     budget: &mut UpstreamAttemptBudget,
@@ -2128,9 +2292,9 @@ async fn attempt_local_model_route(
             required_route_key,
             attempted_route_keys,
             capacity_excluded_channel_ids,
-            Some(LocalRoutePromotion {
+            preference_context.map(|context| LocalRoutePromotion {
                 affinity_key: affinity_key.to_owned(),
-                context: preference_context,
+                context,
                 selected_at: std::time::Instant::now(),
             }),
         )
@@ -2617,7 +2781,7 @@ async fn forward_ready_local_channel_with_match(
     if !resource_owned && let Some(observation) = model_observation.as_mut() {
         observation.promotion = promotion;
     }
-    let result = forward_local_channel_once_with_query_presence(
+    let result = crate::supplier::http_usage::INGRESS.scope("local_proxy", forward_local_channel_once_with_query_presence(
         method.clone(),
         path,
         raw_query,
@@ -2628,7 +2792,7 @@ async fn forward_ready_local_channel_with_match(
         config,
         channel,
         selected_upstream_model.as_deref(),
-    )
+    ))
     .await;
 
     Some(match result {
@@ -3304,10 +3468,7 @@ struct LocalModelEntry {
 
 #[derive(Clone, Default)]
 struct LocalModelCapability {
-    context_tokens: Option<u64>,
-    max_context_tokens: Option<u64>,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
+    limits: RouteTokenLimits,
     protocols: Vec<String>,
     reasoning: bool,
     thinking: bool,
@@ -3331,13 +3492,13 @@ struct LocalModelCapability {
 
 impl LocalModelCapability {
     fn from_channel(channel: &ChannelConfig, model: &str) -> Self {
-        let mut capability = Self::default();
+        let mut capability = Self {
+            limits: RouteTokenLimits::new(crate::tool_model_metadata::channel_model_token_limits(
+                channel, model,
+            )),
+            ..Self::default()
+        };
         let native = crate::coding_gateway::channel_model_protocol(channel, model);
-        let limits = crate::tool_model_metadata::channel_model_token_limits(channel, model);
-        capability.context_tokens = limits.context_tokens;
-        capability.max_context_tokens = limits.max_context_tokens;
-        capability.input_tokens = limits.input_tokens;
-        capability.output_tokens = limits.output_tokens;
         let non_text_model = channel.capability_profiles.iter().any(|profile| {
             profile.catalog_metadata && profile.catalog_text_output == Some(false)
                 && profile.model_pattern.eq_ignore_ascii_case(model)
@@ -3397,22 +3558,7 @@ impl LocalModelCapability {
     }
 
     fn merge(&mut self, other: &Self) {
-        self.context_tokens = self
-            .context_tokens
-            .zip(other.context_tokens)
-            .map(|(a, b)| a.min(b));
-        self.output_tokens = self
-            .output_tokens
-            .zip(other.output_tokens)
-            .map(|(a, b)| a.min(b));
-        self.max_context_tokens = self
-            .max_context_tokens
-            .zip(other.max_context_tokens)
-            .map(|(a, b)| a.max(b));
-        self.input_tokens = self
-            .input_tokens
-            .zip(other.input_tokens)
-            .map(|(a, b)| a.max(b));
+        self.limits.merge(other.limits);
         for protocol in &other.protocols {
             push_unique_string(&mut self.protocols, protocol);
         }
@@ -3449,13 +3595,14 @@ impl LocalModelCapability {
         .into_iter()
         .find(|candidate| self.protocols.iter().any(|value| value == candidate))
         .unwrap_or_default();
+        let limits = self.limits.advertised(true);
         let mut metadata = serde_json::json!({
             "source": "local_supplier",
-            "context_tokens": self.context_tokens,
-            "max_context_tokens": self.max_context_tokens,
-            "input_tokens": self.input_tokens,
-            "output_tokens": self.output_tokens,
-            "supports_1m": self.max_context_tokens.or(self.input_tokens).or(self.context_tokens).is_some_and(|tokens| tokens >= 1_000_000),
+            "context_tokens": limits.context_tokens,
+            "max_context_tokens": limits.max_context_tokens,
+            "input_tokens": limits.input_tokens,
+            "output_tokens": limits.output_tokens,
+            "supports_1m": limits.maximum_context_tokens().is_some_and(|tokens| tokens >= 1_000_000),
             "supported_protocols": self.protocols,
             "preferred_protocol": preferred_protocol,
             "reasoning": self.reasoning,
@@ -3513,6 +3660,7 @@ fn local_models_response(
     surface: crate::surface::ApiSurface,
     models: &[serde_json::Value],
     compact: bool,
+    policy_source: &str,
 ) -> Result<warp::reply::Response> {
     let mut rendered = render_models_for_surface(config, surface, models);
     if compact {
@@ -3521,7 +3669,7 @@ fn local_models_response(
     crate::model_discovery::ModelPresentation::packaged().apply(&mut rendered);
     let mut payload = models_payload_for_surface(surface, rendered);
     payload[crate::model_discovery::POLICY_FIELD] = serde_json::to_value(crate::model_discovery::ModelPresentation::packaged())?;
-    payload[crate::model_discovery::POLICY_SOURCE_FIELD] = serde_json::json!("fallback");
+    payload[crate::model_discovery::POLICY_SOURCE_FIELD] = serde_json::json!(policy_source);
     let body = serde_json::to_vec(&payload)?;
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
@@ -3588,9 +3736,10 @@ fn local_model_control_response(
     route: &crate::surface::ApiRoute,
     models: &[serde_json::Value],
     compact: bool,
+    policy_source: &str,
 ) -> Result<warp::reply::Response> {
     if route.operation == crate::surface::ApiOperation::ListModels {
-        return local_models_response(config, route.surface, models, compact);
+        return local_models_response(config, route.surface, models, compact, policy_source);
     }
     if let Some(rendered) = local_model_for_route(config, route, models) {
         let mut headers = reqwest::header::HeaderMap::new();
@@ -3687,23 +3836,32 @@ async fn merge_local_models_response(
 ) -> Result<warp::reply::Response> {
     let (parts, body) = response.into_parts();
     let original_body = body.collect().await?.to_bytes();
-    let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(&original_body) else {
-        return rebuild_response(parts, original_body);
+    let local_only = config.development_request_route == DevRequestRoute::LocalOnly;
+    let mut payload = match serde_json::from_slice::<serde_json::Value>(&original_body) {
+        Ok(value) => value,
+        Err(error) if local_only => return Err(error.into()),
+        Err(_) => return rebuild_response(parts, original_body),
     };
     let presentation = crate::model_discovery::ModelPresentation::from_payload(&payload);
     let presentation_source = match payload.get(crate::model_discovery::POLICY_SOURCE_FIELD).and_then(serde_json::Value::as_str) {
         Some("fallback") => "fallback",
+        Some("unavailable") => "unavailable",
         Some("invalid") => "invalid",
         _ if presentation.is_some() => "platform",
         _ if payload.get(crate::model_discovery::POLICY_FIELD).is_some() => "invalid",
         _ => "fallback",
     };
-    payload[crate::model_discovery::POLICY_SOURCE_FIELD] = serde_json::json!(presentation_source);
     let presentation = presentation.as_ref().unwrap_or_else(|| crate::model_discovery::ModelPresentation::packaged());
     let collection_key = match surface {
         crate::surface::ApiSurface::OpenAi | crate::surface::ApiSurface::Anthropic => "data",
         crate::surface::ApiSurface::Gemini => "models",
     };
+    if local_only {
+        anyhow::ensure!(payload[collection_key].is_array(), "invalid platform model catalog");
+        // Only the policy crosses this boundary, including on cache hits. Build
+        // a local envelope so remote IDs and pagination metadata cannot leak in.
+        payload = models_payload_for_surface(surface, Vec::new());
+    }
     let Some(platform_models) = payload
         .get_mut(collection_key)
         .and_then(|value| value.as_array_mut())
@@ -3766,6 +3924,7 @@ async fn merge_local_models_response(
             .unwrap_or(serde_json::Value::Null);
         payload["has_more"] = serde_json::Value::Bool(false);
     }
+    payload[crate::model_discovery::POLICY_SOURCE_FIELD] = serde_json::json!(presentation_source);
     payload[crate::model_discovery::POLICY_FIELD] = serde_json::to_value(presentation)?;
     rebuild_response(parts, serde_json::to_vec(&payload)?.into())
 }
@@ -4007,7 +4166,7 @@ fn merge_model_entry_metadata(preferred: &mut serde_json::Value, additional: &se
     if !preferred_metadata.is_object() {
         *preferred_metadata = serde_json::json!({});
     }
-    let mut limits = crate::tool_model_metadata::ModelTokenLimits::from_metadata(
+    let preferred_limits = crate::tool_model_metadata::ModelTokenLimits::from_metadata(
         preferred_metadata,
         preferred_fallback,
     );
@@ -4015,18 +4174,13 @@ fn merge_model_entry_metadata(preferred: &mut serde_json::Value, additional: &se
         additional_metadata,
         additional_fallback,
     );
-    let legacy_maximum = limits
-        .maximum_context_tokens()
-        .zip(additional_limits.maximum_context_tokens())
-        .map(|(a, b)| a.min(b));
-    let capacity_aware = preferred_metadata.get("max_context_tokens").is_some()
-        && additional_metadata.get("max_context_tokens").is_some();
-    limits.merge_routes(additional_limits);
-    if !capacity_aware {
-        // An older platform cannot filter by request size. Keep its advertised
-        // legacy ceiling when combining it with local larger-context routes.
-        limits.max_context_tokens = legacy_maximum;
-    }
+    // Older platforms only declare a default and cannot select by request size.
+    let capacity_aware = [&*preferred_metadata, additional_metadata].into_iter().all(|meta| {
+        meta.get("max_context_tokens").is_some() || meta.get("input_tokens").is_some()
+    });
+    let mut pool = RouteTokenLimits::new(preferred_limits);
+    pool.merge(RouteTokenLimits::new(additional_limits));
+    let limits = pool.advertised(capacity_aware);
     let supports_1m = preferred_metadata
         .get("supports_1m")
         .and_then(serde_json::Value::as_bool)
@@ -4597,7 +4751,10 @@ fn select_local_channel_route_where_with_model_and_match<'a>(
         && crate::supplier::claude_request_uses_server_side_compaction(&body);
     let required_channel_evidence = request_features_requiring_channel_evidence(path, &body);
     let context_requirement = crate::context_capacity::Requirement::for_request(path, body.as_bytes());
-    let tool_request = crate::protocol::openai_compatibility::ToolRequest::from_body(body.as_bytes());
+    // Only official OpenAI Chat targets inspect tools. Share the result across matching candidates.
+    let tool_request = std::cell::LazyCell::new(|| {
+        crate::protocol::openai_compatibility::ToolRequest::from_body(body.as_bytes())
+    });
     let compatibility =
         || crate::model_compatibility::model_compatibility_candidates(cfg, requested);
     let route_models = match match_mode {
@@ -4628,7 +4785,7 @@ fn select_local_channel_route_where_with_model_and_match<'a>(
                 if !context_requirement.fits_channel(channel, &upstream_model) { return None; }
                 let native = crate::coding_gateway::channel_model_protocol(channel, &upstream_model);
                 let protocol_rank =
-                    local_channel_protocol_fidelity_rank(channel, &protocol, &upstream_model, tool_request)?;
+                    local_channel_protocol_fidelity_rank(channel, &protocol, &upstream_model, || *tool_request)?;
                 channel_profiles_required_request_features_rank(
                     native.map(|protocol| protocol.as_str()).unwrap_or(&channel.api_format),
                     &upstream_model,
@@ -4921,7 +5078,7 @@ fn local_channel_protocol_fidelity_rank(
     channel: &ChannelConfig,
     protocol: &str,
     model: &str,
-    tools: crate::protocol::openai_compatibility::ToolRequest,
+    tools: impl FnOnce() -> crate::protocol::openai_compatibility::ToolRequest,
 ) -> Option<u8> {
     let protocol = crate::protocol::kind::ProtocolKind::parse(protocol).ok()?;
     let surface = match protocol {
@@ -4959,7 +5116,7 @@ pub(crate) async fn forward_local_channel_once(
     cfg: &ClientConfig,
     channel: &ChannelConfig,
 ) -> Result<warp::reply::Response> {
-    forward_local_channel_once_with_query_presence(
+    crate::supplier::http_usage::INGRESS.scope("local_proxy", forward_local_channel_once_with_query_presence(
         method,
         path,
         raw_query,
@@ -4970,7 +5127,7 @@ pub(crate) async fn forward_local_channel_once(
         cfg,
         channel,
         None,
-    )
+    ))
     .await
 }
 
@@ -5202,7 +5359,8 @@ async fn forward_local_channel_once_with_query_presence(
     )
     .await?;
     let upstream_is_stream = response_content_type(&execution.response).contains("event-stream");
-    let response_mode_matches_request = upstream_is_stream == execution.inbound_stream_requested;
+    let response_mode_matches_request = upstream_is_stream == execution.inbound_stream_requested
+        || route.operation == crate::surface::ApiOperation::StreamGenerateContent;
     if execution.opaque
         || execution.inbound_protocol.is_none()
         || (execution.native_passthrough && response_mode_matches_request)

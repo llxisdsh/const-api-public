@@ -73,7 +73,7 @@ pub(crate) fn subscription_safety_preflight(
         )
     })?;
     subscription_safety_validate_state(&state)?;
-    subscription_quota_reserve_validate(config, &state)
+    subscription_quota_limits_validate(config, &state)
 }
 
 pub(crate) fn subscription_safety_enter(
@@ -111,7 +111,7 @@ pub(crate) fn subscription_safety_enter_with_capacity(
     })?;
     subscription_safety_validate_state(&state)?;
     if capacity.starts_logical_request {
-        subscription_quota_reserve_validate(config, &state)?;
+        subscription_quota_limits_validate(config, &state)?;
     }
 
     // Token counting bypasses request capacity, while a routed retry can keep
@@ -180,10 +180,23 @@ pub(crate) fn subscription_safety_validate_state(
     Ok(())
 }
 
-fn subscription_quota_reserve_validate(
+fn subscription_quota_limits_validate(
     config: &SupplierConfig,
     state: &SubscriptionSafetyState,
 ) -> std::result::Result<(), serde_json::Map<String, serde_json::Value>> {
+    let daily_limit = config.subscription.daily_request_limit;
+    if daily_limit > 0 {
+        let daily_used = subscription_daily_used(config).map_err(|err| {
+            subscription_structured_error_response(503, "temporary_failure",
+                &format!("cannot read the configured daily request budget: {err}"), 5, now_unix() + 5)
+        })?;
+        if daily_used >= daily_limit {
+            let now = now_unix();
+            let reset = (subscription_audit_day_index(now) + 1) * 86_400 - local_timezone_offset_seconds();
+            return Err(subscription_structured_error_response(429, "quota_reserved",
+                "subscription channel daily request limit reached locally", reset - now, reset));
+        }
+    }
     if let Some(decision) = quota_reserve_decision_for_state(
         state,
         config.quota_reserve_percent(),
@@ -511,6 +524,16 @@ pub(crate) fn recover_subscription_check(
     reachable: bool,
     windows: &[QuotaWindow],
 ) -> Result<()> {
+    let authenticated_agy = windows.iter().any(|window| window.source == "antigravity_agy_usage");
+    apply_subscription_check(previous, reachable, windows, authenticated_agy)
+}
+
+fn apply_subscription_check(
+    previous: &SubscriptionSafetyState,
+    reachable: bool,
+    windows: &[QuotaWindow],
+    authenticated_agy: bool,
+) -> Result<()> {
     let cache = SUBSCRIPTION_SAFETY_STATE_CACHE.get_or_init(|| StdMutex::new(None));
     let mut cache = cache.lock().map_err(|_| anyhow!("subscription safety state cache lock poisoned"))?;
     let Some((_, states)) = cache.as_mut() else { return Ok(()); };
@@ -520,6 +543,13 @@ pub(crate) fn recover_subscription_check(
         state.consecutive_403, state.consecutive_429, state.consecutive_5xx,
     );
     if fault(current) != fault(previous) { return Ok(()); }
+    if authenticated_agy && current.provider == "antigravity" && current.state == "auth_error" {
+        current.state = "active".into();
+        current.last_error_kind.clear();
+        current.consecutive_401 = 0;
+        current.consecutive_403 = 0;
+        current.cooldown_until_unix = 0;
+    }
     if reachable && current.state == "cooldown"
         && matches!(current.last_error_kind.as_str(), "network_error" | "timeout") {
         current.state = "active".into();
@@ -906,15 +936,15 @@ pub(crate) fn hydrate_subscription_safety_state(
     state
         .rpm_window_unix
         .retain(|ts| *ts > now.saturating_sub(60));
-    if state.state == "cooldown" && state.cooldown_until_unix <= now {
+    // Older clients persisted quota_exhausted from a successful response or
+    // metadata alone. Keep the display window, recover admission immediately.
+    if state.state == "quota_exhausted" && (state.last_status < 400 || state.cooldown_until_unix <= now) {
+        state.state = "active".to_string();
+        state.last_error_kind.clear();
+        state.cooldown_until_unix = 0;
+    } else if state.state == "cooldown" && state.cooldown_until_unix <= now {
         state.state = "active".to_string();
         state.cooldown_until_unix = 0;
-    }
-    if state.state == "quota_exhausted"
-        && quota_snapshot_for_state(config, Some(state)).status != "exhausted"
-        && state.cooldown_until_unix <= now
-    {
-        state.state = "active".to_string();
     }
 }
 
@@ -972,10 +1002,11 @@ fn apply_official_quota_windows_to_state_inner(
         return;
     }
     merge_official_quota_windows(&mut state.quota_windows, &windows);
+    let now = now_unix();
     let fresh_windows = state
         .quota_windows
         .iter()
-        .filter(|window| official_quota_window_is_fresh(window, now_unix()))
+        .filter(|window| official_quota_window_is_fresh(window, now))
         .cloned()
         .collect::<Vec<_>>();
     let Some(summary) = channel_quota_summary(&fresh_windows) else {
@@ -988,22 +1019,14 @@ fn apply_official_quota_windows_to_state_inner(
     state.quota_reset_at_unix = representative.reset_at_unix;
     state.quota_checked_at_unix = representative.checked_at_unix;
     state.remaining_ratio = summary.remaining_ratio;
-    if summary.status == "exhausted" {
-        state.state = "quota_exhausted".to_string();
-        state.last_error_kind = "quota_exhausted".to_string();
-        state.cooldown_until_unix = if representative.reset_at_unix > 0 {
-            representative.reset_at_unix
-        } else {
-            representative.checked_at_unix + 30 * 60
-        };
-        state.remaining_ratio = 0.0;
-    } else if state.state == "quota_exhausted" && summary.status != "unknown"
+    if state.state == "quota_exhausted" && matches!(summary.status.as_str(), "available" | "low")
+        && (checked_after_failure || summary.oldest_checked_at_unix > state.last_error_at_unix)
         // Only a newly observed account window can recover an account fault.
         // A partial model response must not reuse an older positive global window.
         && windows.iter().any(|window| {
             window.model.as_deref().is_none_or(|model| model.trim().is_empty())
                 && quota_window_limits_supply(window)
-                && official_quota_window_is_fresh(window, now_unix())
+                && official_quota_window_is_fresh(window, now)
                 && (checked_after_failure || window.checked_at_unix > state.last_error_at_unix)
         }) {
         state.state = "active".to_string();

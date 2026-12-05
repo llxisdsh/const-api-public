@@ -286,6 +286,85 @@ pub(crate) fn fresh_endpoint_http_client() -> Result<Client> {
     .context("build endpoint activation client")
 }
 
+// The account is bound to a database identity. Its last URL is only a hint
+// when a trusted registry (or the local dev endpoint) has no server IDs.
+pub(crate) async fn recover_moved_account_home(config: &ClientConfig) -> Result<Endpoint> {
+    let expected = config.account_home_server_id.as_str();
+    if expected.is_empty()
+        || config.account_user_id.is_empty()
+        || config.account_platform_id.is_empty()
+    {
+        return Err(anyhow!("account_home_unavailable"));
+    }
+    let mut candidates = config.endpoints.clone();
+    apply_development_endpoint_preference(
+        &mut candidates,
+        &config.development_endpoint,
+        cfg!(debug_assertions),
+    );
+    candidates.retain(|ep| {
+        ep.enabled
+            && ep.server_id.is_empty()
+            && account_platform_matches(&config.account_platform_id, &config.platform_id, ep)
+    });
+    // Only the exact trusted origin may identify itself; a redirect must not
+    // certify the original URL as a destination for a refresh token.
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(ENDPOINT_ACTIVATION_PROBE_TIMEOUT)
+        .retry(reqwest::retry::never())
+        .build()?;
+    for mut endpoint in candidates {
+        if endpoint_reports_home(&client, &endpoint, expected, &config.client_id).await {
+            endpoint.server_id = expected.to_string();
+            return Ok(endpoint);
+        }
+    }
+    Err(anyhow!("account_home_unavailable"))
+}
+
+async fn endpoint_reports_home(
+    client: &Client,
+    endpoint: &Endpoint,
+    expected: &str,
+    device_id: &str,
+) -> bool {
+    #[derive(Deserialize)]
+    struct Identity {
+        #[serde(default)]
+        server_id: String,
+    }
+    let base = endpoint.base_url.trim_end_matches('/');
+    let Ok(response) = client.get(format!("{base}/livez")).send().await else {
+        return false;
+    };
+    if !response.status().is_success() {
+        return false;
+    }
+    let Ok(identity) = response.json::<Identity>().await else {
+        return false;
+    };
+    if !identity.server_id.is_empty() {
+        return identity.server_id == expected;
+    }
+    // Older servers already identify the responding node in this read-only
+    // preflight. An empty list excludes peers. Never use target_server_id.
+    let Ok(response) = client
+        .post(format!("{base}/api/auth/registration-target"))
+        .json(&serde_json::json!({"device_id": device_id, "server_ids": []}))
+        .send()
+        .await
+    else {
+        return false;
+    };
+    response.status().is_success()
+        && response
+            .json::<Identity>()
+            .await
+            .is_ok_and(|id| id.server_id == expected)
+}
+
 pub(crate) async fn prioritize_reachable_endpoint(
     discovery: &mut EndpointDiscoveryResult,
 ) -> Result<()> {
@@ -412,6 +491,11 @@ pub(crate) fn apply_account_home_endpoint_filter(config: &mut ClientConfig) {
     if config.account_home_server_id.is_empty()
         && let Some(endpoint) = config.endpoints.iter().find(|endpoint| {
             endpoint_api_key(&endpoint.base_url) == endpoint_api_key(&config.account_home_base_url)
+                && account_platform_matches(
+                    &config.account_platform_id,
+                    &config.platform_id,
+                    endpoint,
+                )
         })
     {
         config.account_home_server_id = endpoint.server_id.clone();
@@ -420,6 +504,7 @@ pub(crate) fn apply_account_home_endpoint_filter(config: &mut ClientConfig) {
     // original single database. New independent shards must declare server_id.
     let legacy_home = config.endpoints.iter().any(|endpoint| {
         endpoint.server_id.is_empty()
+            && account_platform_matches(&config.account_platform_id, &config.platform_id, endpoint)
             && endpoint_api_key(&endpoint.base_url)
                 == endpoint_api_key(&config.account_home_base_url)
     });
@@ -430,7 +515,20 @@ pub(crate) fn apply_account_home_endpoint_filter(config: &mut ClientConfig) {
             } else {
                 endpoint.server_id.is_empty() && legacy_home
             };
-        endpoint.enabled &= same_home;
+        endpoint.enabled &= same_home
+            && account_platform_matches(&config.account_platform_id, &config.platform_id, endpoint);
+    }
+}
+
+fn account_platform_matches(
+    account_platform: &str,
+    registry_platform: &str,
+    endpoint: &Endpoint,
+) -> bool {
+    match account_platform {
+        "" => true,
+        "local-dev" => endpoint.name == "local-dev",
+        _ => endpoint.name != "local-dev" && account_platform == registry_platform,
     }
 }
 

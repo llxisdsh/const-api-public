@@ -5,7 +5,10 @@ fn grok_build_catalog_preserves_user_config_and_selects_each_models_protocol() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let original = "# user's config\n[models]\ndefault = 'personal'\n[model.personal]\nmodel = 'kept'\n[mcp.servers.test]\ncommand = 'keep-me'\n";
         fs::write(&path, original).unwrap();
-        let models = protocol_test_models();
+        let mut models = protocol_test_models();
+        let responses = models.iter_mut().find(|m| m.id == "native-responses").unwrap();
+        responses.max_context_tokens = Some(1_050_000);
+        responses.input_tokens = Some(922_000);
         configure_grok_build(
             TOOL_CONFIG_ROOT_URL,
             "mock-key",
@@ -15,6 +18,7 @@ fn grok_build_catalog_preserves_user_config_and_selects_each_models_protocol() {
         .unwrap();
         let raw = fs::read_to_string(&path).unwrap();
         let doc = raw.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["model"]["const-api/native-responses"]["context_window"].as_integer(), Some(922_000));
         assert_eq!(doc["model"]["personal"]["model"].as_str(), Some("kept"));
         assert_eq!(
             doc["mcp"]["servers"]["test"]["command"].as_str(),

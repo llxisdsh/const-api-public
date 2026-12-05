@@ -95,6 +95,40 @@ impl ImageUsageObserver {
 mod image_usage_tests {
     use super::*;
 
+    #[test]
+    fn image_receipt_counts_only_delivered_files_and_requires_all_dimensions() {
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK1sAAAAASUVORK5CYII=";
+        let mut reply = serde_json::json!({
+            "usage": {"cost": 0.02},
+            "data": [{"b64_json": png}, {"url":"https://example.invalid/filtered","error":"blocked"}]
+        });
+        let usage = upstream_image_usage_from_body(reply.to_string().as_bytes()).unwrap();
+        assert_eq!(usage.usage_meters[0].quantity, 1);
+        assert_eq!(usage.image_cost_usd.unwrap().as_f64(), Some(0.02));
+        assert_eq!(usage.image_output_pixels, [1]);
+        reply["data"].as_array_mut().unwrap().push(serde_json::json!({"url":"https://example.invalid/file"}));
+        let usage = upstream_image_usage_from_body(reply.to_string().as_bytes()).unwrap();
+        assert_eq!(usage.usage_meters[0].quantity, 2);
+        assert!(usage.image_output_pixels.is_empty());
+        reply["usage"] = serde_json::json!({});
+        let usage = upstream_image_usage_from_body(reply.to_string().as_bytes()).unwrap();
+        assert!(usage.image_cost_usd.is_none());
+        assert!(usage.image_output_pixels.is_empty());
+    }
+
+    #[test]
+    fn jpeg_dimensions_can_follow_large_metadata_segments() {
+        let mut jpeg = vec![0xff, 0xd8];
+        for _ in 0..2 {
+            jpeg.extend_from_slice(&[0xff, 0xe2, 0x80, 0x02]);
+            jpeg.resize(jpeg.len() + 32768, 0);
+        }
+        // Baseline grayscale SOF, 320 x 240.
+        jpeg.extend_from_slice(&[0xff, 0xc0, 0, 11, 8, 0, 240, 1, 64, 1, 1, 0x11, 0]);
+        let image = serde_json::json!({"b64_json": base64::engine::general_purpose::STANDARD.encode(jpeg)});
+        assert_eq!(returned_image_pixels(&image), Some(320 * 240));
+    }
+
     #[tokio::test]
     async fn siliconflow_image_usage_counts_only_returned_generation_urls() {
         use crate::source_driver::SourceDriverId::{OpenAiApi, SiliconflowApi};

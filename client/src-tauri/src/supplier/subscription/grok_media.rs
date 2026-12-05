@@ -143,8 +143,9 @@ pub(crate) async fn execute_grok_media_request(
         grok_media_operation(&route).ok_or_else(|| anyhow!("unsupported Grok media operation"))?;
     let mut stream = request.stream_requested.unwrap_or(false);
     let mut body = request.body;
-    let model = if body.is_empty() {
-        String::new()
+    let inbound_bytes = body.len();
+    let (requested_model, model) = if body.is_empty() {
+        (String::new(), String::new())
     } else {
         // Inspect only metadata. An edited image can carry a large inline URL.
         let raw = std::str::from_utf8(&body)?;
@@ -167,7 +168,7 @@ pub(crate) async fn execute_grok_media_request(
         {
             body = bytes::Bytes::from(rewrite_supplier_body_model(raw, &model));
         }
-        model
+        (requested_model.unwrap_or_default(), model)
     };
     crate::channel_executor::admit_retained_subscription_operation(channel, &route, stream)?;
     let config = supplier_from_channel(channel);
@@ -205,6 +206,9 @@ pub(crate) async fn execute_grok_media_request(
                 .body(body.clone()),
         )
     };
+    let call = http_usage::Call::start(channel, &request.path, &requested_model, &model, "openai_responses",
+        Some(inbound_bytes), Some(body.len()), stream, true);
+    let mut response = http_usage::Call::response(call, async {
     let mut response = send(token).await?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         let _ = response.bytes().await;
@@ -217,6 +221,8 @@ pub(crate) async fn execute_grok_media_request(
         .await?;
         response = send(token).await?;
     }
+    Ok(response)
+    }.await)?;
     if matches!(
         route.operation,
         crate::surface::ApiOperation::ImagesGenerations | crate::surface::ApiOperation::ImagesEdits

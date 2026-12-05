@@ -97,7 +97,9 @@ export function AvailabilityGroupChecks({ checks, groups, renderAction }: Availa
                 <div className="availability-group-details field-hint">
                   <div className="availability-group-meta">
                     {row.model && <span>{t("supplier.availability.testModel")}: {modelDisplayName(row.model)}</span>}
-                    {row.attempts !== undefined && <span>{t("supplier.availability.attempts", { count: row.attempts })}</span>}
+                    {row.attempts !== undefined && <span>{row.attempts === 0 && row.status === "available"
+                      ? t("supplier.availability.attemptsUnrecorded")
+                      : t("supplier.availability.attempts", { count: row.attempts })}</span>}
                     {date && (!latest || date.getTime() !== latest.getTime()) && <span>{t("supplier.availability.checkedAt")}: {date.toLocaleString(i18n.resolvedLanguage)}</span>}
                   </div>
                   {row.message ? <p>{row.message}</p> : !row.model && <p>{t("supplier.availability.noDetails")}</p>}

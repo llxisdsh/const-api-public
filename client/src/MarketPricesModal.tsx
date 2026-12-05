@@ -11,7 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
-  capabilityLabels, operationKeys, outputKeys, sourceMatches, supportsOperation,
+  modelCapabilities, operationKeys, sourceMatches, supportsOperation,
   type DirectoryFilter, type DirectoryModel, type PlatformDirectoryEntry,
 } from "./availableMarketModels";
 import { DialogBackdrop } from "./DialogBackdrop";
@@ -49,6 +49,8 @@ export type MarketModelPrice = {
   directoryOnly?: boolean;
   pricePending?: boolean;
   context_tokens?: number;
+  max_context_tokens?: number;
+  input_tokens?: number;
   output_tokens?: number;
   currency: string;
   price_version_id?: string;
@@ -324,6 +326,7 @@ function indicativeUnitPrice(
 }
 
 function componentLabel(component: MarketReferenceComponent, t: TFunction): string {
+  if (component.qualifier === "completed_music_track") return t("market.qualifiers.completed_music_track");
   const meter = t(`market.meters.${component.meter_kind}`, {
     defaultValue: component.meter_kind.replace(/_/g, " "),
   });
@@ -344,8 +347,12 @@ function unitLabel(unit: string, t: TFunction): string {
 
 function mediaRateLabel(model: MarketModelPrice, t: TFunction, cnyPerUSD?: number): string | undefined {
   const components = model.reference_components ?? [];
+  const song = components.find((item) => item.qualifier === "completed_music_track" && item.unit === "per_request");
+  if (song && Number.isFinite(song.price_usd)) {
+    return `${t("market.catalogPrice", { price: formatMoney(song.price_usd, cnyPerUSD) })} · ${t("market.units.per_track")}`;
+  }
   const media = components.find((item) =>
-    ["image_output_unit", "image_output_tokens", "video_output_second", "audio_output_second", "input_characters"].includes(item.meter_kind));
+    ["image_output_unit", "image_output_pixels", "image_output_tokens", "video_output_second", "video_pixel_seconds", "video_output_tokens", "audio_output_second", "input_characters", "input_han_weighted_characters", "input_utf8_bytes"].includes(item.meter_kind));
   if (!media) return;
   const prices = components.filter((item) => item.meter_kind === media.meter_kind && item.unit === media.unit)
     .map((item) => item.price_usd).filter(Number.isFinite);
@@ -794,13 +801,7 @@ export function MarketPricesModal({
                 }}
               >
                 <option value="all">{t("market.directory.all")}</option>
-                <optgroup label={t("market.directory.operations")}>
-                  {operationKeys.map((key) => <option key={key} value={key}>{t(`market.directory.${key}`)}</option>)}
-                </optgroup>
-                <optgroup label={t("market.directory.modalities")}>
-                  {(["imageInput", ...outputKeys] as const).map((key) =>
-                    <option key={key} value={key}>{t(`market.directory.${key}`)}</option>)}
-                </optgroup>
+                {operationKeys.map((key) => <option key={key} value={key}>{t(`market.directory.${key}`)}</option>)}
               </select>
             )}
             <label className="market-search">
@@ -936,21 +937,19 @@ export function MarketPricesModal({
                       </div>
                       <div className="market-price-list">
                         {visibleModels.map((model) => {
-                          const expanded = expandedModels.has(model.model);
                           const dir = model.directory;
                           const local = sourceMatches(dir, "local", purpose);
                           const platform = sourceMatches(dir, "platform", purpose) || (purpose === "all" && (model.routable_supplier_count ?? model.ready_supplier_count) > 0);
+                          const capabilities = modelCapabilities(dir, local, platform);
                           const showPrices = !model.directoryOnly && (purpose === "all" || platform);
+                          const canExpand = showPrices || capabilities.outputs.length > 0;
+                          const expanded = canExpand && expandedModels.has(model.model);
                           const inputPrice = showPrices ? tokenPriceComponent(model, "input_tokens") : undefined;
                           const outputPrice = showPrices ? tokenPriceComponent(model, "output_tokens") : undefined;
                           const mediaRate = showPrices ? mediaRateLabel(model, t, cnyPerUSD) : undefined;
-                          const sourceContext = local && !platform && dir?.localMedia
-                            ? dir.localMedia.contextTokens
-                            : platform && !local && dir?.platformMedia
-                              ? dir.platformMedia.contextTokens ?? model.context_tokens
-                              : dir?.contextTokens ?? model.context_tokens;
-                          const context = modelContextLabel(sourceContext ?? undefined);
-                          const subtitle = capabilityLabels(dir, local, platform).map((key) => t(`market.directory.${key}`));
+                          const priceWindow = model.max_context_tokens ?? model.input_tokens ?? model.context_tokens;
+                          const context = modelContextLabel(capabilities.contextTokens ?? (local && !platform ? undefined : priceWindow));
+                          const subtitle = capabilities.operations.map((key) => t(`market.directory.${key}`));
                           if (context) subtitle.push(t("market.contextWindow", { capacity: context }));
                           const availability = marketModelAvailability(model);
                           const state = local ? "available"
@@ -976,7 +975,7 @@ export function MarketPricesModal({
                           const counts = showPrices ? (local ? t("market.modelStatus.sourceCounts", { counts: availabilityCounts }) : availabilityCounts) : "";
                           const sourceDetails = (["local", "platform"] as const).flatMap((side) => {
                             const ops = dir?.[side];
-                            if (!ops) return [];
+                            if (!ops || !(side === "local" ? local : platform)) return [];
                             const labels = operationKeys.filter((key) => supportsOperation(ops, key)).map((key) => t(`market.directory.${key}`));
                             return [`${t(`market.directory.${side}`)} · ${labels.join(" · ") || t("market.directory.listed")}`];
                           }).join("\n");
@@ -1028,7 +1027,7 @@ export function MarketPricesModal({
                                 <button
                                   className="market-expand-button"
                                   type="button"
-                                  disabled={!showPrices}
+                                  disabled={!canExpand}
                                   aria-expanded={expanded}
                                   aria-label={t(
                                     expanded ? "market.collapseModel" : "market.expandModel",
@@ -1040,6 +1039,17 @@ export function MarketPricesModal({
                                 </button>
                               </div>
 
+                              {expanded && capabilities.outputs.length > 0 && (
+                                <dl className="market-declared-outputs">
+                                  <dt>{t("market.directory.declaredOutputs")}</dt>
+                                  <dd>
+                                    {capabilities.outputs.map((kind) => t(`market.directory.output.${kind}`)).join(" · ")}
+                                    {(local || platform) && capabilities.operations.length === 0 && (
+                                      <small>{t("market.directory.noMediaTask")}</small>
+                                    )}
+                                  </dd>
+                                </dl>
+                              )}
                               {expanded && showPrices && (
                                 (model.reference_components ?? []).length > 0 ? (
                                   <>
@@ -1062,7 +1072,7 @@ export function MarketPricesModal({
                                           </div>
                                           <div className="market-component-price">
                                             <strong>{executableUnitPrice(component, model, cnyPerUSD)}</strong>
-                                            <small>{unitLabel(component.unit, t)}</small>
+                                            <small>{unitLabel(component.qualifier === "completed_music_track" ? "per_track" : component.unit, t)}</small>
                                           </div>
                                         </div>
                                       ))}

@@ -14,34 +14,27 @@ pub(crate) fn is_native_operation(op: &str) -> bool {
     matches!(op, GEMINI_IMAGE | GEMINI_IMAGE_EDIT | CHAT_MUSIC)
 }
 
-/// Some generators are invoked inside their native conversation protocol.
-/// Only an exact channel declaration may identify such a route. The public
-/// audio modality alone cannot distinguish music, narration and conversation.
-pub(crate) fn native_generation(
-    channel: &ChannelConfig,
+pub(crate) fn catalog_declares_gemini_image(
+    driver: SourceDriverId,
     p: &crate::model::ChannelCapabilityProfile,
-) -> Option<&'static str> {
-    if !p.catalog_metadata || p.catalog_protocol_supported == Some(false) {
-        return None;
-    }
-    let driver = channel.source_driver();
-    if p.protocol == "gemini_native"
+) -> bool {
+    p.catalog_metadata
+        && p.protocol == "gemini_native"
         && p.image_output
-        && (matches!(
-            driver,
-            SourceDriverId::GeminiApi | SourceDriverId::GeminiSubscription
-        ) || (driver == SourceDriverId::OpencodeConsole
-            && p.opencode_image_api == Some(crate::coding_gateway::ConsoleImageApi::Gemini)))
-    {
-        return crate::channel_surface::channel_protocol_target(
-            channel,
-            crate::protocol::kind::ProtocolKind::GeminiNative,
-        )
-        .map(|_| GEMINI_IMAGE);
-    }
-    // OpenRouter's Lyria entries both declare text+audio and Chat, just like
-    // conversational audio models. Only these documented wire IDs establish music.
-    if driver == SourceDriverId::Openrouter
+        && p.catalog_protocol_supported != Some(false)
+        && match driver {
+            SourceDriverId::GeminiApi | SourceDriverId::GeminiSubscription => true,
+            SourceDriverId::OpencodeConsole => {
+                p.opencode_image_api == Some(crate::coding_gateway::ConsoleImageApi::Gemini)
+            }
+            SourceDriverId::CustomEndpoint => p.catalog_protocol_supported == Some(true),
+            _ => false,
+        }
+}
+
+fn catalog_declares_openrouter_music(p: &crate::model::ChannelCapabilityProfile) -> bool {
+    // These two Chat models generate a track. Other audio outputs can be speech or conversation.
+    p.catalog_metadata
         && p.protocol == "openai_chat"
         && p.audio_output
         && p.catalog_protocol_supported == Some(true)
@@ -49,14 +42,36 @@ pub(crate) fn native_generation(
             p.catalog_source_model.as_deref(),
             Some("google/lyria-3-clip-preview" | "google/lyria-3-pro-preview")
         )
-    {
-        return crate::channel_surface::channel_protocol_target(
-            channel,
-            crate::protocol::kind::ProtocolKind::OpenAiChat,
-        )
-        .map(|_| CHAT_MUSIC);
+}
+
+pub(crate) fn catalog_native_operation(
+    driver: SourceDriverId,
+    profile: &crate::model::ChannelCapabilityProfile,
+) -> Option<&'static str> {
+    if catalog_declares_gemini_image(driver, profile) {
+        Some(GEMINI_IMAGE)
+    } else if driver == SourceDriverId::Openrouter && catalog_declares_openrouter_music(profile) {
+        Some(CHAT_MUSIC)
+    } else {
+        None
     }
-    None
+}
+
+/// Some generators are invoked inside their native conversation protocol.
+/// Only an exact channel declaration may identify such a route. The public
+/// audio modality alone cannot distinguish music, narration and conversation.
+pub(crate) fn native_generation(
+    channel: &ChannelConfig,
+    p: &crate::model::ChannelCapabilityProfile,
+) -> Option<&'static str> {
+    if channel.source_driver() == SourceDriverId::GeminiSubscription
+        && channel.subscription.antigravity_agy
+    {
+        return None;
+    }
+    let operation = catalog_native_operation(channel.source_driver(), p)?;
+    let protocol = crate::protocol::kind::ProtocolKind::parse(&p.protocol).ok()?;
+    crate::channel_surface::channel_protocol_target(channel, protocol).map(|_| operation)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]

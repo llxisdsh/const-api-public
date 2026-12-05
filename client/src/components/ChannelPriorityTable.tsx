@@ -1,8 +1,7 @@
-import { Undo2 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { MAX_LOCAL_PRIORITY, prioritiesForChannelDrop, withLocalPriorities, type PriorityDropTarget } from "../channelOrdering";
+import { MAX_LOCAL_PRIORITY, prioritiesForChannelDrop, type PriorityDropTarget } from "../channelOrdering";
 
 type PriorityChannel = { id: string; local_priority: number };
 type Gesture = {
@@ -11,7 +10,6 @@ type Gesture = {
   insertionArea: { top: number; bottom: number } | null;
   offsetX: number; offsetY: number; width: number; height: number;
 };
-type Undo = { before: Record<string, number>; after: Record<string, number> };
 
 export function ChannelPriorityTable<T extends PriorityChannel>({
   channels, allChannels, disabled, selectedId, header, empty, name, onOpen, onSave, children,
@@ -24,23 +22,18 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
   empty: ReactNode;
   name: (channel: T) => string;
   onOpen: (id: string) => void;
-  onSave: (priorities: Readonly<Record<string, number>>) => Promise<boolean>;
+  onSave: (priorities: Readonly<Record<string, number>>) => void;
   children: (channel: T, handle: ReactNode) => ReactNode;
 }) {
   const { t } = useTranslation();
   const table = useRef<HTMLDivElement>(null);
   const gesture = useRef<Gesture | null>(null);
   const suppressClick = useRef(false);
-  const savingRef = useRef(false);
   const layoutBefore = useRef<Map<string, number> | null>(null);
   const rowMotions = useRef(new Map<string, Animation>());
   const renderedOrder = useRef("");
   const [drag, setDrag] = useState<Gesture | null>(null);
   const [keyboardPreview, setKeyboardPreview] = useState<{ id: string; priority: number } | null>(null);
-  const [pending, setPending] = useState<Record<string, number> | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [undo, setUndo] = useState<Undo | null>(null);
-  const [failed, setFailed] = useState(false);
   const current = useRef({ channels, allChannels, disabled, onSave });
   current.current = { channels, allChannels, disabled, onSave };
   const signature = JSON.stringify(allChannels.map((channel) => [channel.id, channel.local_priority]));
@@ -69,35 +62,12 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
     }
   });
 
-  // Live health/name refreshes can continue during a drag. Configuration changes
-  // cancel its snapshot, and an unrelated priority edit invalidates stale undo.
-  useEffect(() => {
-    cancel();
-    const priorities = new Map(withLocalPriorities(allChannels).map((channel) => [channel.id, channel.local_priority]));
-    setUndo((previous) => previous && Object.entries(previous.after)
-      .every(([id, value]) => priorities.get(id) === value) ? previous : null);
-  }, [signature]);
+  // Cancel a stale gesture on a priority change, but allow live health/name updates.
+  useEffect(cancel, [signature]);
   useEffect(() => { if (disabled) cancel(); }, [disabled]);
 
-  async function save(priorities: Record<string, number>, restoring = false) {
-    if (savingRef.current || current.current.disabled || Object.keys(priorities).length === 0) return;
-    const before = Object.fromEntries(withLocalPriorities(current.current.allChannels)
-      .filter((channel) => channel.id in priorities).map((channel) => [channel.id, channel.local_priority]));
-    savingRef.current = true;
-    setSaving(true);
-    setPending(priorities);
-    setFailed(false);
-    try {
-      if (await current.current.onSave(priorities)) {
-        setUndo(restoring ? null : { before, after: priorities });
-      } else setFailed(true);
-    } catch {
-      setFailed(true);
-    } finally {
-      savingRef.current = false;
-      setSaving(false);
-      setPending(null);
-    }
+  function save(priorities: Record<string, number>) {
+    if (!current.current.disabled && Object.keys(priorities).length) current.current.onSave(priorities);
   }
 
   useEffect(() => {
@@ -226,7 +196,7 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
         : null;
       cancel();
       cancelAnimationFrame(frame);
-      if (value.moved && target) void save(prioritiesForChannelDrop(current.current.allChannels, value.id, target));
+      if (value.moved && target) save(prioritiesForChannelDrop(current.current.allChannels, value.id, target));
       // A captured pointer can still produce a click after its pointerup.
       setTimeout(() => { suppressClick.current = false; }, 0);
     }
@@ -251,7 +221,7 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
   }, []);
 
   function start(event: ReactPointerEvent<HTMLButtonElement>, id: string) {
-    if (event.button !== 0 || disabled || savingRef.current) return;
+    if (event.button !== 0 || disabled) return;
     event.stopPropagation();
     setKeyboardPreview(null);
     suppressClick.current = false;
@@ -267,7 +237,7 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
     setDrag({ ...gesture.current });
   }
   function keyDown(event: ReactKeyboardEvent<HTMLButtonElement>, channel: T) {
-    if (disabled || savingRef.current || gesture.current) return;
+    if (disabled || gesture.current) return;
     const value = keyboardPreview?.id === channel.id ? keyboardPreview.priority : channel.local_priority;
     if (event.key === "ArrowUp" || event.key === "ArrowDown") {
       event.preventDefault();
@@ -275,7 +245,7 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
     } else if (event.key === "Enter" && keyboardPreview) {
       event.preventDefault();
       setKeyboardPreview(null);
-      if (value !== channel.local_priority) void save({ [channel.id]: value });
+      if (value !== channel.local_priority) save({ [channel.id]: value });
     } else if (event.key === "Escape") {
       event.preventDefault();
       setKeyboardPreview(null);
@@ -285,7 +255,7 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
   const join = target?.kind === "join" ? channels.find((channel) => channel.id === target.channelId) : undefined;
   const dragged = channels.find((channel) => channel.id === drag?.id);
   const preview = drag?.target ? prioritiesForChannelDrop(allChannels, drag.id, drag.target)
-    : keyboardPreview ? { [keyboardPreview.id]: keyboardPreview.priority } : pending ?? {};
+    : keyboardPreview ? { [keyboardPreview.id]: keyboardPreview.priority } : {};
   const priorityNumber = (channel: T) => preview[channel.id] ?? channel.local_priority;
   const orderedChannels = [...channels].sort((a, b) => priorityNumber(a) - priorityNumber(b));
   renderedOrder.current = JSON.stringify(orderedChannels.map((channel) => channel.id));
@@ -296,7 +266,7 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
   const previewLift = drag?.moved ? Math.min(previewTop, drag.height - drag.offsetY + 9) : 0;
 
   return <>
-    <div ref={table} className={`supplier-channel-table${drag ? " priority-dragging" : ""}`} aria-busy={saving}>
+    <div ref={table} className={`supplier-channel-table${drag ? " priority-dragging" : ""}`}>
       <div className="supplier-channel-header" aria-hidden="true">{header}</div>
       {orderedChannels.map((channel, index) => {
         const first = index === 0 || priorityNumber(orderedChannels[index - 1]) !== priorityNumber(channel);
@@ -304,7 +274,7 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
         return <div key={channel.id} data-priority-channel={channel.id}
           className={`supplier-channel-row${channel.id === selectedId ? " active" : ""}${sameAsPrevious ? " priority-same-group" : ""}${join && priorityNumber(join) === priorityNumber(channel) ? " priority-drop-join" : ""}${channel.id === drag?.id ? " priority-drag-source" : ""}`}
           onClick={() => { if (!suppressClick.current && !gesture.current?.moved) onOpen(channel.id); }}>
-          {children(channel, <button type="button" className={priorityClass(channel)} disabled={disabled || saving}
+          {children(channel, <button type="button" className={priorityClass(channel)} disabled={disabled}
             aria-label={t("supplier.priority.dragChannel", { channel: name(channel), priority: priorityNumber(channel) })}
             title={drag ? undefined : t("supplier.priority.dragChannel", { channel: name(channel), priority: priorityNumber(channel) })}
             aria-keyshortcuts="ArrowUp ArrowDown Enter Escape"
@@ -317,14 +287,7 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
       })}
       {channels.length === 0 && <div className="supplier-channel-empty">{empty}</div>}
     </div>
-    <div className="supplier-priority-feedback" role="status" aria-live="polite">
-      {drag ? null : keyboardPreview ? t("supplier.priority.keyboardHint") : saving ? t("common.saving") : failed ? t("supplier.priority.dragFailed") : undo ? <>
-        <span>{t("supplier.priority.dragSaved")}</span>
-        <button type="button" className="inline-text-link" disabled={disabled} onClick={() => void save(undo.before, true)}>
-          <Undo2 size={13} />{t("supplier.priority.undo")}
-        </button>
-      </> : null}
-    </div>
+    {keyboardPreview && <div className="supplier-priority-feedback" role="status">{t("supplier.priority.keyboardHint")}</div>}
     {drag && dragged && createPortal(<div className="supplier-channel-table supplier-priority-drag-preview" aria-hidden="true" inert
       style={{ width: drag.width, left: Math.max(0, Math.min(drag.x - drag.offsetX, window.innerWidth - drag.width)),
         top: previewTop, transform: `translateY(${-previewLift}px)` }}>

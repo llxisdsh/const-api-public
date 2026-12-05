@@ -43,6 +43,7 @@ pub(crate) fn quota_rejection(
 ) -> Result<Option<reqwest::Response>> {
     use crate::surface::ApiOperation;
     if !has_quota(channel.source_driver())
+        || (channel.quota_reserve_percent() == 0 && channel.subscription.daily_request_limit == 0)
         || !matches!(
             operation,
             ApiOperation::ChatCompletions
@@ -62,21 +63,21 @@ pub(crate) fn quota_rejection(
         crate::now_unix(),
     );
     let blocked = decision.filter(|decision| decision.blocked);
-    if blocked.is_none() && snapshot.status != "exhausted" {
+    let daily_limit_reached =
+        snapshot.daily_limit > 0 && snapshot.daily_used >= snapshot.daily_limit;
+    if blocked.is_none() && !daily_limit_reached {
         return Ok(None);
     }
-    let reset_at = blocked.map_or(snapshot.quota_reset_at_unix, |decision| {
-        decision.reset_at_unix
-    });
+    let reset_at = blocked.map_or(0, |decision| decision.reset_at_unix);
     let retry_after = if reset_at > crate::now_unix() {
         reset_at - crate::now_unix()
     } else {
         60
     };
-    let (code, message) = if snapshot.status == "exhausted" {
+    let (code, message) = if daily_limit_reached {
         (
             "quota_exhausted",
-            "Subscription quota is exhausted; wait for the quota window to reset",
+            "The configured daily request limit has been reached",
         )
     } else {
         (
@@ -308,7 +309,7 @@ mod tests {
             for (used, expected) in [
                 (0.0, None),
                 (90.0, Some("quota_reserved")),
-                (100.0, Some("quota_exhausted")),
+                (100.0, Some("quota_reserved")),
             ] {
                 state.quota_windows = vec![QuotaWindow {
                     source: "official_header".into(),
@@ -340,6 +341,13 @@ mod tests {
                     assert!(quota_rejection(&channel, operation).unwrap().is_none());
                 }
             }
+            channel.v2.quota_reserve_percent = 0;
+            assert!(
+                quota_rejection(&channel, ApiOperation::Responses)
+                    .unwrap()
+                    .is_none()
+            );
+            channel.v2.quota_reserve_percent = 20;
             state.quota_windows[0].reset_at_unix = now - 1;
             crate::supplier::save_subscription_safety_state(state).unwrap();
             assert!(

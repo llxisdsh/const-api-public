@@ -624,15 +624,16 @@ fn validate_final_https(url: &Url, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn compiled_catalog_keys() -> Result<Vec<PinnedRegistryKey>> {
-    let raw = option_env!("CONST_API_CATALOG_PUBLIC_KEYS")
+pub(crate) fn compiled_catalog_key_config() -> Option<&'static str> {
+    option_env!("CONST_API_CATALOG_PUBLIC_KEYS")
         .filter(|value| !value.trim().is_empty())
-        .or_else(|| option_env!("CONST_API_REGISTRY_PUBLIC_KEYS"))
-        .unwrap_or("")
-        .trim();
-    if raw.is_empty() {
-        return Err(anyhow!("catalog registry pinned key set is empty"));
-    }
+        .or(option_env!("CONST_API_REGISTRY_PUBLIC_KEYS"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn compiled_catalog_keys() -> Result<Vec<PinnedRegistryKey>> {
+    let raw = compiled_catalog_key_config().context("catalog registry pinned key set is empty")?;
     let keys = serde_json::from_str::<Vec<PinnedRegistryKey>>(raw)
         .context("parse compiled catalog registry keys")?;
     let mut seen = HashSet::new();

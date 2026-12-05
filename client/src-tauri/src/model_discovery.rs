@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 use std::{collections::HashSet, sync::OnceLock};
 
 pub(crate) const CATALOG_HEADER: &str = "x-const-model-catalog";
+pub(crate) const TOOL_CONFIG_VIEW: &str = "tool-config-v1";
 pub(crate) const POLICY_FIELD: &str = "const_api_model_presentation";
 pub(crate) const POLICY_SOURCE_FIELD: &str = "const_api_model_presentation_source";
 
@@ -52,6 +53,15 @@ fn has_both_sources(metadata: &Value) -> bool {
     sources.get("local").is_some() && sources.get("platform").is_some()
 }
 
+fn declares_operation(metadata: &Value, field: &str, wanted: &[&str]) -> bool {
+    metadata[field].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|op| wanted.contains(&op))
+    })
+}
+
 /// A catalog describes the model; operation lists describe executable routes.
 /// Keep both for tools that need to discover native or not-yet-adapted media.
 pub(crate) fn media_outputs(metadata: &Value) -> impl Iterator<Item = &'static str> + '_ {
@@ -60,6 +70,28 @@ pub(crate) fn media_outputs(metadata: &Value) -> impl Iterator<Item = &'static s
         .filter(|items| !items.is_empty());
     let combined = has_both_sources(metadata);
     ["image", "video", "audio"].into_iter().filter(move |kind| {
+        use crate::{image_models as image, media_models as media};
+        let confirmed = match *kind {
+            "image" => {
+                declares_operation(
+                    metadata,
+                    "image_operations",
+                    &[image::GENERATE, image::EDIT],
+                ) || declares_operation(
+                    metadata,
+                    "native_media_operations",
+                    &[media::GEMINI_IMAGE, media::GEMINI_IMAGE_EDIT],
+                )
+            }
+            "video" => declares_operation(metadata, "media_operations", &[media::VIDEO]),
+            _ => {
+                declares_operation(metadata, "media_operations", &[media::SPEECH])
+                    || declares_operation(metadata, "native_media_operations", &[media::CHAT_MUSIC])
+            }
+        };
+        if confirmed {
+            return true;
+        }
         if let Some(items) = catalog {
             let listed = items
                 .iter()
@@ -123,11 +155,17 @@ fn directory_row(id: &str, meta: &Value) -> Value {
     let image_state = meta["capability_states"]["image_input"]
         .as_bool()
         .or_else(|| meta["capability_states"]["vision"].as_bool());
+    let edit = declares_operation(meta, "image_operations", &[crate::image_models::EDIT])
+        || declares_operation(
+            meta,
+            "native_media_operations",
+            &[crate::media_models::GEMINI_IMAGE_EDIT],
+        );
     serde_json::json!({
         "id": id, "local": meta.pointer("/operations_by_source/local"),
         "platform": meta.pointer("/operations_by_source/platform"),
-        "imageInput": image_state.unwrap_or(image_input) || (has_both_sources(meta) && image_input),
-        "contextTokens": meta.get("context_tokens"),
+        "imageInput": edit || image_state.unwrap_or(image_input) || (has_both_sources(meta) && image_input),
+        "contextTokens": crate::tool_model_metadata::ModelTokenLimits::from_metadata(meta, (None, None)).maximum_context_tokens(),
         "outputs": media_outputs(meta).collect::<Vec<_>>(),
     })
 }
@@ -146,11 +184,16 @@ async fn fetch_model_presentation(
 ) -> Result<ModelPresentation, String> {
     // Reuse the local proxy's compact catalog cache and offline fallback;
     // never contact a supplier or run a model probe for display rules.
-    let urls = crate::tool_config_urls(config)?;
-    let payload = crate::short_http_client()
-        .get(format!("{}/models", urls.openai))
-        .header("Authorization", crate::local_proxy_auth_header(config))
-        .header(CATALOG_HEADER, "compact-v1")
+    let payload = read_tool_catalog(config).await?;
+    // Older servers do not send the policy, just as in tool discovery.
+    Ok(ModelPresentation::from_payload(&payload)
+        .unwrap_or_else(|| ModelPresentation::packaged().clone()))
+}
+
+pub(crate) async fn read_tool_catalog(
+    config: &crate::model::ClientConfig,
+) -> Result<Value, String> {
+    tool_catalog_request(config)?
         .send()
         .await
         .inspect_err(crate::http_client::observe_error)
@@ -158,10 +201,17 @@ async fn fetch_model_presentation(
         .map_err(|error| error.to_string())?
         .json::<Value>()
         .await
-        .map_err(|error| error.to_string())?;
-    // Older servers do not send the policy, just as in tool discovery.
-    Ok(ModelPresentation::from_payload(&payload)
-        .unwrap_or_else(|| ModelPresentation::packaged().clone()))
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn tool_catalog_request(
+    config: &crate::model::ClientConfig,
+) -> Result<reqwest::RequestBuilder, String> {
+    let urls = crate::tool_config_urls(config)?;
+    Ok(crate::short_http_client()
+        .get(format!("{}/models", urls.openai))
+        .header("Authorization", crate::local_proxy_auth_header(config))
+        .header(CATALOG_HEADER, TOOL_CONFIG_VIEW))
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -185,6 +235,7 @@ impl ModelPresentation {
         // Those are not an admin recommendation list (including in local mode).
         match payload.get(POLICY_SOURCE_FIELD).and_then(Value::as_str) {
             Some("fallback") => return Ok(None),
+            Some("unavailable") => return Err("TOOL_MODEL_RECOMMENDATIONS_UNAVAILABLE".into()),
             Some("invalid") => return Err("TOOL_MODEL_RECOMMENDATIONS_INVALID".into()),
             _ => {}
         }
@@ -394,7 +445,7 @@ mod tests {
                     "authorization",
                     "Bearer test-display-key",
                 ))
-                .and(warp::header::exact(CATALOG_HEADER, "compact-v1"))
+                .and(warp::header::exact(CATALOG_HEADER, TOOL_CONFIG_VIEW))
                 .map(move || {
                     warp::reply::with_status(
                         warp::reply::json(&payload),
@@ -459,6 +510,24 @@ mod tests {
     }
 
     #[test]
+    fn directory_shows_largest_declared_window() {
+        for (meta, expected) in [
+            (
+                json!({"context_tokens":272000,"max_context_tokens":872000}),
+                json!(872000),
+            ),
+            (
+                json!({"context_tokens":null,"input_tokens":96000}),
+                json!(96000),
+            ),
+            (json!({"context_tokens":64000}), json!(64000)),
+            (json!({}), Value::Null),
+        ] {
+            assert_eq!(directory_row("model", &meta)["contextTokens"], expected);
+        }
+    }
+
+    #[test]
     fn directory_uses_model_modalities_before_channel_flags() {
         let mut metadata = json!({
             "catalog_output_modalities": ["text", "music"],
@@ -470,6 +539,20 @@ mod tests {
             json!(["audio"])
         );
         assert_eq!(directory_row("model", &metadata)["imageInput"], false);
+        let mut exact = metadata.clone();
+        exact["native_media_operations"] = json!([crate::media_models::GEMINI_IMAGE_EDIT]);
+        exact["media_operations"] = json!([crate::media_models::VIDEO]);
+        assert_eq!(
+            directory_row("model", &exact)["outputs"],
+            json!(["image", "video", "audio"])
+        );
+        assert_eq!(directory_row("model", &exact)["imageInput"], true);
+        exact["catalog_output_modalities"] = json!(["text"]);
+        exact["native_media_operations"] = json!([crate::media_models::CHAT_MUSIC]);
+        assert_eq!(
+            directory_row("model", &exact)["outputs"],
+            json!(["video", "audio"])
+        );
         metadata
             .as_object_mut()
             .unwrap()

@@ -48,12 +48,14 @@ import {
   applyChannelDetectionV2,
   normalizeChannelV5,
   reloadChannelV5,
+  SOURCE_DRIVERS,
   sourceDriverAllowsMarketSharing,
   sourceDriverById,
   sourceDriverInitialChannelV5,
   type ChannelConfigV5,
   type SourceDriverId,
 } from "./sourceDrivers";
+import { channelDisplayName, sourceDriverTitle } from "./sourceDriverPresentation";
 import { reconcileDetectedDefaultModel } from "./supplierEditorState";
 
 export const emptyConfig: ClientConfig = {
@@ -427,9 +429,15 @@ export function supplierActiveRequestsLabel(metrics?: Pick<SupplierChannelMetric
   return typeof metrics?.current_concurrency === "number" ? String(metrics.current_concurrency) : "-";
 }
 
+// Seconds past one second: "6.8 s" scans faster than "6823ms" in a table.
+export function formatLatencyMs(value: number) {
+  const milliseconds = Math.round(value);
+  return milliseconds >= 1000 ? `${(milliseconds / 1000).toFixed(1)} s` : `${milliseconds} ms`;
+}
+
 export function supplierLatencyLabel(metrics?: SupplierChannelMetrics) {
   return metrics && (metrics.latency_ms > 0 || (metrics.latency_checked_at_unix ?? 0) > 0)
-    ? `${Math.round(metrics.latency_ms)}ms`
+    ? formatLatencyMs(metrics.latency_ms)
     : "-";
 }
 
@@ -1268,7 +1276,7 @@ export function debugTargetOptions(
       ).defaultModel;
       return [{
         id: channel.id,
-        name: channel.name || channel.id,
+        name: channelDisplayName(channel),
         subtitle: `${channelKindLabel(channel.kind)} · ${protocolLabel(apiFormat)}`,
         models,
         defaultModel,
@@ -1322,15 +1330,14 @@ export function debugProtocolFromApiFormat(apiFormat: string): DebugProtocol | n
   return null;
 }
 
+export function subscriptionTransportLabel(provider: SubscriptionProvider) {
+  return tr(`supplier.apiInterfaces.subscriptionTransports.${provider}`);
+}
+
 export function subscriptionProviderLabel(provider: SubscriptionProvider) {
-  if (provider === "openai") return tr("labels.subscription.openai");
-  if (provider === "antigravity") return tr("labels.subscription.antigravity");
-  if (provider === "grok") return tr("labels.subscription.grok");
-  if (provider === "kiro") return tr("labels.subscription.kiro");
-  if (provider === "cursor") return tr("labels.subscription.cursor");
-  if (provider === "opencode") return tr("labels.subscription.opencode");
-  if (provider === "opendesign") return tr("labels.subscription.opendesign");
-  return tr("labels.subscription.claude");
+  const driver = SOURCE_DRIVERS.find((item) => item.subscriptionProvider === provider);
+  if (!driver) throw new Error(`Unknown subscription provider: ${provider}`);
+  return sourceDriverTitle(driver);
 }
 
 export function subscriptionWizardTitle(provider: SubscriptionProvider) {
@@ -2173,6 +2180,10 @@ export function channelV5FromRenderer(channel: ChannelConfig): ChannelConfigV5 {
       subscription: {
         platform: driver.subscriptionProvider!,
         claude_fast_enabled: channel.subscription.claude_fast_enabled ?? false,
+        ...(driver.subscriptionProvider === "antigravity" && channel.subscription.antigravity_agy
+          ? { antigravity_agy: true } : {}),
+        ...(driver.subscriptionProvider === "antigravity" && channel.subscription.agy_forward_system !== undefined
+          ? { agy_forward_system: channel.subscription.agy_forward_system } : {}),
         account_label: channel.subscription.account_label,
         max_concurrency: channel.max_concurrency,
         responses_ws_pool_enabled: channel.subscription.responses_ws_pool_enabled,

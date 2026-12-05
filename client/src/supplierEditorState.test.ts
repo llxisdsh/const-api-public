@@ -5,7 +5,6 @@ import {
   channelDetectionInputChanged,
   channelEditorSettingsChanged,
   channelRuntimeNeedsActivation,
-  finishSupplierDeletion,
   mergeEndpointDiscoveryConfig,
   reconcileDetectedDefaultModel,
   resolveDebugModelSelection,
@@ -235,17 +234,6 @@ describe("supplier editor state", () => {
   test("interpolates the deleted channel name in the success notice", () => {
     expect(supplierDeletedNotice("Office API", false)).toBe("Office API 已删除。");
     expect(supplierDeletedNotice("Office API", true)).toBe("Office API 已停止并删除。");
-  });
-
-  test("closes channel details after deletion instead of opening the next channel", () => {
-    expect(finishSupplierDeletion([{
-      id: "next-channel",
-      models: ["model-a"],
-    }])).toEqual({
-      closeDetail: true,
-      selectedChannelId: "next-channel",
-      models: ["model-a"],
-    });
   });
 
   test("keeps local readiness separate from platform registration", () => {

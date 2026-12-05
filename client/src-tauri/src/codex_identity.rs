@@ -10,20 +10,20 @@ pub(crate) use installation::installation_id;
 /// It changes together with the adapter; discovering a newer package version
 /// at runtime is not evidence that this binary implements its wire contract.
 /// The models endpoint also gates its catalog on this version's `client_version`.
-pub(crate) const BUNDLED_CODEX_CLIENT_VERSION: &str = "0.171.0";
+pub(crate) const BUNDLED_CODEX_CLIENT_VERSION: &str = "0.174.0";
 /// The subscription adapter presents one official interactive Codex client.
 /// The User-Agent prefix, `originator`, and `version` header must always name
 /// the same client family. This is a compatibility invariant, not evidence
 /// about upstream capacity or risk-control decisions.
 pub(crate) const CODEX_ORIGINATOR: &str = "Codex Desktop";
-// Published Windows Store package OpenAI.Codex 26.1117.3838.0, verified 2026-11-20
+// Published Windows Store package OpenAI.Codex 26.1123.13983.0, verified 2026-12-05
 // (Store signature, not a development package). owl-app.ini supplies AppVersion;
 // the packaged codex.exe embeds this Core version. Its `alpha` suffix does NOT
 // mean an unpublished Desktop build. Keep this pair independent of CLI releases
 // and never advance it from upstream main/prerelease tags alone.
 // Evidence and Core SHA256: docs/subscription-adapters.md.
-const DESKTOP_CORE_VERSION: &str = "0.171.0-alpha.13";
-const DESKTOP_APP_VERSION: &str = "26.1117.31558";
+const DESKTOP_CORE_VERSION: &str = "0.173.0-alpha.4.1";
+const DESKTOP_APP_VERSION: &str = "26.1123.101703";
 pub(crate) const LIVE_MODEL: &str = "gpt-live-1.1-codex";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -449,6 +449,25 @@ fn bounded_ascii_header<'a>(
     let value = headers.get(name)?;
     let text = value.to_str().ok()?.trim();
     (!text.is_empty() && text.len() <= max_len && text.is_ascii()).then_some(value)
+}
+
+/// Codex 0.174 can omit echoed tools and optional attribution from Responses.
+/// Usage totals still have to reach the supplier for settlement.
+pub(crate) fn copy_response_exclusions(inbound: &HeaderMap, outbound: &mut HeaderMap) {
+    const HEADER: &str = "x-codex-exclude";
+    let Some(raw) = inbound.get(HEADER).and_then(|value| value.to_str().ok()) else {
+        return;
+    };
+    let mut fields = raw.split(',').map(str::trim);
+    let tools = fields.clone().any(|field| field == "tools");
+    let attribution = fields.any(|field| field == "usage.attribution");
+    let value = match (tools, attribution) {
+        (true, true) => "tools,usage.attribution",
+        (true, false) => "tools",
+        (false, true) => "usage.attribution",
+        (false, false) => return,
+    };
+    outbound.insert(HEADER, HeaderValue::from_static(value));
 }
 
 fn sanitize_codex_turn_metadata_header(value: &HeaderValue) -> Option<HeaderValue> {

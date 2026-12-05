@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { applyLocalPriorities } from "../channelOrdering";
@@ -47,10 +47,9 @@ function Harness({ save = vi.fn().mockResolvedValue(true), disabled = false, ite
   useEffect(() => setChannels(items), [items]);
   return <ChannelPriorityTable channels={channels} allChannels={channels} disabled={disabled}
     selectedId="a" header={<span>Channels</span>} empty="Empty" name={(channel) => channel.name}
-    onOpen={onOpen} onSave={async (values) => {
-      const ok = await save(values);
-      if (ok) setChannels((current) => applyLocalPriorities(current, values));
-      return ok;
+    onOpen={onOpen} onSave={(values) => {
+      setChannels((current) => applyLocalPriorities(current, values));
+      void save(values);
     }}>
     {(channel, handle) => <><span>{channel.name}</span><span data-testid={`value-${channel.id}`}>{handle}</span></>}
   </ChannelPriorityTable>;
@@ -82,7 +81,7 @@ describe("inline channel priority drag", () => {
     expect(handle("Backup")).toHaveTextContent("3");
     expect(save).not.toHaveBeenCalled();
   });
-  test("highlights a whole target group, saves on drop, and can undo", async () => {
+  test("highlights the target group and commits quietly on drop", async () => {
     const save = vi.fn().mockResolvedValue(true);
     const { container } = render(<Harness save={save} />);
     begin("Backup", 250); move(130);
@@ -90,7 +89,7 @@ describe("inline channel priority drag", () => {
     expect(handle("Account A")).toHaveClass("priority-number-target");
     expect(handle("Account B")).not.toHaveClass("priority-number-target");
     expect(handle("Backup")).toHaveTextContent("1");
-    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    expect(screen.queryByRole("status")).toBeNull();
     expect(container.querySelector(".priority-drag-source")).not.toBeNull();
     expect(document.querySelector(".supplier-priority-drag-preview")).toHaveTextContent("Backup1");
     expect(document.querySelector(".supplier-priority-drag-preview .priority-number-target")).toHaveTextContent("1");
@@ -100,9 +99,8 @@ describe("inline channel priority drag", () => {
     expect(onOpen).not.toHaveBeenCalled();
     await waitFor(() => expect(screen.getByTestId("value-c")).toHaveTextContent("1"));
     expect(save).toHaveBeenCalledExactlyOnceWith({ c: 1 });
-    fireEvent.click(screen.getByRole("button", { name: "撤销" }));
-    await waitFor(() => expect(screen.getByTestId("value-c")).toHaveTextContent("3"));
-    expect(save).toHaveBeenLastCalledWith({ c: 3 });
+    expect(screen.queryByRole("button", { name: "撤销" })).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
   });
   test.each([[499, 130], [553, 130]])(
     "outside the number box at %s,%s inserts rather than merging", async (x, y) => {
@@ -340,28 +338,16 @@ describe("inline channel priority drag", () => {
     drop(130);
     expect(save).not.toHaveBeenCalled();
   });
-  test("undo expires when an affected priority is edited elsewhere", async () => {
-    const view = render(<Harness />);
-    begin("Backup", 250); move(130); drop(130);
-    expect(handle("Backup")).toHaveTextContent("1");
-    await screen.findByRole("button", { name: "撤销" });
-    view.rerender(<Harness items={initial.map((item) => item.id === "c" ? { ...item, local_priority: 9 } : item)} />);
-    expect(screen.getByTestId("value-c")).toHaveTextContent("9");
-    expect(screen.queryByRole("button", { name: "撤销" })).toBeNull();
-  });
-  test("failed saves keep the old priorities and pending saves block another move", async () => {
-    let finish!: (ok: boolean) => void;
-    const save = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve; }));
+  test("can drag again before the first write finishes", () => {
+    const save = vi.fn(() => new Promise<boolean>(() => {}));
     render(<Harness save={save} />);
     begin("Backup", 250); move(130); drop(130);
     expect(handle("Backup")).toHaveTextContent("1");
-    expect(handle("Account A")).toBeDisabled();
+    expect(handle("Account A")).toBeEnabled();
     begin("Account B", 190); move(278); drop(278);
-    expect(save).toHaveBeenCalledTimes(1);
-    await act(async () => finish(false));
-    expect(screen.getByTestId("value-c")).toHaveTextContent("3");
-    expect(screen.getByRole("status")).toHaveTextContent("未能保存");
-    expect(screen.queryByRole("button", { name: "撤销" })).toBeNull();
+    expect(save).toHaveBeenNthCalledWith(2, { b: 2 });
+    expect(handle("Account B")).toHaveTextContent("2");
+    expect(screen.queryByRole("status")).toBeNull();
   });
   test("clicking a priority does not open anything; disabled state prevents dragging", () => {
     const save = vi.fn().mockResolvedValue(true);

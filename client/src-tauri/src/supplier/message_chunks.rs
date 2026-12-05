@@ -77,15 +77,32 @@ impl SupplierMessageBuffer {
         self.into_json().context("invalid reassembled supplier message")
     }
 
-    fn into_json<T: serde::de::DeserializeOwned>(self) -> Result<T> {
+    fn into_json<T: serde::de::DeserializeOwned>(mut self) -> Result<T> {
+        match &mut self.storage {
+            tempfile::SpooledData::InMemory(cursor) => Ok(serde_json::from_slice(cursor.get_ref())?),
+            tempfile::SpooledData::OnDisk(file) => {
+                use std::io::Seek;
+                file.rewind()?;
+                Ok(serde_json::from_reader(std::io::BufReader::with_capacity(SUPPLIER_MESSAGE_CHUNK_BYTES, file))?)
+            }
+        }
+    }
+
+    fn read_usage_receipt(&mut self) -> Result<LargeUsageEnvelope> {
         use std::io::Seek;
-        match self.storage {
+        match &mut self.storage {
             tempfile::SpooledData::InMemory(cursor) => {
                 Ok(serde_json::from_slice(cursor.get_ref())?)
             }
-            tempfile::SpooledData::OnDisk(mut file) => {
+            tempfile::SpooledData::OnDisk(file) => {
                 file.rewind()?;
-                Ok(serde_json::from_reader(std::io::BufReader::with_capacity(SUPPLIER_MESSAGE_CHUNK_BYTES, file))?)
+                let source = std::io::BufReader::with_capacity(SUPPLIER_MESSAGE_CHUNK_BYTES, &mut *file);
+                let decoded = serde_json::from_reader(std::io::BufReader::new(http_usage::ReceiptReader::new(source)));
+                if decoded.is_err() {
+                    // A split SSE event may still append another data line.
+                    file.seek(std::io::SeekFrom::End(0))?;
+                }
+                Ok(decoded?)
             }
         }
     }

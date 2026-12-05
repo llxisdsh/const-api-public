@@ -169,11 +169,11 @@ pub(crate) fn resolve_model_protocol_target(
     upstream_model: &str,
     target: ChannelSurfaceTarget,
     explicitly_selected: bool,
-    tools: crate::protocol::openai_compatibility::ToolRequest,
+    tools: impl FnOnce() -> crate::protocol::openai_compatibility::ToolRequest,
 ) -> Result<ChannelSurfaceTarget> {
     if channel.source_driver() == crate::source_driver::SourceDriverId::OpenAiApi
         && target.protocol == crate::protocol::kind::ProtocolKind::OpenAiChat
-        && tools.requires_responses(upstream_model)
+        && tools().requires_responses(upstream_model)
     {
         // Also repair a Chat hint from an adjacent older server version. Both
         // endpoints belong to this channel; never change account/model or drop tools.
@@ -271,6 +271,11 @@ fn subscription_uses_local_token_count(channel: &ChannelConfig, route: &ApiRoute
     // Native subscription counters keep their own authentication and wire
     // contracts. Other counters use the same no-I/O estimate as API channels,
     // before retained subscription admission can reject the auxiliary request.
+    if channel.source_driver() == crate::source_driver::SourceDriverId::GeminiSubscription
+        && channel.subscription.antigravity_agy
+    {
+        return Ok(true);
+    }
     Ok(
         crate::source_driver::source_driver(channel.source_driver())?
             .subscription_contract()
@@ -332,6 +337,7 @@ pub(crate) async fn execute_channel_request(
     channel: &ChannelConfig,
     mut request: ChannelRequest,
 ) -> Result<ChannelExecution> {
+    let inbound_bytes = request.body.len();
     let route = resolve_api_route(
         request.method.as_str(),
         &request.path,
@@ -484,7 +490,7 @@ pub(crate) async fn execute_channel_request(
             &upstream_model,
             target,
             target_protocol_is_selected,
-            crate::protocol::openai_compatibility::ToolRequest::from_body(&request.body),
+            || crate::protocol::openai_compatibility::ToolRequest::from_body(&request.body),
         )?;
     }
     let inbound_stream_requested = request.stream_requested.unwrap_or_else(|| {
@@ -649,6 +655,11 @@ pub(crate) async fn execute_channel_request(
             | ApiOperation::BatchesDelete
             | ApiOperation::BatchesResults
             | ApiOperation::ContentProvenanceChecks
+            | ApiOperation::CachedContentsCreate
+            | ApiOperation::CachedContentsList
+            | ApiOperation::CachedContentsGet
+            | ApiOperation::CachedContentsUpdate
+            | ApiOperation::CachedContentsDelete
             | ApiOperation::InteractionsCreate
             | ApiOperation::InteractionsGet
             | ApiOperation::InteractionsDelete
@@ -679,12 +690,19 @@ pub(crate) async fn execute_channel_request(
             .map_err(|e| execution_error(ChannelExecutionErrorCode::ConversionFailed, e))?;
             ("/v1/images".into(), body, true, Vec::new())
         } else if resource_native_operation {
-            (
-                route.relative_path.clone(),
-                request.body.clone(),
-                true,
-                Vec::new(),
-            )
+            let body = match (route.operation, body_text) {
+                (ApiOperation::CachedContentsCreate, Some(body))
+                    if !upstream_model.trim().is_empty() =>
+                {
+                    let model = format!(
+                        "models/{}",
+                        upstream_model.trim().trim_start_matches("models/")
+                    );
+                    Bytes::from(rewrite_supplier_body_model(body, &model))
+                }
+                _ => request.body.clone(),
+            };
+            (route.relative_path.clone(), body, true, Vec::new())
         } else if inbound_protocol.is_some() {
             let body = body_text.ok_or_else(|| {
                 execution_error(
@@ -777,15 +795,11 @@ pub(crate) async fn execute_channel_request(
         }
     }
 
-    // Gemini's generated stream path supplies an SSE default. A native caller's
-    // explicit alt parameter owns the wire format; preserve its raw query once.
+    // A native Gemini caller owns the response format, including the REST default.
+    // The original query is forwarded separately. Converted streams need SSE upstream.
     if native_passthrough
         && target.protocol == crate::protocol::kind::ProtocolKind::GeminiNative
         && upstream_path.ends_with("?alt=sse")
-        && request.raw_query.split('&').any(|pair| {
-            let key = pair.split_once('=').map_or(pair, |(key, _)| key);
-            urlencoding::decode(key).is_ok_and(|key| key == "alt")
-        })
     {
         upstream_path.truncate(upstream_path.len() - "?alt=sse".len());
     }
@@ -928,8 +942,13 @@ pub(crate) async fn execute_channel_request(
 
     if !opaque && !openrouter_images {
         if let Ok(text) = std::str::from_utf8(&upstream_body) {
+            let media_model = matches!(
+                route.operation,
+                ApiOperation::VideosCreate | ApiOperation::AudioSpeech
+            )
+            .then_some(upstream_model.as_str());
             if let std::borrow::Cow::Owned(body) =
-                crate::openrouter::request_body(Some(channel), text)
+                crate::openrouter::request_body_for_model(Some(channel), text, media_model)
             {
                 upstream_body = Bytes::from(body);
             }
@@ -950,6 +969,20 @@ pub(crate) async fn execute_channel_request(
         });
     }
     let capacity_guard = enter_channel_capacity(channel, route.operation)?;
+    let call = crate::supplier::http_usage::Call::start(
+        channel,
+        &request.path,
+        requested_model.as_deref().unwrap_or(""),
+        &upstream_model,
+        &target_protocol,
+        Some(inbound_bytes),
+        Some(upstream_body.len()),
+        inbound_stream_requested,
+        native_passthrough
+            && !siliconflow_images
+            && !openrouter_images
+            && upstream_stream_requested == inbound_stream_requested,
+    );
     let use_opencode_free_transport =
         opencode_free_inference && target_host.as_deref() == Some("opencode.ai");
     let map_transport_error = |error: crate::upstream_transport::UpstreamTransportError| {
@@ -962,7 +995,7 @@ pub(crate) async fn execute_channel_request(
         };
         execution_error_with_source(code, error)
     };
-    let (mut response, copilot_generation) = if use_opencode_free_transport {
+    let (response, copilot_generation) = if use_opencode_free_transport {
         (
             Box::pin(crate::opencode_client::transport::send(
                 request.method,
@@ -972,7 +1005,7 @@ pub(crate) async fn execute_channel_request(
                 channel.v2.use_system_proxy,
             ))
             .await
-            .map_err(map_transport_error)?,
+            .map_err(map_transport_error),
             None,
         )
     } else {
@@ -981,13 +1014,17 @@ pub(crate) async fn execute_channel_request(
             .headers(headers)
             .body(upstream_body.clone());
         // Token-endpoint network/5xx failures are not invalid credentials.
-        let (request, copilot_generation) =
-            crate::copilot::prepare_request_with_generation(channel, request).await?;
-        let response = crate::upstream_transport::send_for_channel(request, channel)
-            .await
-            .map_err(map_transport_error)?;
-        (response, copilot_generation)
+        match crate::copilot::prepare_request_with_generation(channel, request).await {
+            Ok((request, generation)) => {
+                let response = crate::upstream_transport::send_for_channel(request, channel)
+                    .await
+                    .map_err(map_transport_error);
+                (response, generation)
+            }
+            Err(error) => (Err(error), None),
+        }
     };
+    let mut response = crate::supplier::http_usage::Call::response(call, response)?;
     strip_http_response_headers(response.headers_mut());
     if siliconflow_images || openrouter_images {
         response = Box::pin(normalize_image_response(response, channel.source_driver()))
@@ -1050,27 +1087,30 @@ async fn normalize_image_response(
         .extend(std::mem::take(response.extensions_mut()));
     let bytes = crate::media_request::bounded_response(response).await?;
     let body = if driver == crate::source_driver::SourceDriverId::Openrouter {
-        // This API can express the USD cost as virtual tokens. The ordinary
-        // Images meter counts successful data[] outputs when token usage is absent.
+        // Gateway tokens can be cost equivalents. Keep only the actual USD
+        // receipt; successful data[] outputs are counted separately.
         let raw = std::str::from_utf8(&bytes)?;
-        if crate::supplier::top_level_json_raw_token(&bytes, "usage").is_none() {
+        let Some(usage) = crate::supplier::top_level_json_raw_token(&bytes, "usage") else {
             return Ok(reply.map(|_| bytes).into());
+        };
+        let usage: serde_json::Value = serde_json::from_str(usage)?;
+        if let Some(cost) = openrouter_image_cost(&usage) {
+            crate::supplier::rewrite_top_level_json_field(
+                raw,
+                "usage",
+                &serde_json::json!({"cost": cost}).to_string(),
+                false,
+            )?
+        } else {
+            crate::supplier::remove_top_level_json_field(raw, "usage")?
         }
-        crate::supplier::remove_top_level_json_field(raw, "usage")?
     } else if let Ok(generation) = serde_json::from_slice::<Generation>(&bytes)
         && generation.data.is_none()
         && generation.error.is_none()
     {
         // Retain the provider's images, timings, seed and extension fields. The
         // standard data list contains only successful URL outputs and is metered once.
-        let data: Vec<_> = generation
-            .images
-            .iter()
-            .filter(|image| image["error"].is_null())
-            .filter_map(|image| image["url"].as_str())
-            .filter(|url| !url.trim().is_empty())
-            .map(|url| serde_json::json!({"url": url}))
-            .collect();
+        let data = siliconflow_image_outputs(&generation.images);
         let mut body = crate::supplier::rewrite_top_level_json_field(
             std::str::from_utf8(&bytes)?,
             "data",
@@ -1106,6 +1146,22 @@ async fn normalize_image_response(
     }
     headers.insert(reqwest::header::CONTENT_LENGTH, body.len().into());
     Ok(reply.map(|_| body).into())
+}
+
+pub(crate) fn openrouter_image_cost(usage: &serde_json::Value) -> Option<&serde_json::Number> {
+    usage["cost"].as_number().filter(|cost| {
+        cost.as_f64().is_some_and(|v| v >= 0.0) && usage.get("is_byok").is_none_or(|v| v == false)
+    })
+}
+
+pub(crate) fn siliconflow_image_outputs(images: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    images
+        .iter()
+        .filter(|image| image["error"].is_null())
+        .filter_map(|image| image["url"].as_str())
+        .filter(|url| !url.trim().is_empty())
+        .map(|url| serde_json::json!({"url": url}))
+        .collect()
 }
 
 pub(crate) fn openai_body_with_safety_identifier(body: &[u8], identifier: &str) -> Vec<u8> {
@@ -1217,6 +1273,10 @@ pub(crate) async fn execute_native_streaming_channel_request(
         })?;
 
     let content_length = headers.get(reqwest::header::CONTENT_LENGTH).cloned();
+    let byte_count = content_length
+        .as_ref()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
     strip_http_request_headers_for_channel(&mut headers, channel);
     if let Some(content_length) = content_length {
         headers.insert(reqwest::header::CONTENT_LENGTH, content_length);
@@ -1234,7 +1294,18 @@ pub(crate) async fn execute_native_streaming_channel_request(
 
     let capacity_guard = enter_channel_capacity(channel, route.operation)?;
     let request = client.request(method, url).headers(headers).body(body);
-    let mut response = crate::upstream_transport::send_for_channel(request, channel)
+    let call = crate::supplier::http_usage::Call::start(
+        channel,
+        path,
+        "",
+        "",
+        target.protocol.as_str(),
+        byte_count,
+        byte_count,
+        false,
+        true,
+    );
+    let result = crate::upstream_transport::send_for_channel(request, channel)
         .await
         .map_err(|error| {
             let code = if error.is_ambiguous() {
@@ -1245,7 +1316,8 @@ pub(crate) async fn execute_native_streaming_channel_request(
                 ChannelExecutionErrorCode::UpstreamRejected
             };
             execution_error_with_source(code, error)
-        })?;
+        });
+    let mut response = crate::supplier::http_usage::Call::response(call, result)?;
     strip_http_response_headers(response.headers_mut());
     Ok(capacity_guard.hold_response(response))
 }
@@ -2186,6 +2258,10 @@ mod tests {
                     HeaderValue::from_static("real-coding-agent/2.0"),
                 );
                 req.headers.insert(
+                    "editor-plugin-version",
+                    HeaderValue::from_static("caller-extension/1"),
+                );
+                req.headers.insert(
                     "authorization",
                     HeaderValue::from_static("Bearer downstream-secret"),
                 );
@@ -2227,6 +2303,17 @@ mod tests {
                     );
                     assert!(!format!("{:?}", captured.headers).contains("control-test"));
                 }
+                let forwards_editor = !matches!(
+                    driver,
+                    SourceDriverId::OpenDesignSubscription | SourceDriverId::MuseCode
+                );
+                assert_eq!(
+                    captured_header(&captured, "editor-plugin-version"),
+                    forwards_editor.then_some("caller-extension/1")
+                );
+                if driver == SourceDriverId::MuseCode {
+                    assert_eq!(captured_header(&captured, "x-vela-workspace-id"), None);
+                }
                 if protocol == "anthropic_messages"
                     && matches!(
                         driver,
@@ -2251,7 +2338,11 @@ mod tests {
                 }
                 assert_eq!(
                     captured_header(&captured, "user-agent"),
-                    Some("real-coding-agent/2.0")
+                    Some(match driver {
+                        SourceDriverId::OpenDesignSubscription => crate::opendesign::USER_AGENT,
+                        SourceDriverId::MuseCode => crate::muse_code_auth::USER_AGENT,
+                        _ => "real-coding-agent/2.0",
+                    })
                 );
                 assert_eq!(
                     captured_header(&captured, "anthropic-beta"),
@@ -2586,8 +2677,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gemini_interactions_preserve_native_lifecycle_method_path_query_and_body() {
+    async fn gemini_resources_and_native_stream_preserve_the_http_contract() {
+        let generation = br#"{"contents":[{"parts":[{"text":"hello"}]}]}"#.as_slice();
         let cases = [
+            (Method::POST, "/gemini/v1beta/cachedContents", "", br#"{"model":"models/upstream","ttl":"60s"}"#.as_slice(), "/v1beta/cachedContents"),
+            (Method::GET, "/gemini/v1beta/cachedContents", "pageSize=2", b"".as_slice(), "/v1beta/cachedContents?pageSize=2"),
+            (Method::GET, "/gemini/v1beta/cachedContents/owned", "", b"".as_slice(), "/v1beta/cachedContents/owned"),
+            (Method::PATCH, "/gemini/v1beta/cachedContents/owned", "updateMask=ttl", br#"{"ttl":"90s"}"#.as_slice(), "/v1beta/cachedContents/owned?updateMask=ttl"),
+            (Method::DELETE, "/gemini/v1beta/cachedContents/owned", "", b"".as_slice(), "/v1beta/cachedContents/owned"),
+            (Method::POST, "/gemini/v1beta/models/alias:streamGenerateContent", "", generation, "/v1beta/models/selected-target-model:streamGenerateContent"),
+            (Method::POST, "/gemini/v1beta/models/alias:streamGenerateContent", "alt=json", generation, "/v1beta/models/selected-target-model:streamGenerateContent?alt=json"),
+            (Method::POST, "/gemini/v1beta/models/alias:streamGenerateContent", "alt=sse", generation, "/v1beta/models/selected-target-model:streamGenerateContent?alt=sse"),
             (
                 Method::POST,
                 "/gemini/v1beta/interactions",
@@ -2637,15 +2737,22 @@ mod tests {
                 request(method.clone(), path, query, Bytes::copy_from_slice(body)),
             )
             .await
-            .expect("native Gemini Interactions request");
-            let captured = receiver.await.expect("captured Interactions request");
+            .expect("native Gemini request");
+            let captured = receiver.await.expect("captured native request");
             server.await.expect("capture server");
 
             assert!(execution.native_passthrough);
             assert!(!execution.opaque);
             assert_eq!(captured.method, method.as_str());
             assert_eq!(captured.target, expected_target);
-            assert_eq!(captured.body, body);
+            if path == "/gemini/v1beta/cachedContents" && method == Method::POST {
+                assert_eq!(
+                    captured.body,
+                    br#"{"model":"models/selected-target-model","ttl":"60s"}"#
+                );
+            } else {
+                assert_eq!(captured.body, body);
+            }
             assert_eq!(
                 captured_header(&captured, "x-goog-api-key"),
                 Some("gemini-api-key")
@@ -4109,10 +4216,7 @@ mod tests {
                 assert_eq!(wire["response_format"], "b64_json");
             }
             assert_eq!(response["data"][0]["b64_json"], "aQ==");
-            assert!(
-                response.get("usage").is_none(),
-                "cost-equivalent tokens must not be billed as real usage"
-            );
+            assert_eq!(response["usage"], serde_json::json!({"cost": 0.04}));
         }
     }
 
@@ -4486,6 +4590,92 @@ mod tests {
                 "/v1beta/models/selected-target-model:embedContent?trace=kept"
             );
             assert_eq!(captured.body, body);
+        }
+    }
+
+    #[test]
+    fn foreign_resource_references_are_blocked_before_a_cross_protocol_send() {
+        for (source, path, body) in [
+            (
+                "gemini_native",
+                "/gemini/v1beta/models/m:generateContent",
+                r#"{"cached_content":"cachedContents/private","contents":[{"role":"user","parts":[{"text":"go"}]}]}"#,
+            ),
+            (
+                "openai_responses",
+                "/v1/responses",
+                r#"{"model":"m","previous_response_id":"resp_private","input":"go"}"#,
+            ),
+        ] {
+            let error = crate::proxy::upstream_request_for_api_format_with_profiles_report(
+                "openai_chat",
+                path,
+                body,
+                "m",
+                &[],
+            )
+            .err()
+            .expect("resource context must survive");
+            let payload: serde_json::Value = serde_json::from_str(&error.to_string()).unwrap();
+            assert_eq!(payload["protocol"], source);
+            assert!(matches!(
+                payload["error_kind"].as_str(),
+                Some("capability_mismatch" | "conversation_state_incompatible")
+            ));
+        }
+    }
+
+    #[test]
+    fn gemini_carrier_preserves_native_options_and_nested_count_operation() {
+        use crate::protocol::continuation::{encode_carrier, stream_artifact, tool_call_entries};
+        use crate::protocol::ir::{ArtifactKind, ContentBlockKind};
+        use serde_json::json;
+        let artifact = stream_artifact(
+            ArtifactKind::GeminiThoughtSignature,
+            json!("native-signature"),
+            ContentBlockKind::ToolCall,
+            Some("gemini-test"),
+        );
+        let carrier = encode_carrier(tool_call_entries("c1", &[artifact])).unwrap();
+        let generation = json!({"model":"models/gemini-test","contents":[
+            {"role":"user","parts":[{"text":"run"}]},
+            {"role":"model","parts":[{"functionCall":{"name":"run","id":"c1","args":{}},"thoughtSignature":carrier}]},
+            {"role":"user","parts":[{"functionResponse":{"name":"run","id":"c1","response":{"ok":true}}}]}
+        ], "generationConfig":{"futureOption":42}, "tools":[{"retrieval":{"future":true}}],
+        "toolConfig":{"retrievalConfig":{"languageCode":"en"}}, "cachedContent":"cachedContents/owned"});
+        for (action, nested) in [
+            ("generateContent", None),
+            ("countTokens", None),
+            ("countTokens", Some("generateContentRequest")),
+            ("countTokens", Some("generate_content_request")),
+        ] {
+            let input = nested.map_or_else(
+                || generation.clone(),
+                |key| json!({(key):generation,"extension":7}),
+            );
+            let path = format!("/gemini/v1beta/models/gemini-test:{action}");
+            let result = crate::proxy::upstream_request_for_api_format_with_profiles_report(
+                "gemini_native",
+                &path,
+                &input.to_string(),
+                "gemini-test",
+                &[],
+            )
+            .unwrap();
+            assert!(result.path.ends_with(action));
+            let body: serde_json::Value = serde_json::from_str(&result.body).unwrap();
+            let actual = nested.map_or(&body, |key| &body[key]);
+            if nested.is_some() {
+                assert_eq!(body["extension"], 7);
+                assert_eq!(actual["model"], "models/gemini-test");
+            }
+            for key in ["generationConfig", "tools", "toolConfig", "cachedContent"] {
+                assert_eq!(actual[key], generation[key]);
+            }
+            assert_eq!(
+                actual.pointer("/contents/1/parts/0/thoughtSignature"),
+                Some(&json!("native-signature"))
+            );
         }
     }
 

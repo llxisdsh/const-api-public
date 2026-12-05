@@ -75,7 +75,7 @@ export type LanShareSelfStatus = LanShareUsageSnapshot & {
   output_weight: number;
 };
 
-export type CustomBrandIcon = "abacus" | "codebuddy" | "commandcode" | "groq" | "kilo" | "kiro" | "anythingllm" | "azure" | "bedrock" | "claude" | "claude-science" | "cline" | "codex" | "copilot" | "deepseek-harness" | "gemini" | "goose" | "grok" | "hermes" | "kimi" | "mimocode" | "minimax-code" | "mistral-vibe" | "omniroute" | "open-design" | "open-interpreter" | "openclaw" | "opencode" | "openscience" | "octop" | "pi" | "qoder" | "qwen" | "raven" | "reasonix" | "toonflow" | "trae" | "trae-work" | "vibe-trading" | "vscode" | "workbuddy" | "zcode";
+export type CustomBrandIcon = "abacus" | "antigravity" | "codebuddy" | "commandcode" | "groq" | "kilo" | "kiro" | "anythingllm" | "azure" | "bedrock" | "claude" | "claude-science" | "cline" | "codex" | "copilot" | "deepseek-harness" | "gemini" | "goose" | "grok" | "grok-build" | "hermes" | "kimi" | "mimocode" | "minimax-code" | "mistral-vibe" | "omniroute" | "open-design" | "open-interpreter" | "openclaw" | "opencode" | "openscience" | "octop" | "pi" | "qoder" | "qwen" | "raven" | "reasonix" | "toonflow" | "trae" | "trae-work" | "vibe-trading" | "vscode" | "workbuddy" | "zcode";
 
 export type CopyField =
   | "base-url"
@@ -102,6 +102,8 @@ export type CopyField =
   | `guide-prompt-${"discover" | "generate" | "edit" | "video" | "speech" | "music"}`
   | "guide-models";
 
+export type DevRequestRoute = "auto" | "platform_only" | "local_only";
+
 export type ClientConfig = {
   config_version: number;
   client_id?: string;
@@ -125,6 +127,7 @@ export type ClientConfig = {
   registry_public_keys: string[];
   registry_version: number;
   development_endpoint: string;
+  development_request_route?: DevRequestRoute;
   allow_model_equivalence: boolean;
   protect_outgoing_secrets: boolean;
   configure_image_skill: boolean;
@@ -191,6 +194,8 @@ export type ChannelConfig = Omit<ChannelConfigV5, "subscription"> & {
 
 export type SubscriptionAdapterConfig = {
   claude_fast_enabled: boolean;
+  antigravity_agy?: boolean;
+  agy_forward_system?: boolean;
   platform: string;
   account_label: string;
   credential_ref: string;
@@ -839,6 +844,7 @@ export type ModelCompatibilityPolicyState = {
   source?: string;
   customized?: boolean;
   platformSyncAvailable?: boolean;
+  localModelReadinessPending?: boolean;
   baseReleaseId?: string;
   revision?: number;
   templateChanged?: boolean;

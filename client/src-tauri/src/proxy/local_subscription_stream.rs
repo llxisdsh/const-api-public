@@ -13,7 +13,7 @@ struct LocalOpenAiSubscriptionStreamState {
     upstream_content_type: String,
     inbound_protocol: String,
     model: String,
-    terminal_raw: String,
+    terminal_raw: SubscriptionOutputCapture,
     converted_raw: SubscriptionOutputCapture,
     improvement_faults: Vec<ImprovementFault>,
     continuation: CodexHttpContinuationCollector,
@@ -24,6 +24,7 @@ struct LocalOpenAiSubscriptionStreamState {
     upstream_bytes: usize,
     converted_chunks: u64,
     converted_bytes: usize,
+    output: crate::protocol::stream::DeliveredStreamOutput,
     upstream_usage: Option<SupplierUpstreamUsageAccumulator>,
     timing_sse_decoder: Option<crate::protocol::stream::SseDecoder>,
     first_sse_event_ms: Option<u64>,
@@ -42,6 +43,7 @@ struct LocalOpenAiSubscriptionStreamState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LocalOpenAiStreamFinalization {
     UpstreamFinished,
+    UpstreamReadFailed,
     DownstreamDropped,
 }
 
@@ -49,6 +51,7 @@ impl LocalOpenAiStreamFinalization {
     fn as_str(self) -> &'static str {
         match self {
             Self::UpstreamFinished => "upstream_finished",
+            Self::UpstreamReadFailed => "upstream_read_failed",
             Self::DownstreamDropped => "downstream_dropped",
         }
     }
@@ -104,20 +107,12 @@ impl LocalOpenAiSubscriptionStreamState {
         }
         self.audit_finalized = true;
 
-        let terminal_seen = self.terminal_seen();
-        let terminal_error = subscription_sse_terminal_error_payload(&self.terminal_raw);
+        let (upstream_usage, terminal_error, receipt_terminal) = self.upstream_usage.take()
+            .map(SupplierUpstreamUsageAccumulator::finish_subscription).unwrap_or_default();
+        let terminal_seen = receipt_terminal || self.terminal_seen();
         let downstream_cancelled = finalization == LocalOpenAiStreamFinalization::DownstreamDropped
             && !terminal_seen
             && terminal_error.is_none();
-        let diagnostic_error = self.stream_error_kind.map(str::to_string).or_else(|| {
-            terminal_error.as_ref().map(|payload| {
-                payload
-                    .get("error_kind")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("upstream_error")
-                    .to_string()
-            })
-        });
         self.improvement_faults
             .extend(improvement_faults_from_stream_notices(
                 self.converter.take_notices(),
@@ -133,10 +128,20 @@ impl LocalOpenAiSubscriptionStreamState {
                     "downstream_cancelled",
                     "local client closed the response stream before an upstream terminal event",
                 )
+            } else if finalization == LocalOpenAiStreamFinalization::UpstreamReadFailed {
+                let mut failure = subscription_error_response(502, "upstream_stream_read_failed", "upstream response body was interrupted");
+                failure.insert("error_kind".into(), "upstream_stream_read_failed".into());
+                failure
             } else {
                 http_response_payload(self.status, "text/event-stream", String::new())
             }
         });
+        if finalization != LocalOpenAiStreamFinalization::UpstreamFinished {
+            // The local HTTP response has already been returned before its body is polled.
+            payload.insert("upstream_response_received".into(), true.into());
+            payload.insert("response_started".into(), true.into());
+            payload.insert("usable_output_produced".into(), self.output.produced.into());
+        }
         if downstream_cancelled {
             payload.insert(
                 "error_kind".to_string(),
@@ -169,19 +174,19 @@ impl LocalOpenAiSubscriptionStreamState {
         );
         payload.insert(
             "response_wire_bytes".to_string(),
-            serde_json::json!(self.terminal_raw.len()),
+            serde_json::json!(self.upstream_bytes),
         );
         payload.insert(
             "upstream_response_bytes".to_string(),
-            serde_json::json!(self.terminal_raw.len()),
+            serde_json::json!(self.upstream_bytes),
         );
         payload.insert(
             "response_body_bytes".to_string(),
-            serde_json::json!(self.converted_raw.len()),
+            serde_json::json!(self.converted_bytes),
         );
         payload.insert(
             "returned_response_bytes".to_string(),
-            serde_json::json!(self.converted_raw.len()),
+            serde_json::json!(self.converted_bytes),
         );
         payload.insert(
             "upstream_chunk_count".to_string(),
@@ -199,16 +204,6 @@ impl LocalOpenAiSubscriptionStreamState {
             "routing_latency_ms".to_string(),
             serde_json::json!(self.first_meaningful_event_ms.or(self.first_sse_event_ms)),
         );
-        let (input_tokens, output_tokens) = extract_usage_tokens(&self.terminal_raw);
-        payload.insert("input_tokens".to_string(), serde_json::json!(input_tokens));
-        payload.insert(
-            "output_tokens".to_string(),
-            serde_json::json!(output_tokens),
-        );
-        let upstream_usage = self
-            .upstream_usage
-            .take()
-            .and_then(SupplierUpstreamUsageAccumulator::finish);
         attach_upstream_usage(&mut payload, upstream_usage.as_ref());
         attach_improvement_faults(&mut payload, &self.improvement_faults);
 
@@ -222,7 +217,7 @@ impl LocalOpenAiSubscriptionStreamState {
             &self.upstream_body,
             self.status,
             &self.upstream_content_type,
-            &self.terminal_raw,
+            self.terminal_raw.as_str(),
             "text/event-stream",
             self.converted_raw.as_str(),
             None,
@@ -256,8 +251,8 @@ impl LocalOpenAiSubscriptionStreamState {
             terminal_seen,
             downstream_cancelled
         );
-        let error_kind = diagnostic_error
-            .as_deref()
+        let error_kind = payload.get("error_kind").and_then(serde_json::Value::as_str)
+            .or(self.stream_error_kind)
             .unwrap_or(if downstream_cancelled {
                 "downstream_cancelled"
             } else if !terminal_seen {
@@ -394,33 +389,27 @@ async fn forward_openai_subscription_local_stream_response_with_cache_identity(
     let inbound_protocol = conversion.inbound_protocol;
     let target_protocol = conversion.target_protocol;
     debug_assert_eq!(target_protocol, "openai_responses");
-    let upstream_body = json_body_with_stream(&upstream_body, true)?;
-    let prepared = prepare_codex_subscription_endpoint_request(
-        config,
-        &upstream_body,
-        false,
-        &model,
-        cache_identity,
-        Some(request_headers),
-    )?;
-    improvement_faults.extend(prepared.faults);
-    let upstream_body = prepared.body;
-    let (token, credential, _) = ensure_openai_subscription_access_token(client, &channel).await?;
+    let endpoint_body = json_body_with_stream(&upstream_body, true)?;
     let upstream_url = upstream_override
         .map(str::to_string)
         .unwrap_or_else(codex_responses_url);
-    let resp = send_openai_subscription_response_request(
+    let attempt = send_openai_subscription_endpoint(
         client,
+        config,
         &channel,
         &upstream_url,
-        token,
-        credential,
-        upstream_body.clone(),
-        OPENAI_OAUTH_TOKEN_URL,
+        &endpoint_body,
+        false,
+        &inbound_protocol,
+        &model,
         "openai",
+        cache_identity,
         Some(request_headers),
     )
     .await?;
+    improvement_faults.extend(attempt.faults);
+    let upstream_body = attempt.request_body;
+    let resp = attempt.response;
     let status = resp.status().as_u16();
     let content_type = response_content_type(&resp);
     let upstream_http_version = resp.version();
@@ -487,9 +476,10 @@ async fn forward_openai_subscription_local_stream_response_with_cache_identity(
         upstream_body,
         status,
         upstream_content_type: content_type,
+        output: crate::protocol::stream::DeliveredStreamOutput::new(&inbound_protocol),
         inbound_protocol,
         model,
-        terminal_raw: String::new(),
+        terminal_raw: SubscriptionOutputCapture::new(raw_debug_logs_enabled()),
         converted_raw: SubscriptionOutputCapture::new(raw_debug_logs_enabled()),
         improvement_faults,
         continuation,
@@ -570,6 +560,8 @@ async fn forward_openai_subscription_local_stream_response_with_cache_identity(
                 Ok(chunk) => chunk,
                 Err(err) => {
                     state.stream_error_kind = Some("upstream_stream_read_failed");
+                    state.finished = true;
+                    state.finalize_audit(LocalOpenAiStreamFinalization::UpstreamReadFailed);
                     return Some((Err(err), state));
                 }
             };
@@ -693,6 +685,7 @@ async fn forward_openai_subscription_local_stream_response_with_cache_identity(
                 );
             }
             state.last_client_emit_at = Some(std::time::Instant::now());
+            state.output.observe(&converted);
             return Some((Ok(converted), state));
         }
         let converter_finish_started_at = std::time::Instant::now();
@@ -943,7 +936,7 @@ async fn forward_non_openai_subscription_local_stream_response_with_cache_identi
         .recv()
         .await
         .ok_or_else(|| anyhow!("subscription stream ended before response start"))?;
-    if first.kind == "local_payload" {
+    if matches!(first.kind.as_str(), "local_payload" | "error") {
         return subscription_payload_as_local_stream_response(config, path, body, first.payload);
     }
     if first.kind == "local_error" {
@@ -993,6 +986,15 @@ async fn forward_non_openai_subscription_local_stream_response_with_cache_identi
                     }
                 }
                 "stream_end" => return None,
+                "error" => {
+                    // Provider and conversion errors already have a protocol error event.
+                    // A body read failure has no such event: propagate the interruption.
+                    if message.payload.get("error_kind").and_then(serde_json::Value::as_str) == Some("upstream_stream_read_failed") {
+                        let error = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "upstream response body was interrupted");
+                        return Some((Err(error), (inbound, true)));
+                    }
+                    return None;
+                }
                 "local_error" => {
                     let message = message
                         .payload

@@ -156,6 +156,7 @@ fn subscription_channel_from_managed_credential(
     let path_text = path.to_string_lossy().to_string();
     let mut subscription = default_subscription_adapter_config();
     subscription.platform = provider.to_string();
+    subscription.antigravity_agy = provider == "antigravity";
     subscription.account_label = candidate.email.clone();
     subscription.credential_ref = path_text.clone();
     let name = subscription_channel_name(provider).to_string();
@@ -535,7 +536,7 @@ pub(crate) async fn exchange_subscription_oauth_code_to_channel(
 
 // Resolve once before the first auth request and persist that exact choice on
 // the prepared channel, so validation/refresh/inference cannot change egress.
-fn subscription_import_proxy(provider: &str, selected: Option<bool>) -> Result<bool> {
+pub(crate) fn subscription_import_proxy(provider: &str, selected: Option<bool>) -> Result<bool> {
     let driver = crate::source_driver::source_driver_manifest()?
         .drivers.iter()
         .find(|driver| driver.subscription_provider.as_deref() == Some(provider))
@@ -1201,6 +1202,7 @@ pub(crate) fn normalize_antigravity_credential_value(
                     | "expiresAt"
                     | "expires_at"
                     | "expiry_date"
+                    | "expiry"
                     | "expired"
                     | "expires_in"
                     | "tokenType"
@@ -1215,6 +1217,12 @@ pub(crate) fn normalize_antigravity_credential_value(
     }
 
     let mut normalized = serde_json::Value::Object(normalized_object);
+    if let Some(email) = json_string(value, &["id_token_email"]) {
+        normalized.as_object_mut()?.entry("email").or_insert(email.into());
+    }
+    if let Some(expiry) = json_string(token, &["expiry"]) {
+        normalized.as_object_mut()?.entry("expires_at").or_insert(expiry.into());
+    }
     normalized["type"] = serde_json::Value::String("antigravity".to_string());
     normalized["provider"] = serde_json::Value::String("antigravity".to_string());
     normalized["oauth_type"] = serde_json::Value::String("antigravity".to_string());
@@ -1441,7 +1449,7 @@ pub(crate) fn subscription_provider_label(provider: &str) -> &'static str {
         "antigravity" => "Antigravity Account Subscription",
         "grok" => "Grok Account Subscription",
         "kiro" => "Kiro Account Subscription",
-        "cursor" => "Cursor Account Subscription",
+        "cursor" => "Grok Build Account Subscription",
         "opencode" => "OpenCode Console Subscription",
         "opendesign" => "OpenDesign Account Subscription",
         _ => "Account Authorization",
@@ -1455,7 +1463,7 @@ pub(crate) fn subscription_channel_name(provider: &str) -> &'static str {
         "antigravity" => "Antigravity Account Subscription",
         "grok" => "Grok Account Subscription",
         "kiro" => "Kiro Account Subscription",
-        "cursor" => "Cursor Account Subscription",
+        "cursor" => "Grok Build Account Subscription",
         "opencode" => "OpenCode Console Subscription",
         "opendesign" => "OpenDesign Account Subscription",
         _ => "Account Subscription",

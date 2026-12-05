@@ -3,21 +3,21 @@
     "name": "CONST API"
   },
   "cursor": {
-    "login": "登录 Cursor",
+    "login": "登录 Grok Build",
     "starting": "正在生成登录链接…",
-    "hint": "使用 Cursor 账号登录。授权不调用模型、不购买套餐；可用模型和用量以账号订阅为准。",
+    "hint": "使用 Grok Build（原 Cursor）账号登录。登录页可能显示 Cursor，授权后可查看账号可用的模型。",
     "code": "登录确认码：",
-    "openLogin": "打开 Cursor 登录页",
+    "openLogin": "打开登录页",
     "waiting": "请在浏览器确认授权，完成后会自动返回这里。",
     "retrying": "暂时无法连接或请求受限，正在等待重试；可随时取消。",
     "success": "已授权，点击保存导入账号。模型测试会消耗上游额度。",
     "errors": {
-      "network": "连接 Cursor 失败，请检查网络后重试。",
-      "invalid_response": "Cursor 返回了无法识别的授权信息，未导入凭据。",
-      "denied": "Cursor 授权被拒绝，可重新发起。",
+      "network": "连接 Grok Build 失败，请检查网络后重试。",
+      "invalid_response": "Grok Build 返回了无法识别的授权信息。",
+      "denied": "Grok Build 授权被拒绝，可重新发起。",
       "expired": "登录链接已过期，请重新登录。",
       "slow_down": "登录尝试过多，请等待几分钟再试。",
-      "upstream_error": "Cursor 授权失败，请稍后重试。"
+      "upstream_error": "Grok Build 授权失败，请稍后重试。"
     }
   },
   "copilot": {
@@ -174,22 +174,23 @@
     "action": "可用模型",
     "directory": {
       "filter": "筛选模型用途",
-      "modalities": "模型输入与输出",
       "search": "搜索模型 ID",
       "all": "全部用途",
-      "generate": "生图",
+      "generate": "文生图",
       "edit": "改图",
-      "video": "视频生成",
+      "video": "生成或处理视频",
       "speech": "文字配音",
       "local": "本机渠道",
       "platform": "平台渠道",
       "listed": "已列出",
-      "imageInput": "支持图片输入",
-      "imageOutput": "支持图片输出",
-      "videoOutput": "支持视频输出",
-      "audioOutput": "支持音频输出",
-      "operations": "可调用的接口",
-      "music": "音乐生成",
+      "declaredOutputs": "目录声明的输出类型",
+      "output": {
+        "image": "图片",
+        "video": "视频",
+        "audio": "音频"
+      },
+      "noMediaTask": "当前渠道未列出可用的媒体生成操作。",
+      "music": "生成音乐",
       "error": "读取模型目录失败。请检查本地接入是否运行，再点刷新。"
     },
     "supplierAction": "价格参考",
@@ -209,7 +210,7 @@
     "viewAria": "模型与价格视图",
     "searchAria": "搜索模型或供应渠道",
     "searchPlaceholder": "搜索模型或供应渠道",
-    "catalogHint": "可按用途筛选。价格和倍率为平台模型参考值，展开可看计费明细。",
+    "catalogHint": "按用途筛选模型，展开可查看输出类型和计费明细。价格和倍率为平台参考值。",
     "indicativePriceHint": "根据当前优先使用的可用渠道、服务表现和报价估算；同一优先级内更倾向低价。仅在查看页面时检查更新，不是固定报价。",
     "modelSortHint": "点击依次切换：平台默认排序 → 名称升序 → 名称降序。默认排序沿用工具模型列表的优先级，但不隐藏价格条目。",
     "offersHint": "查看各渠道的可用模型、报价倍率和价格优势；展开可查看每个模型的报价状态与参考倍率。",
@@ -256,8 +257,8 @@
     "showMore": "再显示 {{count}} 项",
     "noMatches": "没有找到匹配结果",
     "noOffers": "当前没有参与平台报价的供应渠道",
-    "expandModel": "展开 {{model}} 的计费明细",
-    "collapseModel": "收起 {{model}} 的计费明细",
+    "expandModel": "展开 {{model}} 的详情",
+    "collapseModel": "收起 {{model}} 的详情",
     "expandChannel": "展开 {{channel}} 的供应报价",
     "collapseChannel": "收起 {{channel}} 的供应报价",
     "offerSupplier": "供应渠道",
@@ -321,9 +322,15 @@
       "tool_video_input_tokens": "工具视频输入",
       "tool_document_input_tokens": "工具文档输入",
       "input_characters": "输入字符",
+      "input_han_weighted_characters": "输入字符（汉字按两个计）",
+      "input_utf8_bytes": "输入文本字节",
       "output_characters": "输出字符",
       "image_input_unit": "图像输入",
       "image_output_unit": "图像输出",
+      "image_input_pixels": "输入图像像素",
+      "image_output_pixels": "输出图像像素",
+      "image_receipt_usd": "图像上游实收费用",
+      "video_pixel_seconds": "视频像素 × 时长",
       "audio_input_second": "音频输入",
       "audio_output_second": "音频输出",
       "video_input_second": "视频输入",
@@ -334,14 +341,20 @@
       "per_1m_tokens": "每百万 Token",
       "per_1k_queries": "每千次请求",
       "per_request": "每次请求",
+      "per_track": "每首",
       "per_minute": "每分钟",
       "per_second": "每秒",
       "per_image": "每张图像",
+      "per_usd": "每美元上游费用",
       "per_page": "每页",
       "per_1m_token_hours": "每百万 Token·小时",
-      "per_1m_characters": "每百万字符"
+      "per_1m_characters": "每百万字符",
+      "per_1m_bytes": "每百万 UTF-8 字节",
+      "per_1m_pixels": "每百万像素",
+      "per_1m_pixel_seconds": "每百万像素每秒"
     },
     "qualifiers": {
+      "completed_music_track": "完成的音乐作品",
       "5m": "5 分钟",
       "1h": "1 小时"
     },
@@ -517,6 +530,11 @@
     "allowLan": "允许局域网访问",
     "allowLanHint": "开启后，同一局域网内的其他设备可使用本机 IP、当前端口和 API Key 连接。",
     "preferLocal": "优先使用本机供应",
+    "devRequestRoute": "测试请求路径（Dev）",
+    "devRouteAuto": "跟随常规设置",
+    "devRoutePlatform": "仅平台",
+    "devRouteLocal": "仅本机",
+    "devRouteHint": "指定路径后，新请求只使用该来源。测试已有长连接的工具时，请重新连接。",
     "preferLocalHint": "登录后开启此项，会先使用本机模型渠道；本机没有可用渠道时，再使用模型市场。未登录或平台不可用时，无论是否开启，都只使用本机模型渠道。",
     "dataRedaction": "数据脱敏",
     "dataRedactionHint": "发送到上游前，替换文本中可识别的访问密钥、PEM 私钥和明确标注的联系邮箱。附件不参与检查。",
@@ -588,10 +606,16 @@
       "mainAria": "选择 Claude Code 主模型",
       "roles": "角色模型",
       "unavailableModel": "{{model}}（当前不可用）",
+      "mappingTitle": "模型映射",
+      "noMapping": "不映射",
+      "desktopMainAria": "选择 Claude Desktop 主模型",
+      "mappingHint": "重新配置后，主模型排在 Desktop 菜单首位。各角色可以和主模型选同一型号，选「不映射」则保留原入口。",
       "roleAria": "选择 {{role}} 模型",
       "loading": "正在读取当前可用模型…",
+      "unconfirmed": "暂时无法确认完整的模型列表，已保留当前选择。",
+      "repairMapping": "当前版本无法读取已保存的模型映射。选择要使用的型号后点「重新配置」，留空可清除旧映射。",
       "empty": "当前未发现可用模型。",
-      "compatibilityHint": "指定模型不可用时，将按使用页的“兼容模型替代”设置处理。"
+      "settingsHint": "重新配置后，从终端直接启动 Claude Code 也会读取这些设置。角色选「不指定」时沿用原设置。"
     },
     "guide": {
       "rootTitle": "运行入口",
@@ -769,6 +793,7 @@
       "checkedAt": "检查时间",
       "testModel": "测试模型",
       "attempts": "请求 {{count}} 次",
+      "attemptsUnrecorded": "请求次数未记录",
       "testCurrentModel": "测试",
       "testPrompt": "测试内容",
       "testing": "测试中…",
@@ -803,10 +828,7 @@
     "localPriority": "优先级",
     "priority": {
       "dragChannel": "{{channel}} 的优先级 {{priority}}，拖动调整",
-      "keyboardHint": "上下键预览优先级，Enter 保存，Esc 取消",
-      "dragSaved": "优先级已保存",
-      "dragFailed": "未能保存，已保留原优先级",
-      "undo": "撤销"
+      "keyboardHint": "上下键预览优先级，Enter 保存，Esc 取消"
     },
     "switch": "开关",
     "model": "模型",
@@ -836,7 +858,7 @@
     "latencyHint": "最近一次成功模型测试的完整响应耗时，包含生成时间；不是网络延迟。",
     "latencyMeasuredAt": "测试时间：{{time}}",
     "latencyUnmeasuredHint": "尚无成功模型测试记录；完成渠道测试后显示耗时。",
-    "activeRequests": "活跃请求",
+    "activeRequests": "活跃",
     "protocolLatency": "协议 / 测试耗时",
     "safety": "安全",
     "quota": "额度",
@@ -850,7 +872,22 @@
     "lanSharing": "局域网共享",
     "lanSharingHint": "接入局域网内其他设备共享的模型。仅供当前设备使用，不能上线到模型市场。",
     "oauthLocalHint": "授权文件只保存到本机。完成后会自动创建供应渠道。",
+    "agySetup": {
+      "requirement": "此渠道通过本机 Antigravity CLI（agy 1.5.19 或更高版本）登录、读取模型与额度，并发送模型请求。",
+      "checking": "正在检查本机 agy 的版本和 ACP 登录支持…",
+      "ready": "已检测到 agy {{version}}，支持 ACP 登录。",
+      "recheck": "重新检查 agy",
+      "manualCheck": "请在终端运行 agy --version 和 agy acp --help。重启更新后的 CONST API 即可在这里自动检查。",
+      "installGuide": "官方 CLI 安装指南",
+      "browserFallback": "未能自动打开浏览器。请复制上方授权链接，在浏览器中打开，并将 Google 授权码粘贴回此处。",
+      "jsonHint": "粘贴此 Antigravity 账号的凭证 JSON。导入后仍需本机 agy 读取模型和执行请求。"
+    },
     "oauthSteps": {
+      "agyCreateHint": "点击“生成授权链接”，由本机 agy 启动 Google 登录。",
+      "agyBrowserHint": "在 Google 授权页登录此渠道使用的账号，复制页面给出的授权码。",
+      "agyCode": "Google 授权码",
+      "agyImportTitle": "粘贴授权码并导入",
+      "agyImportHint": "粘贴授权码，让本机 agy 完成登录。",
       "createTitle": "生成授权链接",
       "createHint": "按当前订阅入口生成一次性授权链接。",
       "browserTitle": "浏览器登录授权",
@@ -877,6 +914,9 @@
     "defaultModel": "测试模型",
     "modelCount": "模型数",
     "modelPool": {
+      "workspaceMedia": "OpenDesign 工作区媒体目录",
+      "workspaceMediaHint": "以下型号来自当前 Cloud API 密钥所属的工作区。通过 CONST 可调用的型号和用途见「使用 → 可用模型」。",
+      "workspaceMediaEmpty": "此工作区当前未列出媒体型号。",
       "localTitle": "模型列表",
       "supplyModels": "供应模型",
       "countLabel": "上架 / 总模型",
@@ -904,7 +944,6 @@
     "refreshChannel": "刷新渠道信息",
     "localChannelReady": "渠道已启用，可在本机使用。",
     "shareToMarket": "共享到模型市场",
-    "shareWhenEnabled": "启用后共享到模型市场",
     "stopMarketSharing": "停止共享",
     "sharingRequested": "已开启市场共享，上架状态以平台确认为准。",
     "sharingStopped": "已停止市场共享，本机仍可使用。",
@@ -943,13 +982,13 @@
       "subscriptionTransports": {
         "openai": "Codex Responses · SSE / WebSocket",
         "claude": "Anthropic Messages · HTTP / SSE",
-        "antigravity": "Antigravity generateContent · HTTP / SSE",
+        "antigravity": "Antigravity CLI（agy）· ACP",
         "grok": "Grok Responses · HTTP / SSE",
         "kiro": "Kiro GenerateAssistantResponse · AWS EventStream",
-        "cursor": "Cursor AgentService · Connect / HTTP2"
+        "cursor": "Grok Build AgentService · Connect / HTTP2"
       }
     },
-    "defaultModelHint": "建议选择价格较低的模型并保存，用于日常测试。完整检查按模型分组进行，供应范围以上方模型列表为准。",
+    "defaultModelHint": "单独测试使用这里选定的型号。完整检查按组优先选择报价较低的型号，无报价时优先选择兼容列表的低档型号，同档从后往前选。",
     "bedrockModelHint": "推荐使用 bedrock-mantle 的 OpenAI-compatible 模型名；能力以上线检测结果为准。",
     "priceRatioHintDetailed": "适用于本渠道所有供应模型，各模型按各自的平台参考价计算。0 表示免费，0.1 表示参考价的 10%，1 为参考价，最高 {{max}} 倍。同一渠道优先级内，报价越低越容易成交。",
     "testRunning": "测试中",
@@ -1014,6 +1053,11 @@
       "rpmConfigured": "仅在上游确有每分钟额度时限制；0 表示不额外限制。",
       "subscriptionPlatform": "订阅平台",
       "claudeFast": "允许 Claude Fast",
+      "subscriptionConnection": "订阅接入方式",
+      "antigravityAgy": "通过本机 agy 接入",
+      "antigravityAgyHint": "此渠道通过本机 Antigravity CLI 接入。agy 始终保留自己的系统提示词。",
+      "agyForwardSystem": "向 agy 传递调用方的系统提示词",
+      "agyForwardSystemHint": "默认关闭。开启并保存后，从下一次请求起，调用方提供的系统提示词会作为文本放在对话开头，并计入模型上下文。",
       "claudeFastHint": "默认关闭，Fast 请求按普通速度执行。开启后仅在调用方请求时尝试 Fast；会消耗 Claude 额外用量额度，不包含在订阅额度内。不会自动开启上游额外付费，最终按上游实际档位计价。",
       "legacyGemini": "旧 Gemini Code Assist",
       "credentialReference": "凭证文件",
@@ -1180,6 +1224,7 @@
     },
     "overview": {
       "aria": "账户概览",
+      "identityPending": "账户信息待同步",
       "loading": "正在加载账户概览",
       "unavailable": "账户概览暂不可用",
       "emptyBalance": "暂无账户余额",
@@ -1791,14 +1836,6 @@
       "catalogSequence": "目录序号：{{sequence}}"
     },
     "subscription": {
-      "openai": "OpenAI 账号订阅",
-      "antigravity": "Antigravity 账号订阅",
-      "claude": "Claude 账号订阅",
-      "grok": "Grok 账号订阅",
-      "kiro": "Kiro 账号订阅",
-      "cursor": "Cursor 账号订阅",
-      "opendesign": "OpenDesign 账号订阅",
-      "opencode": "OpenCode Console 订阅",
       "connect": "连接 {{provider}}"
     },
     "capability": {
@@ -1940,6 +1977,14 @@
     }
   },
   "callLogs": {
+    "channelSelection": {
+      "higherPrice": "原渠道暂时不可用，本次使用报价较高的渠道",
+      "marketRedraw": "已有更低报价可选，按当前市场报价和可用性重新选路",
+      "temporary": "原渠道暂时不可用，改用其他渠道",
+      "sharedCache": "改用同一缓存域内的渠道",
+      "unavailable": "原渠道已不符合请求条件，重新选路",
+      "lowerPrice": "改用报价更低的渠道"
+    },
     "detailsCompactedHint": "此记录的详细诊断已到期清理，调用结果、Token、缓存和金额记录仍保留。",
     "retainedSummaryHint": "统计包含已保留的累计数据，不只计算下方记录；早期缺失的历史未计入。",
     "recentRecordsHint": "这里只显示最近获取的调用记录，不代表全部历史。",
@@ -1947,6 +1992,8 @@
     "usageTitle": "我的使用日志",
     "usageSubtitle": "仅记录近期平台调用与路由结果，不包含本机模型渠道调用。",
     "supplyTitle": "我的渠道日志",
+    "records": "调用记录",
+    "otherDeviceChannel": "其他设备的渠道",
     "supplySubtitle": "本机模型渠道实际执行上游请求的最近调用",
     "autoRefresh": "自动刷新",
     "autoRefreshFailed": "自动刷新失败",
@@ -1966,7 +2013,8 @@
       "tokens": "Token",
       "cacheRead": "缓存读取",
       "cacheRate": "缓存率",
-      "cacheRateHint": "上游回报的缓存读取 Token ÷ 可缓存输入 Token；不使用路由模拟值"
+      "cacheRateHint": "上游回报的缓存读取 Token ÷ 可缓存输入 Token；不使用路由模拟值",
+      "localCacheRateHint": "按输入 Token 加权。仅统计上游同时报告缓存读取量和输入量的请求。横线表示缺少可计算的读数。"
     },
     "fields": {
       "time": "时间",
@@ -1976,6 +2024,7 @@
       "inboundProtocol": "入站协议",
       "upstreamProtocol": "上游协议",
       "requestModel": "请求模型",
+      "channelId": "渠道 ID",
       "upstreamModel": "上游模型",
       "price": "选中倍率 / 最低倍率",
       "priceReason": "价格选择原因",
@@ -1996,9 +2045,13 @@
       "reasoningUnavailable": "上游未提供",
       "cacheReadTokens": "缓存读取 Token",
       "cacheWriteTokens": "缓存写入 Token",
+      "agySession": "agy 会话",
+      "agySessionNew": "新建",
+      "agySessionResumed": "续接，已复用 {{turns}} 条历史消息",
       "cacheRate": "缓存率",
       "duration": "耗时",
       "priceRatio": "成交倍率",
+      "channelSelection": "渠道选择",
       "baseAmount": "基准费用",
       "charge": "费用",
       "earnings": "分润",
@@ -2048,7 +2101,7 @@
       "description": "Anthropic 的 Claude 桌面应用以自然对话为入口，通过扩展连接本地文件、应用与工具；它更像一位能读长文、写材料、做分析并理解你电脑上下文的通用工作伙伴。"
     },
     "claude-science": {
-      "description": "Anthropic 的 Claude Science 是面向科研的公测工作台，可连接科学数据库和计算环境，运行专业分析，并留下便于复核的证据链；适合重视方法、来源和可重复性的研究工作。"
+      "description": "Anthropic 的 Claude Science 是面向科研的公测工作台，可连接科学数据库和计算环境，运行专业分析，并留下便于复核的证据链。使用前需登录 Claude 账号。"
     },
     "gemini": {
       "description": "Google 的 Gemini CLI 是开源终端代理，能理解代码库、编写功能、排查错误，并在同一段对话中完成构建与部署；如果你已经习惯 Google 的模型生态，它是很自然的命令行入口。"
@@ -2406,7 +2459,7 @@
       "claude": "Claude 官方额度",
       "grok": "Grok 官方额度",
       "kiro": "Kiro 积分额度",
-      "cursor": "Cursor 官方额度",
+      "cursor": "Grok Build 官方额度",
       "gemini": "Gemini 官方额度",
       "official": "官方额度",
       "upstream": "上游额度"
@@ -2536,6 +2589,7 @@
     "progress": {
       "creatingLink": "正在创建授权链接",
       "exchanging": "正在交换授权回调",
+      "agyExchanging": "正在通过 agy 验证 Google 授权码",
       "rechecking": "正在重新检查订阅",
       "validating": "正在验证订阅渠道",
       "savingAndValidating": "正在保存并验证订阅"
@@ -2544,12 +2598,10 @@
     "manualCallbackRequired": "本机回调端口不可用。完成授权后，即使浏览器提示无法访问，也请复制地址栏中的完整链接，粘贴到下方继续。",
     "createLinkFirst": "请先创建授权链接。",
     "pasteCallback": "请粘贴授权回调地址。",
+    "agyPasteCode": "请粘贴 Google 授权页显示的授权码。",
     "clipboardReadFallback": "无法读取剪贴板，请继续手动粘贴。",
     "clipboardEmptyFallback": "剪贴板中没有回调地址，请继续手动粘贴。",
     "pasteTokenJson": "请粘贴 Token JSON。",
-    "timeout": "订阅验证超时。",
-    "timeoutCallbackHint": "验证耗时较长，渠道已保留为停用状态；可在渠道详情中重试。",
-    "timeoutJsonHint": "验证耗时较长，渠道已保留为停用状态；可在渠道详情中重试。",
     "incomplete": "订阅导入未完成：{{error}}",
     "openedExisting": "已打开匹配的现有渠道。",
     "emptyActivatedCatalog": "订阅未返回可用模型。",
@@ -2558,7 +2610,7 @@
     "validationFailedTitle": "{{channel}} 无法启用",
     "validationFailedRetained": "渠道已停用保存，可稍后重试验证：{{error}}",
     "saveFailed": "保存订阅渠道失败：{{error}}",
-    "retainedDisabled": "订阅渠道已保留为停用状态：{{error}}"
+    "savedForRetry": "订阅渠道已保存，可重试验证。{{error}}"
   },
   "debugConsole": {
     "title": "调试台",
@@ -2742,11 +2794,11 @@
     },
     "grok_subscription": {
       "title": "Grok 账号订阅",
-      "description": "连接个人 Grok / SuperGrok 账号，使用账号订阅额度"
+      "description": "通过 Grok CLI 接入。统一订阅下，同一席位与 Grok Build 共享第一方模型周额度。"
     },
     "cursor_subscription": {
-      "title": "Cursor 账号订阅",
-      "description": "登录 Cursor，使用账号的模型与订阅额度；支持外部工具调用"
+      "title": "Grok Build 账号订阅（原 Cursor）",
+      "description": "接入编程模型。统一订阅下，同一席位与 Grok 共享第一方模型周额度，第三方模型另行计费。"
     },
     "kiro_subscription": {
       "title": "Kiro 账号订阅",
@@ -2985,6 +3037,7 @@
       "tool_model_injection_busy": "工具配置正在进行，请完成后再保存并同步。",
       "tool_model_injection_incomplete": "同步后检查发现配置仍不完整，请检查工具设置后重试。",
       "tool_model_recommendations_invalid": "推荐模型规则无效或版本不受支持，原配置未改动。请更新客户端或检查后台规则后重试。",
+      "tool_model_recommendations_unavailable": "暂时无法读取后台推荐规则，请确认平台连接后重试。",
       "unauthorized": "认证失败，请重新登录。",
       "forbidden": "没有执行此操作的权限。",
       "not_found": "未找到请求的资源。",

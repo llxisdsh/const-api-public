@@ -1,5 +1,4 @@
-/// Count all returned UTF-8 bytes without retaining an entire second SSE body.
-/// The upstream body is separate: it is still needed for errors and accounting.
+/// Count UTF-8 bytes and retain the body only for explicit raw-exchange debugging.
 pub(crate) struct SubscriptionOutputCapture {
     bytes: usize,
     raw: Option<String>,
@@ -36,6 +35,14 @@ pub(crate) fn append_subscription_audit(
     response_payload: &serde_json::Map<String, serde_json::Value>,
     elapsed: Duration,
 ) -> Result<()> {
+    if response_payload.get("failure_stage").and_then(serde_json::Value::as_str) == Some("local_admission") {
+        // A probe can exhaust its budget after sending history. Retain that usage
+        // without treating a local limit as a failure of the provider.
+        if response_payload.get("upstream_attempted").and_then(serde_json::Value::as_bool) == Some(true) {
+            let _ = append_subscription_usage(config, path, request_body, response_payload, elapsed);
+        }
+        return Ok(());
+    }
     let _ = append_subscription_usage(config, path, request_body, response_payload, elapsed);
     let _ = subscription_safety_record_result_for_path(
         config,
@@ -122,6 +129,7 @@ fn insert_subscription_exchange_metrics(
         inbound_body,
         upstream_body,
         upstream_raw_body,
+        upstream_raw_body.len(),
         returned_body.len(),
     );
 }
@@ -131,6 +139,7 @@ fn insert_subscription_exchange_metrics_with_returned_bytes(
     inbound_body: &str,
     upstream_body: &str,
     upstream_raw_body: &str,
+    upstream_bytes: usize,
     returned_body_bytes: usize,
 ) {
     let upstream_model = requested_model_from_body_or_path(upstream_body, "");
@@ -155,11 +164,11 @@ fn insert_subscription_exchange_metrics_with_returned_bytes(
     );
     payload.insert(
         "response_wire_bytes".to_string(),
-        serde_json::json!(upstream_raw_body.as_bytes().len()),
+        serde_json::json!(upstream_bytes),
     );
     payload.insert(
         "upstream_response_bytes".to_string(),
-        serde_json::json!(upstream_raw_body.as_bytes().len()),
+        serde_json::json!(upstream_bytes),
     );
     payload.insert(
         "response_body_bytes".to_string(),
@@ -169,6 +178,10 @@ fn insert_subscription_exchange_metrics_with_returned_bytes(
         "returned_response_bytes".to_string(),
         serde_json::json!(returned_body_bytes),
     );
+    // A locally classified execution failure carries a synthesized HTTP status.
+    if payload.contains_key(EXECUTION_EVIDENCE_FIELD) {
+        return;
+    }
     let status = payload
         .get("status")
         .and_then(serde_json::Value::as_u64)
@@ -251,6 +264,21 @@ fn subscription_payload_i64(
     })
 }
 
+fn subscription_audit_body_tokens(body: &str) -> (UsageTokenCounts, bool) {
+    // Buffered bridges can return estimates to the caller. Inspect only the
+    // usage object, never a marker echoed in model output. Streaming bridges
+    // carry their measured counters separately and leave the audit body empty.
+    if body.contains("\"const_api_usage_source\"")
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(body)
+        && ["/usage/const_api_usage_source", "/usageMetadata/const_api_usage_source"]
+            .iter()
+            .any(|path| value.pointer(path).and_then(|v| v.as_str()) == Some("estimated"))
+    {
+        return (extract_usage_token_counts_from_value(&value), true);
+    }
+    (extract_usage_token_counts(body), false)
+}
+
 pub(crate) fn append_subscription_usage(
     config: &SupplierConfig,
     path: &str,
@@ -268,8 +296,21 @@ pub(crate) fn append_subscription_usage(
         .get("error_kind")
         .and_then(|value| value.as_str())
         .unwrap_or("");
-    let error = subscription_upstream_error_summary(status, response_body, error_kind);
-    let (body_input_tokens, body_output_tokens) = extract_usage_tokens(response_body);
+    let mut error = subscription_upstream_error_summary(status, response_body, error_kind);
+    // Google can attach a specific ErrorInfo reason to the same generic 429 message.
+    if status == 429
+        && let Some(reason) = response_payload
+            .get("failure_observation_v1")
+            .and_then(|failure| failure.get("reason"))
+            .and_then(serde_json::Value::as_str)
+        && !reason.is_empty()
+        && reason.len() <= 63
+        && reason.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && !error.contains(reason)
+    {
+        error = format!("[{reason}] {error}").chars().take(512).collect();
+    }
+    let (body_counts, body_estimated) = subscription_audit_body_tokens(response_body);
     // Streaming executors can keep the wire body out of the audit envelope and
     // attach the provider-reported counts directly. Prefer those exact values;
     // body parsing remains the compatibility fallback for buffered responses.
@@ -278,55 +319,37 @@ pub(crate) fn append_subscription_usage(
         .and_then(|value| serde_json::from_value::<SupplierUpstreamUsage>(value.clone()).ok());
     let usage_i64 =
         |value: Option<u64>| value.map(|value| i64::try_from(value).unwrap_or(i64::MAX));
-    let input_tokens = upstream_usage
+    let reported_input = upstream_usage
         .as_ref()
         .and_then(|usage| usage_i64(usage.input_tokens))
-        .or_else(|| subscription_payload_i64(response_payload, "input_tokens"))
-        .unwrap_or(body_input_tokens);
-    let output_tokens = upstream_usage
+        .or_else(|| subscription_payload_i64(response_payload, "input_tokens"));
+    let reported_output = upstream_usage
         .as_ref()
         .and_then(|usage| usage_i64(usage.output_tokens))
-        .or_else(|| subscription_payload_i64(response_payload, "output_tokens"))
-        .unwrap_or(body_output_tokens);
-    let cache_read_tokens = upstream_usage
+        .or_else(|| subscription_payload_i64(response_payload, "output_tokens"));
+    let has_body_counts = body_counts.input_tokens.is_some() || body_counts.output_tokens.is_some();
+    let provider_usage_observed = upstream_usage
         .as_ref()
-        .and_then(|usage| usage_i64(usage.cache_read_tokens));
-    let cache_write_tokens = upstream_usage
-        .as_ref()
-        .and_then(|usage| usage_i64(usage.cache_write_tokens));
-    let cache_write_5m_tokens = upstream_usage
-        .as_ref()
-        .and_then(|usage| usage_i64(usage.cache_write_5m_tokens));
-    let cache_write_1h_tokens = upstream_usage
-        .as_ref()
-        .and_then(|usage| usage_i64(usage.cache_write_1h_tokens));
-    let cache_write_tokens_for_base =
-        cache_write_tokens.or_else(|| match (cache_write_5m_tokens, cache_write_1h_tokens) {
-            (Some(five_minutes), Some(one_hour)) => Some(five_minutes.saturating_add(one_hour)),
-            (Some(value), None) | (None, Some(value)) => Some(value),
-            (None, None) => None,
-        });
-    let input_tokens_include_cache_read = upstream_usage
-        .as_ref()
-        .is_some_and(|usage| usage.input_tokens_include_cache_read);
-    let input_tokens_include_cache_write = upstream_usage
-        .as_ref()
-        .is_some_and(|usage| usage.input_tokens_include_cache_write);
-    let provider_usage_observed = upstream_usage.is_some() || input_tokens > 0 || output_tokens > 0;
-    let cache_base_input_tokens =
-        ((200..300).contains(&status) && provider_usage_observed).then(|| {
-            input_tokens
-                .saturating_add(if input_tokens_include_cache_read {
-                    0
-                } else {
-                    cache_read_tokens.unwrap_or(0)
-                })
-                .saturating_add(if input_tokens_include_cache_write {
-                    0
-                } else {
-                    cache_write_tokens_for_base.unwrap_or(0)
-                })
-        });
+        .is_some_and(SupplierUpstreamUsage::has_usage_counters)
+        || reported_input.is_some()
+        || reported_output.is_some()
+        || (!body_estimated && has_body_counts);
+    // Keep a partially measured record measured. Filling its missing fields
+    // with estimates would dilute the cache rate or mislabel output as reported.
+    let fallback = if body_estimated && provider_usage_observed {
+        UsageTokenCounts::default()
+    } else {
+        body_counts
+    };
+    let input_tokens = reported_input.or_else(|| usage_i64(fallback.input_tokens));
+    let output_tokens = reported_output.or_else(|| usage_i64(fallback.output_tokens));
+    let usage_source = if provider_usage_observed {
+        "upstream"
+    } else if body_estimated && has_body_counts {
+        "estimated"
+    } else {
+        "unavailable"
+    };
     let response_shape = response_shape_summary(response_body);
     let content_type = wire.header_utf8("content-type")?.unwrap_or("");
     let stream = response_payload
@@ -418,9 +441,81 @@ pub(crate) fn append_subscription_usage(
         "sse_last_event_type": response_shape.sse_last_event_type,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
-        "usage_source": if provider_usage_observed { "upstream" } else { "unavailable" },
+        "usage_source": usage_source,
         "error_kind": error_kind,
     });
+    set_record_cache_usage(&mut record, upstream_usage.as_ref(), reported_input, (200..300).contains(&status) && provider_usage_observed);
+    record["first_sse_event_ms"] = serde_json::json!(first_sse_event_ms);
+    record["first_meaningful_event_ms"] = serde_json::json!(first_meaningful_event_ms);
+    record["routing_latency_ms"] = serde_json::json!(routing_latency_ms);
+    record["upstream_transport"] = serde_json::json!(response_payload
+        .get("upstream_transport")
+        .and_then(serde_json::Value::as_str)
+        .filter(|transport| matches!(*transport, "http" | "websocket" | "agy_acp")));
+    if record["upstream_transport"] == "agy_acp"
+        && let Some(turns) = response_payload.get("agy_reused_turns").and_then(serde_json::Value::as_u64)
+    {
+        record["agy_reused_turns"] = turns.into();
+    }
+    record["upstream_http_headers_ms"] = serde_json::json!(
+        subscription_payload_i64(response_payload, "upstream_http_headers_ms"));
+    record["upstream_ws_sent_ms"] = serde_json::json!(
+        subscription_payload_i64(response_payload, "upstream_ws_sent_ms"));
+    record["error"] = serde_json::Value::String(error);
+    if status >= 400 {
+        let evidence = response_payload.get(EXECUTION_EVIDENCE_FIELD);
+        for field in ["upstream_response_received", "response_started", "usable_output_produced"] {
+            if let Some(value) = evidence.and_then(|e| e.get(field)).or_else(|| response_payload.get(field)).and_then(serde_json::Value::as_bool) {
+                record[field] = value.into();
+            }
+        }
+        for field in ["failure_stage", "transport_cause", "error_code"] {
+            if let Some(value) = response_payload.get(field).and_then(serde_json::Value::as_str) {
+                record[field] = value.into();
+            }
+        }
+    }
+    append_subscription_usage_record(&record)?;
+    Ok(())
+}
+
+fn set_record_cache_usage(
+    record: &mut serde_json::Value,
+    upstream_usage: Option<&SupplierUpstreamUsage>,
+    reported_input: Option<i64>,
+    successful_measurement: bool,
+) {
+    let usage_i64 = |value: Option<u64>| value.map(|value| i64::try_from(value).unwrap_or(i64::MAX));
+    let cache_read_tokens = upstream_usage
+        .and_then(|usage| usage_i64(usage.cache_read_tokens));
+    let cache_write_tokens = upstream_usage
+        .and_then(|usage| usage_i64(usage.cache_write_tokens));
+    let cache_write_5m_tokens = upstream_usage
+        .and_then(|usage| usage_i64(usage.cache_write_5m_tokens));
+    let cache_write_1h_tokens = upstream_usage
+        .and_then(|usage| usage_i64(usage.cache_write_1h_tokens));
+    let cache_write_tokens_for_base =
+        cache_write_tokens.or_else(|| match (cache_write_5m_tokens, cache_write_1h_tokens) {
+            (Some(five_minutes), Some(one_hour)) => Some(five_minutes.saturating_add(one_hour)),
+            (Some(value), None) | (None, Some(value)) => Some(value),
+            (None, None) => None,
+        });
+    let input_tokens_include_cache_read = upstream_usage
+        .is_some_and(|usage| usage.input_tokens_include_cache_read);
+    let input_tokens_include_cache_write = upstream_usage
+        .is_some_and(|usage| usage.input_tokens_include_cache_write);
+    // The public body may count only cached tokens or use a different input
+    // convention after conversion. Pair reads with the supplier's own input.
+    let cache_base_input_tokens = reported_input.zip(cache_read_tokens)
+        .filter(|_| successful_measurement)
+        .map(|(input, read)| {
+            input.saturating_add(if input_tokens_include_cache_read { 0 } else { read })
+                .saturating_add(if input_tokens_include_cache_write {
+                    0
+                } else {
+                    cache_write_tokens_for_base.unwrap_or(0)
+                })
+        });
     record["cache_read_tokens"] = serde_json::json!(cache_read_tokens);
     record["cache_write_tokens"] = serde_json::json!(cache_write_tokens);
     record["cache_write_5m_tokens"] = serde_json::json!(cache_write_5m_tokens);
@@ -430,31 +525,15 @@ pub(crate) fn append_subscription_usage(
     record["input_tokens_include_cache_write"] =
         serde_json::json!(input_tokens_include_cache_write);
     record["usage_meters"] =
-        serde_json::json!(upstream_usage.as_ref().map(|usage| &usage.usage_meters));
+        serde_json::json!(upstream_usage.map(|usage| &usage.usage_meters));
     record["cache_write_30m_tokens"] = serde_json::json!(
         upstream_usage
-            .as_ref()
             .and_then(|usage| usage.cache_write_30m_tokens)
     );
     record["cache_write_12h_tokens"] = serde_json::json!(
         upstream_usage
-            .as_ref()
             .and_then(|usage| usage.cache_write_12h_tokens)
     );
-    record["first_sse_event_ms"] = serde_json::json!(first_sse_event_ms);
-    record["first_meaningful_event_ms"] = serde_json::json!(first_meaningful_event_ms);
-    record["routing_latency_ms"] = serde_json::json!(routing_latency_ms);
-    record["upstream_transport"] = serde_json::json!(response_payload
-        .get("upstream_transport")
-        .and_then(serde_json::Value::as_str)
-        .filter(|transport| matches!(*transport, "http" | "websocket")));
-    record["upstream_http_headers_ms"] = serde_json::json!(
-        subscription_payload_i64(response_payload, "upstream_http_headers_ms"));
-    record["upstream_ws_sent_ms"] = serde_json::json!(
-        subscription_payload_i64(response_payload, "upstream_ws_sent_ms"));
-    record["error"] = serde_json::Value::String(error);
-    append_subscription_usage_record(&record)?;
-    Ok(())
 }
 
 pub(crate) fn subscription_upstream_error_summary(
@@ -618,6 +697,24 @@ fn updated_subscription_usage_stat(
         })
     });
     if let Some(obj) = entry.as_object_mut() {
+        // Older buckets used all cache reads in the rate. Preserve their saved
+        // baseline and count only paired measurements for newly arriving calls.
+        let previous_rate_reads = obj.get("cache_rate_read_tokens")
+            .and_then(|value| value.as_i64())
+            .unwrap_or_else(|| {
+                if obj.get("cache_base_input_tokens").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
+                    obj.get("cache_read_tokens").and_then(|v| v.as_i64()).unwrap_or(0)
+                } else {
+                    0
+                }
+            });
+        let measured_reads = if record["cache_base_input_tokens"].as_i64().unwrap_or(0) > 0 {
+            record["cache_read_tokens"].as_i64().unwrap_or(0)
+        } else {
+            0
+        };
+        let rate_reads = previous_rate_reads.saturating_add(measured_reads);
+        obj.insert("cache_rate_read_tokens".into(), serde_json::json!(rate_reads));
         increment_json_i64(obj, "requests", 1);
         if record
             .get("ok")
@@ -660,10 +757,6 @@ fn updated_subscription_usage_stat(
                     .unwrap_or(0),
             );
         }
-        let cache_read_tokens = obj
-            .get("cache_read_tokens")
-            .and_then(|value| value.as_i64())
-            .unwrap_or(0);
         let cache_base_input_tokens = obj
             .get("cache_base_input_tokens")
             .and_then(|value| value.as_i64())
@@ -671,7 +764,7 @@ fn updated_subscription_usage_stat(
         obj.insert(
             "cache_hit_rate".to_string(),
             serde_json::json!(if cache_base_input_tokens > 0 {
-                cache_read_tokens as f64 / cache_base_input_tokens as f64
+                rate_reads as f64 / cache_base_input_tokens as f64
             } else {
                 0.0
             }),
@@ -830,6 +923,19 @@ pub(crate) fn is_local_subscription_block(
         .get("error_kind")
         .and_then(|value| value.as_str())
         .unwrap_or("");
+    // A rejection by our auth gate is not a second 403 from the provider.
+    if matches!(error_kind, "auth_error" | "auth_revoked" | "risk_challenge")
+        && response_payload.get(EXECUTION_EVIDENCE_FIELD)
+            .is_some_and(|e| e["stage"] == "local_admission" && e["upstream_attempted"] == false)
+    {
+        return true;
+    }
+    if matches!(error_kind, "capability_mismatch" | "conversation_state_incompatible")
+        && failure_payload_skips_attempt_budget(response_payload)
+    {
+        // This supplier never ran the model. Do not debit its daily budget or cool it down.
+        return true;
+    }
     if !matches!(
         error_kind,
         "quota_exhausted" | "quota_reserved" | "rate_limited"
@@ -848,6 +954,21 @@ const OFFICIAL_QUOTA_SIGNAL_MAX_AGE_SECONDS: i64 = 15 * 60;
 #[cfg(test)]
 mod subscription_error_summary_tests {
     use super::*;
+
+    #[test]
+    fn subscription_usage_rate_pairs_read_and_input_across_partial_and_legacy_records() {
+        let legacy = serde_json::json!({"cache_base_input_tokens": 100, "cache_read_tokens": 40});
+        let mut bucket = Some(legacy);
+        for (read, base) in [(Some(30), None), (None, None), (Some(0), Some(100)), (Some(60), Some(100))] {
+            let record = serde_json::json!({"ok": true, "cache_read_tokens": read, "cache_base_input_tokens": base});
+            bucket = Some(updated_subscription_usage_stat(&record, bucket).2);
+        }
+        let stat = bucket.unwrap();
+        assert_eq!(stat["cache_read_tokens"], 130);
+        assert_eq!(stat["cache_rate_read_tokens"], 100);
+        assert_eq!(stat["cache_base_input_tokens"], 300);
+        assert_eq!(stat["cache_hit_rate"], 100.0 / 300.0);
+    }
 
     #[test]
     fn streaming_output_counts_bytes_without_retaining_the_response() {
@@ -886,6 +1007,7 @@ mod subscription_error_summary_tests {
             inbound,
             upstream,
             raw,
+            raw.len(),
             returned.len(),
         );
         assert_eq!(

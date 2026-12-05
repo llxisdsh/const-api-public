@@ -11,7 +11,10 @@ pub(crate) async fn bounded_response(response: reqwest::Response) -> Result<Vec<
     read_response_with_limit(response, crate::MODEL_MESSAGE_MAX_BYTES).await
 }
 
-async fn read_response_with_limit(response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
+pub(crate) async fn read_response_with_limit(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>> {
     ensure!(
         response.content_length().is_none_or(|n| n <= limit as u64),
         "response exceeds the gateway message limit"

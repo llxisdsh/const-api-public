@@ -211,13 +211,13 @@ fn open_codex_http_continuation_db(path: &std::path::Path) -> Result<rusqlite::C
 }
 
 fn prune_codex_http_continuation_db(
-    connection: &rusqlite::Connection,
+    transaction: &rusqlite::Transaction<'_>,
     now: i64,
 ) -> Result<()> {
+    let pinned = codex_websocket_pinned_keys();
     let ttl_seconds = i64::try_from(CODEX_HTTP_CONTINUATION_CACHE_TTL.as_secs())
         .unwrap_or(i64::MAX);
-    let pinned = codex_websocket_pinned_keys();
-    let mut expired = connection.prepare(
+    let mut expired = transaction.prepare(
         "DELETE FROM codex_http_continuations WHERE touched_at_unix < ?1 RETURNING cache_key",
     )?;
     let keys = expired.query_map(rusqlite::params![now.saturating_sub(ttl_seconds)], |row| row.get::<_, String>(0))?
@@ -229,7 +229,7 @@ fn prune_codex_http_continuation_db(
         }
     }
 
-    let mut statement = connection.prepare(
+    let mut statement = transaction.prepare(
         "SELECT cache_key, bytes FROM codex_http_continuations
          ORDER BY touched_at_unix DESC, cache_key ASC",
     )?;
@@ -257,7 +257,7 @@ fn prune_codex_http_continuation_db(
     drop(statement);
     for key in remove {
         log::debug!("[const-api][protocol] continuation_evicted store=disk reason=capacity cache_key={} pinned={}", key, pinned.contains(&key));
-        connection.execute(
+        transaction.execute(
             "DELETE FROM codex_http_continuations WHERE cache_key = ?1",
             rusqlite::params![key],
         )?;
@@ -269,64 +269,67 @@ fn load_codex_http_continuation_from_path(
     path: &std::path::Path,
     key: &str,
     now: i64,
-) -> Result<Option<CodexHttpContinuationState>> {
+) -> Result<Option<(CodexHttpContinuationState, usize)>> {
     let connection = open_codex_http_continuation_db(path)?;
+    let oldest = now.saturating_sub(CODEX_HTTP_CONTINUATION_CACHE_TTL.as_secs() as i64);
+    let limit = CODEX_HTTP_CONTINUATION_CACHE_MAX_ENTRY_BYTES as i64;
+    // SQLite can check a BLOB's length from its record header before loading its contents.
     let mut statement = connection.prepare(
-        "SELECT touched_at_unix, bytes, history_json
+        "SELECT touched_at_unix, bytes,
+                CASE WHEN touched_at_unix >= ?2 AND bytes BETWEEN 0 AND ?3
+                     AND length(history_json) <= ?3 THEN history_json END
          FROM codex_http_continuations WHERE cache_key = ?1",
     )?;
-    let mut rows = statement.query(rusqlite::params![key])?;
+    let mut rows = statement.query(rusqlite::params![key, oldest, limit])?;
     let Some(row) = rows.next()? else {
         log::info!("[const-api][protocol] continuation_lookup_missed store=disk reason=absent cache_key={key}");
         return Ok(None);
     };
     let touched_at_unix = row.get::<_, i64>(0)?;
-    let bytes = usize::try_from(row.get::<_, i64>(1)?).unwrap_or(usize::MAX);
-    let history_json = row.get::<_, Vec<u8>>(2)?;
-    drop(rows);
-    drop(statement);
-    let ttl_seconds = i64::try_from(CODEX_HTTP_CONTINUATION_CACHE_TTL.as_secs())
-        .unwrap_or(i64::MAX);
-    if now.saturating_sub(touched_at_unix) > ttl_seconds
-        || bytes > CODEX_HTTP_CONTINUATION_CACHE_MAX_ENTRY_BYTES
-        || history_json.len() > CODEX_HTTP_CONTINUATION_CACHE_MAX_ENTRY_BYTES
-    {
-        let reason = if now.saturating_sub(touched_at_unix) > ttl_seconds { "ttl" } else { "entry_limit" };
+    let Some(history_json) = row.get_ref(2)?.as_blob_or_null()? else {
+        let bytes = row.get::<_, i64>(1)?;
+        drop(rows);
+        drop(statement);
+        let reason = if touched_at_unix < oldest { "ttl" } else { "entry_limit" };
         log::info!("[const-api][protocol] continuation_lookup_missed store=disk reason={reason} cache_key={key} age_seconds={} entry_bytes={bytes}", now.saturating_sub(touched_at_unix));
+        // A concurrent writer may already have replaced the rejected row.
         connection.execute(
-            "DELETE FROM codex_http_continuations WHERE cache_key = ?1",
-            rusqlite::params![key],
+            "DELETE FROM codex_http_continuations WHERE cache_key = ?1 AND
+                (touched_at_unix < ?2 OR bytes NOT BETWEEN 0 AND ?3 OR length(history_json) > ?3)",
+            rusqlite::params![key, oldest, limit],
         )?;
         return Ok(None);
-    }
+    };
+    let stored_bytes = history_json.len();
     let state = if history_json.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[') {
         // Older clients persisted the history as a bare array. Keep those entries readable;
         // they simply cannot restore a cache identity until the next successful response.
         CodexHttpContinuationState {
-            history: Arc::new(serde_json::from_slice::<Vec<serde_json::Value>>(&history_json)?.into_iter().map(Arc::new).collect()),
+            history: Arc::new(serde_json::from_slice::<Vec<serde_json::Value>>(history_json)?.into_iter().map(Arc::new).collect()),
             cache_identity: None,
         }
     } else {
-        let stored: PersistedCodexHttpContinuation = serde_json::from_slice(&history_json)?;
+        let stored: PersistedCodexHttpContinuation = serde_json::from_slice(history_json)?;
         CodexHttpContinuationState {
             history: Arc::new(stored.history.into_iter().map(Arc::new).collect()),
             cache_identity: normalized_subscription_cache_identity(Some(&stored.cache_identity))
                 .map(str::to_string),
         }
     };
+    drop(rows);
+    drop(statement);
     if state.history.is_empty() {
+        // Leave this miss untouched for normal eviction. The read cursor has
+        // closed, so deleting by key could remove a concurrent replacement.
         log::info!("[const-api][protocol] continuation_lookup_missed store=disk reason=empty_history cache_key={key}");
-        connection.execute(
-            "DELETE FROM codex_http_continuations WHERE cache_key = ?1",
-            rusqlite::params![key],
-        )?;
         return Ok(None);
     }
     connection.execute(
-        "UPDATE codex_http_continuations SET touched_at_unix = ?2 WHERE cache_key = ?1",
+        "UPDATE codex_http_continuations SET touched_at_unix = ?2
+         WHERE cache_key = ?1 AND touched_at_unix < ?2",
         rusqlite::params![key, now],
     )?;
-    Ok(Some(state))
+    Ok(Some((state, stored_bytes)))
 }
 
 #[cfg(test)]
@@ -348,12 +351,13 @@ fn persist_codex_http_continuation_bytes_to_path(
     if history_json.len() > CODEX_HTTP_CONTINUATION_CACHE_MAX_ENTRY_BYTES {
         return Err(anyhow!("codex continuation exceeds per-entry limit"));
     }
-    let connection = open_codex_http_continuation_db(path)?;
-    connection.execute(
+    let mut connection = open_codex_http_continuation_db(path)?;
+    let transaction = connection.transaction()?;
+    transaction.execute(
         "INSERT INTO codex_http_continuations(cache_key, touched_at_unix, bytes, history_json)
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(cache_key) DO UPDATE SET
-             touched_at_unix = excluded.touched_at_unix,
+             touched_at_unix = max(codex_http_continuations.touched_at_unix, excluded.touched_at_unix),
              bytes = excluded.bytes,
              history_json = excluded.history_json",
         rusqlite::params![
@@ -363,20 +367,22 @@ fn persist_codex_http_continuation_bytes_to_path(
             history_json
         ],
     )?;
-    prune_codex_http_continuation_db(&connection, now)
+    prune_codex_http_continuation_db(&transaction, now)?;
+    transaction.commit()?;
+    Ok(())
 }
 
 #[cfg(not(test))]
 fn load_persisted_codex_http_continuation(
     key: &str,
-) -> Result<Option<CodexHttpContinuationState>> {
+) -> Result<Option<(CodexHttpContinuationState, usize)>> {
     load_codex_http_continuation_from_path(&codex_http_continuation_db_path(), key, now_unix())
 }
 
 #[cfg(test)]
 fn load_persisted_codex_http_continuation(
     _key: &str,
-) -> Result<Option<CodexHttpContinuationState>> {
+) -> Result<Option<(CodexHttpContinuationState, usize)>> {
     // Unit tests keep their existing process-local isolation. Persistence is exercised against an
     // explicit temporary database path below, never the developer's real state directory.
     Ok(None)
@@ -507,7 +513,7 @@ fn codex_http_continuation_state(
         }
     }
 
-    let mut state = match load_persisted_codex_http_continuation(&key) {
+    let (mut state, stored_bytes) = match load_persisted_codex_http_continuation(&key) {
         Ok(state) => state?,
         Err(error) => {
             log::warn!(
@@ -518,7 +524,7 @@ fn codex_http_continuation_state(
     };
     state.history = Arc::new(shared_codex_history(config, Arc::unwrap_or_clone(state.history)
         .into_iter().map(Arc::unwrap_or_clone).collect()));
-    insert_codex_http_continuation_memory(key, state.clone());
+    insert_codex_http_continuation_memory_with_pin(key, state.clone(), stored_bytes, None);
     log::info!(
         "[const-api][protocol] subscription continuation restored code=codex_response_context_restored"
     );
@@ -553,13 +559,6 @@ pub(crate) fn codex_continuation_capacity(
         return Some((0, false));
     }
     Some(crate::context_capacity::history_tokens(history.iter().map(AsRef::as_ref)))
-}
-
-fn insert_codex_http_continuation_memory(key: String, state: CodexHttpContinuationState) {
-    let Ok(serialized) = state.serialized() else {
-        return;
-    };
-    insert_codex_http_continuation_memory_with_pin(key, state, serialized.len(), None);
 }
 
 fn insert_codex_http_continuation_memory_with_pin(
@@ -635,13 +634,13 @@ fn insert_shared_codex_continuation(
         return false;
     };
     let bytes = serialized.len();
+    let key = codex_http_continuation_key(config, response_id);
     if bytes > CODEX_HTTP_CONTINUATION_CACHE_MAX_ENTRY_BYTES {
         log::warn!(
-            "[const-api][protocol] subscription continuation cache skipped code=codex_continuation_too_large bytes={bytes}"
+            "[const-api][protocol] subscription continuation cache skipped code=codex_continuation_too_large cache_key={key} bytes={bytes} limit_bytes={CODEX_HTTP_CONTINUATION_CACHE_MAX_ENTRY_BYTES}"
         );
         return false;
     }
-    let key = codex_http_continuation_key(config, response_id);
     insert_codex_http_continuation_memory_with_pin(key.clone(), state, bytes, websocket_pin);
     schedule_codex_http_continuation_persist(key, serialized);
     true
@@ -1496,14 +1495,85 @@ mod codex_http_continuation_collector_tests {
             }).unwrap();
             assert_eq!(state.serialized().unwrap(), old);
             persist_codex_http_continuation_bytes_to_path(&path, "current", &old, 1000).unwrap();
-            assert_eq!(load_codex_http_continuation_from_path(&path, "current", 1001).unwrap(), Some(state));
+            assert_eq!(load_codex_http_continuation_from_path(&path, "current", 1001).unwrap(), Some((state, old.len())));
         }
         let legacy = format!(" \n{}", serde_json::to_string(&history).unwrap());
         persist_codex_http_continuation_bytes_to_path(&path, "legacy", legacy.as_bytes(), 1000).unwrap();
-        let restored = load_codex_http_continuation_from_path(&path, "legacy", 1001).unwrap().unwrap();
+        let (restored, stored_bytes) = load_codex_http_continuation_from_path(&path, "legacy", 1001).unwrap().unwrap();
+        assert_eq!(stored_bytes, legacy.len());
         assert_eq!(restored.history.iter().map(|item| item.as_ref()).collect::<Vec<_>>(), history.iter().collect::<Vec<_>>());
         assert_eq!(restored.cache_identity, None);
         assert!(load_codex_http_continuation_from_path(&path, "legacy", 1002 + CODEX_HTTP_CONTINUATION_CACHE_TTL.as_secs() as i64).unwrap().is_none());
+    }
+
+    #[test]
+    fn continuation_disk_write_and_prune_roll_back_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("continuations.sqlite3");
+        let expired_at = CODEX_HTTP_CONTINUATION_CACHE_TTL.as_secs() as i64 + 2;
+        persist_codex_http_continuation_bytes_to_path(&path, "old", b"[1]", 1).unwrap();
+        let db = open_codex_http_continuation_db(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_prune BEFORE DELETE ON codex_http_continuations
+             BEGIN SELECT RAISE(ABORT, 'injected prune failure'); END;",
+        )
+        .unwrap();
+        let write =
+            || persist_codex_http_continuation_bytes_to_path(&path, "new", b"[2]", expired_at);
+        let keys = || {
+            db.query_row(
+                "SELECT group_concat(cache_key) FROM codex_http_continuations",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        assert!(write().is_err());
+        assert_eq!(keys(), "old");
+        db.execute_batch("DROP TRIGGER fail_prune").unwrap();
+        write().unwrap();
+        assert_eq!(keys(), "new");
+    }
+
+    #[test]
+    fn continuation_disk_access_time_never_moves_backwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("continuations.sqlite3");
+        let db = open_codex_http_continuation_db(&path).unwrap();
+        let touched = || {
+            db.query_row(
+                "SELECT touched_at_unix FROM codex_http_continuations WHERE cache_key = 'turn'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        persist_codex_http_continuation_bytes_to_path(&path, "turn", b"[1]", 20).unwrap();
+        for now in [40, 35] {
+            assert!(load_codex_http_continuation_from_path(&path, "turn", now).unwrap().is_some());
+        }
+        assert_eq!(touched(), 40);
+        persist_codex_http_continuation_bytes_to_path(&path, "turn", b"[1]", 30).unwrap();
+        assert_eq!(touched(), 40);
+    }
+
+    #[test]
+    fn continuation_disk_lookup_rejects_expired_and_oversized_records_before_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("continuations.sqlite3");
+        let db = open_codex_http_continuation_db(&path).unwrap();
+        let too_large = (CODEX_HTTP_CONTINUATION_CACHE_MAX_ENTRY_BYTES + 1) as i64;
+        let now = CODEX_HTTP_CONTINUATION_CACHE_TTL.as_secs() as i64 + 2;
+        db.execute("INSERT INTO codex_http_continuations VALUES ('expired', 1, 1, X'00')", []).unwrap();
+        db.execute("INSERT INTO codex_http_continuations VALUES ('overreported', ?1, ?2, X'00')",
+            rusqlite::params![now, too_large]).unwrap();
+        db.execute("INSERT INTO codex_http_continuations VALUES ('underreported', ?1, 1, zeroblob(?2))",
+            rusqlite::params![now, too_large]).unwrap();
+        for key in ["expired", "overreported", "underreported"] {
+            assert!(load_codex_http_continuation_from_path(&path, key, now).unwrap().is_none());
+        }
+        let remaining: i64 = db.query_row("SELECT count(*) FROM codex_http_continuations", [], |row| row.get(0)).unwrap();
+        assert_eq!(remaining, 0);
     }
 
     #[test]
@@ -1533,7 +1603,8 @@ mod codex_http_continuation_collector_tests {
     #[test]
     fn continuation_disk_pruning_honors_live_ws_pin_and_releases_it() {
         let dir = tempfile::tempdir().unwrap();
-        let connection = open_codex_http_continuation_db(&dir.path().join("test.sqlite3")).unwrap();
+        let path = dir.path().join("test.sqlite3");
+        let connection = open_codex_http_continuation_db(&path).unwrap();
         let pin = CodexWebsocketContinuationPin::new();
         let key = format!("disk-pin-{}", pin.0);
         codex_http_continuation_cache().lock().unwrap().websocket_pins.insert(pin.0, key.clone());
@@ -1541,13 +1612,13 @@ mod codex_http_continuation_collector_tests {
         for i in 0..(CODEX_HTTP_CONTINUATION_DISK_MAX_BYTES / (8 * 1024 * 1024)) {
             connection.execute("INSERT INTO codex_http_continuations VALUES (?1, ?2, 8388608, X'5B5D')", rusqlite::params![format!("new-{i}"), 1001 + i as i64]).unwrap();
         }
-        prune_codex_http_continuation_db(&connection, 1100).unwrap();
+        persist_codex_http_continuation_bytes_to_path(&path, "current", b"[1]", 1100).unwrap();
         let contains = || connection.query_row("SELECT COUNT(*) FROM codex_http_continuations WHERE cache_key=?1", [&key], |row| row.get::<_, i64>(0)).unwrap();
         assert_eq!(contains(), 1);
         drop(pin);
         assert!(!codex_websocket_pinned_keys().contains(&key));
         connection.execute("INSERT INTO codex_http_continuations VALUES ('newest', 1101, 8388608, X'5B5D')", []).unwrap();
-        prune_codex_http_continuation_db(&connection, 1102).unwrap();
+        persist_codex_http_continuation_bytes_to_path(&path, "current", b"[1]", 1102).unwrap();
         assert_eq!(contains(), 0);
     }
 
@@ -1562,7 +1633,7 @@ mod codex_http_continuation_collector_tests {
         let bytes = state.serialized().unwrap();
         assert!(bytes.len() > 16 * 1024 * 1024);
         persist_codex_http_continuation_bytes_to_path(&path, "long", &bytes, 1000).unwrap();
-        assert_eq!(load_codex_http_continuation_from_path(&path, "long", 1001).unwrap(), Some(state.clone()));
+        assert_eq!(load_codex_http_continuation_from_path(&path, "long", 1001).unwrap(), Some((state.clone(), bytes.len())));
         let mut config = default_supplier_config();
         config.channel_id = "long-continuation-regression".into();
         assert!(insert_codex_http_continuation_history(&config, "long", Arc::unwrap_or_clone(state.history).into_iter().map(Arc::unwrap_or_clone).collect(), state.cache_identity.as_deref()));

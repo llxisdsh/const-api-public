@@ -897,8 +897,23 @@ fn catalog_uses_account_wire_ids_and_declared_limits_without_static_models_or_pr
     assert_eq!(models.len(), 1);
     assert_eq!(models[0].id, "claude-haiku-4.5");
     assert_eq!(models[0].context_tokens, Some(200000));
+    assert_eq!(models[0].input_tokens, Some(200000));
+    assert_eq!(models[0].max_context_tokens, None);
     assert_eq!(models[0].output_tokens, Some(64000));
     assert!(models[0].probe_cost_nanos.is_none());
+    let mut saved = crate::channel_from_supplier("test".into(), &crate::default_supplier_config());
+    saved.set_source_driver(crate::source_driver::SourceDriverId::KiroSubscription);
+    saved.capability_profiles = vec![crate::model::ChannelCapabilityProfile {
+        model_pattern: models[0].id.clone(),
+        catalog_metadata: true,
+        context_tokens: Some(200000),
+        output_tokens: Some(64000),
+        ..Default::default()
+    }];
+    let saved = crate::config::normalize_channel(saved, 0, None, None);
+    let limits = crate::tool_model_metadata::channel_model_token_limits(&saved, &models[0].id);
+    assert_eq!(limits.input_tokens, Some(200000));
+    assert_eq!(limits.max_context_tokens, None);
     assert!(catalog_page(&json!({"models":[{"modelName":"Missing ID"}]})).is_err());
     assert!(
         catalog_page(&json!({"models":[{"modelId":"test","tokenLimits":{"maxInputTokens":-1}}]}))

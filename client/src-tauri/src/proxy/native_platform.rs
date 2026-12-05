@@ -2,20 +2,14 @@
 // response replay/HTTP fallback after execution starts: tools own reconnection.
 fn should_use_platform_native(
     shared: &ProxyShared,
+    config: &ClientConfig,
     headers: &warp::http::HeaderMap,
     local_ready: bool,
 ) -> bool {
-    platform_responses_websocket_allowed(shared, headers)
-        && (!native_local_fallback_allowed(headers)
-            || !shared.config_snapshot().prefer_local_supply
+    platform_responses_websocket_allowed(shared, config.development_request_route, headers)
+        && (config.development_request_route.skips_local(headers)
+            || !config.prefer_local_supply
             || !local_ready)
-}
-
-fn native_local_fallback_allowed(headers: &warp::http::HeaderMap) -> bool {
-    !headers
-        .get(SKIP_LOCAL_SHORT_CIRCUIT_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| matches!(value, "1" | "true" | "yes"))
 }
 
 fn platform_native_error_allows_fallback(text: &str) -> bool {

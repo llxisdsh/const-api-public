@@ -37,16 +37,21 @@ async fn forward_openai_subscription_image_request(
         }
     };
     let upstream_url = codex_image_url_from_responses_url(&codex_responses_url(), operation);
+    let inbound_bytes = body.len();
     let payload =
         normalize_openai_subscription_image_payload(operation, inbound_headers, body).await?;
-    let mut response = send_openai_subscription_image_request(
+    let model = std::str::from_utf8(&payload.body).ok()
+        .and_then(|raw| requested_model_from_body_or_path(raw, path)).unwrap_or_default();
+    let call = crate::supplier::http_usage::Call::start(channel, path, &model, &model, "openai_responses",
+        Some(inbound_bytes), Some(payload.body.len()), crate::top_level_json_bool(&payload.body, "stream").unwrap_or(false), true);
+    let mut response = crate::supplier::http_usage::Call::response(call, send_openai_subscription_image_request(
         client,
         channel,
         &upstream_url,
         inbound_headers,
         payload,
     )
-    .await?;
+    .await)?;
     response.headers_mut().remove(reqwest::header::SET_COOKIE);
     // A slot follows the image bytes, not just receipt of HTTP headers.
     response_from_reqwest(guard.hold_response(response), true).await

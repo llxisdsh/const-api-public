@@ -1,7 +1,7 @@
     use super::*;
 
     #[test]
-    fn claude_auto_context_hint_passes_offline_check_without_hiding_real_changes() {
+    fn claude_offline_check_distinguishes_native_and_explicit_million_windows() {
         with_temp_home(|_| {
             let mut cfg = crate::default_config();
             cfg.allow_model_equivalence = false;
@@ -12,11 +12,14 @@
             );
             let choices = ClaudeModelSettings {
                 main: "claude-sonnet-4-6".into(),
-                opus: CLAUDE_MODEL_FOLLOW_MAIN.into(),
-                sonnet: CLAUDE_MODEL_FOLLOW_MAIN.into(),
-                haiku: CLAUDE_MODEL_FOLLOW_MAIN.into(),
+                ..Default::default()
             };
-            let effective = claude_settings_with_context(&cfg, &choices, &models);
+            let requested = ClaudeModelSettings {
+                main: "claude-sonnet-4-6[1M]".into(),
+                ..Default::default()
+            };
+            let effective = claude_settings_with_context(&requested, Some((&cfg, &models)));
+            assert_eq!(effective.main, "claude-sonnet-4-6[1m]");
             apply_claude_config_with_model_info(
                 TOOL_CONFIG_ROOT_URL,
                 "mock-key",
@@ -27,13 +30,10 @@
             .unwrap();
             let path = home_dir().join(".claude/settings.json");
             let before = fs::read(&path).unwrap();
-            for settings in [&choices, &effective] {
-                assert!(
-                    check_claude_config_with_model_settings(TOOL_CONFIG_ROOT_URL, "mock-key", settings)
-                        .unwrap()
-                        .already_configured
-                );
-            }
+            assert!(check_claude_config_with_model_settings(TOOL_CONFIG_ROOT_URL, "mock-key", &requested)
+                .unwrap().already_configured);
+            assert!(!check_claude_config_with_model_settings(TOOL_CONFIG_ROOT_URL, "mock-key", &choices)
+                .unwrap().already_configured, "an old forced million window needs reconfiguration");
             assert_eq!(
                 before,
                 fs::read(&path).unwrap(),
@@ -49,12 +49,14 @@
                     .already_configured
             );
             assert!(
-                !check_claude_config_with_model_settings(TOOL_CONFIG_ROOT_URL, "wrong-key", &choices)
+                !check_claude_config_with_model_settings(TOOL_CONFIG_ROOT_URL, "wrong-key", &effective)
                     .unwrap()
                     .already_configured
             );
             apply_claude_config_with_model_settings(TOOL_CONFIG_ROOT_URL, "mock-key", &choices)
                 .unwrap();
+            assert!(check_claude_config_with_model_settings(TOOL_CONFIG_ROOT_URL, "mock-key", &choices)
+                .unwrap().already_configured);
             assert!(
                 !check_claude_config_with_model_settings(TOOL_CONFIG_ROOT_URL, "mock-key", &effective)
                     .unwrap()
@@ -1860,24 +1862,16 @@
             );
             let path = home.join(".claude/settings.json");
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let original = "{\"modelPicker\":{\"options\":[{\"model\":\"user-model\"}]},\"permissions\":{\"allow\":[\"Read\"]}}";
+            let original = r#"{"modelPicker":{"options":[{"model":"user-model"}]},"permissions":{"allow":["Read"]},"modelSettings":{"claude-sonnet-4-6":{"autoCompactWindow":160000}}}"#;
             fs::write(&path, original).unwrap();
             let choices = ClaudeModelSettings {
                 main: "claude-sonnet-4-6".into(),
                 haiku: "claude-haiku-4-5[1m]".into(),
                 ..Default::default()
             };
-            let settings = claude_settings_with_context(&cfg, &choices, &models);
-            assert_eq!(settings.main, "claude-sonnet-4-6[1m]");
+            let settings = claude_settings_with_context(&choices, Some((&cfg, &models)));
+            assert_eq!(settings.main, "claude-sonnet-4-6");
             assert_eq!(settings.haiku, "claude-haiku-4-5");
-            let non_claude =
-                crate::tool_model_metadata::tool_models_from_response(&serde_json::json!({"data":[
-                    {"id":"gemini-3.7-flash","const_api":{"context_tokens":1048576}}
-                ]}));
-            assert_eq!(
-                claude_model_with_context(&cfg, "gemini-3.7-flash", &non_claude),
-                "gemini-3.7-flash"
-            );
             apply_claude_config_with_model_info(
                 TOOL_CONFIG_ROOT_URL,
                 "sk-test",
@@ -1888,12 +1882,23 @@
             .unwrap();
             let written = read_json_or_default(&path, serde_json::json!({})).unwrap();
             assert_eq!(
-                written["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
-                "claude-sonnet-4-6[1m]"
+                written["env"]["ANTHROPIC_MODEL"],
+                "claude-sonnet-4-6"
             );
+            assert!(written["env"].get("ANTHROPIC_DEFAULT_OPUS_MODEL").is_none());
+            assert!(written["env"].get("ANTHROPIC_DEFAULT_SONNET_MODEL").is_none());
+            assert_eq!(written["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "claude-haiku-4-5");
             assert!(written["env"].get("DISABLE_COMPACT").is_none());
-            assert!(written["modelPicker"]["options"].as_array().unwrap().iter().any(|m| m["model"] == "claude-sonnet-4-6[1m]" && m["label"] == "claude-sonnet-4-6"));
-            apply_claude_desktop_config_with_model_info(TOOL_CONFIG_ROOT_URL, "sk-test", &models, &cfg)
+            assert!(written["env"].get("CLAUDE_CODE_MAX_CONTEXT_TOKENS").is_none());
+            assert_eq!(written["modelSettings"]["claude-sonnet-4-6"]["autoCompactWindow"], 160000);
+            assert_eq!(
+                written["modelPicker"]["options"],
+                serde_json::json!([
+                    {"model":"haiku","label":"Haiku · claude-haiku-4-5"},
+                    {"model":"claude-sonnet-4-6","label":"claude-sonnet-4-6"}
+                ])
+            );
+            apply_claude_desktop_config_with_model_info(TOOL_CONFIG_ROOT_URL, "sk-test", &models, &cfg, None)
                 .unwrap();
             let desktop =
                 read_json_or_default(&claude_desktop_paths().profile_path, serde_json::json!({}))
@@ -1901,7 +1906,7 @@
             let entries = desktop["inferenceModels"].as_array().unwrap();
             assert!(entries.iter().any(|m| m["name"] == "claude-sonnet-4-6"
                 && m["supports1m"] == true
-                && m["prefer1m"] == true));
+                && m.get("prefer1m").is_none()));
             assert!(
                 entries
                     .iter()
@@ -1911,7 +1916,7 @@
             let lowered = crate::tool_model_metadata::tool_models_from_response(
                 &serde_json::json!({"data":[{"id":"claude-sonnet-4-6","const_api":{"context_tokens":128000}}]}),
             );
-            let settings = claude_settings_with_context(&cfg, &choices, &lowered);
+            let settings = claude_settings_with_context(&choices, Some((&cfg, &lowered)));
             apply_claude_config_with_model_info(
                 TOOL_CONFIG_ROOT_URL,
                 "sk-test",
@@ -1929,6 +1934,72 @@
             remove_claude_config(TOOL_CONFIG_ROOT_URL, "sk-test").unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), original);
         });
+    }
+
+    #[test]
+    fn claude_code_external_roles_select_wire_models_and_keep_unmapped_catalog_choices() {
+        let mut cfg = crate::default_config();
+        cfg.allow_model_equivalence = false;
+        let models = crate::tool_model_metadata::tool_models_from_response(&serde_json::json!({
+            "data": [
+                {"id":"gemini-4-neon","const_api":{"context_tokens":1048576}},
+                {"id":"short-gateway","const_api":{"context_tokens":128000}},
+                {"id":"wide-gateway","const_api":{"max_context_tokens":1050000,"input_tokens":922000}},
+                {"id":"opt-out","const_api":{"context_tokens":1048576,"supports_1m":false}},
+                {"id":"claude-opus-5-5"},
+                {"id":"claude-fable-5-2"},
+                {"id":"claude-sonnet-5-5"},
+                {"id":"claude-haiku-4-5"}
+            ]
+        }));
+        let choices = ClaudeModelSettings {
+            main: "gemini-4-neon".into(),
+            opus: "gemini-4-neon[1m]".into(),
+            fable: "gemini-4-neon".into(),
+            sonnet: "short-gateway".into(),
+            haiku: String::new(),
+        };
+        let effective = claude_settings_with_context(&choices, Some((&cfg, &models)));
+        assert_eq!(effective.main, "gemini-4-neon");
+        assert_eq!(
+            resolved_claude_model_settings(&effective).unwrap(),
+            [
+                Some("gemini-4-neon"), Some("gemini-4-neon[1m]"),
+                Some("gemini-4-neon"), Some("short-gateway"), None,
+            ]
+        );
+        for id in ["short-gateway", "wide-gateway", "opt-out", "unknown-external"] {
+            assert_eq!(claude_model_with_context(&format!("{id}[1m]"), Some((&cfg, &models))), id);
+        }
+        let picker = claude_code_model_picker_options(&cfg, &effective, &models).unwrap();
+        assert_eq!(
+            picker,
+            vec![
+                serde_json::json!({"model":"gemini-4-neon","label":"gemini-4-neon"}),
+                serde_json::json!({"model":"opus","label":"Opus · gemini-4-neon"}),
+                serde_json::json!({"model":"fable","label":"Fable · gemini-4-neon"}),
+                serde_json::json!({"model":"sonnet","label":"Sonnet · short-gateway"}),
+                serde_json::json!({"model":"claude-haiku-4-5","label":"claude-haiku-4-5"}),
+            ]
+        );
+        let native =
+            claude_code_model_picker_options(&cfg, &ClaudeModelSettings::default(), &models).unwrap();
+        assert_eq!(native.len(), 4);
+        assert!(native.iter().any(|row| row["label"] == "claude-fable-5-2"));
+        assert!(native.iter().all(|row| row["label"].as_str().unwrap().starts_with("claude-")));
+        let main_only = ClaudeModelSettings { main: effective.main, ..Default::default() };
+        let picker = claude_code_model_picker_options(&cfg, &main_only, &models).unwrap();
+        assert_eq!(picker[0], serde_json::json!({"model":"gemini-4-neon","label":"gemini-4-neon"}));
+        assert_eq!(picker[1..], native);
+        // A gateway may expose only the selected external model.
+        let neon = models.iter().find(|model| model.id == "gemini-4-neon").unwrap();
+        let external_only = std::slice::from_ref(neon);
+        assert!(claude_code_model_picker_options(&cfg, &ClaudeModelSettings::default(), external_only)
+            .unwrap().is_empty());
+        assert_eq!(
+            claude_code_model_picker_options(&cfg, &main_only, external_only).unwrap(),
+            picker[..1]
+        );
     }
 
     #[test]
@@ -1965,6 +2036,180 @@
                 after["inferenceModels"],
                 serde_json::Value::Array(expected_models)
             );
+        });
+    }
+
+    fn desktop_sealed_fixture(fill: u8) -> String {
+        // DPAPI v1 version/provider header followed by synthetic opaque data.
+        let mut blob = BASE64.decode("AQAAANCMnd8BFdERjHoAwE/Cl+s=").unwrap();
+        blob.extend([fill; 64]);
+        format!("__sealed__:v1:{}", BASE64.encode(blob))
+    }
+
+    #[test]
+    fn claude_desktop_retains_its_sealed_credential_during_checks_and_model_sync() {
+        with_temp_home(|_| {
+            let root = TOOL_CONFIG_ROOT_URL;
+            let key = "fixture-owner-key";
+            apply_claude_desktop_config(root, key).unwrap();
+            let path = claude_desktop_paths().profile_path;
+            let mut profile = read_json_or_default(&path, serde_json::json!({})).unwrap();
+            let sealed = desktop_sealed_fixture(0x87);
+            profile["inferenceGatewayApiKey"] = sealed.as_str().into();
+            let bytes = serde_json::to_vec(&profile).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            let manifest = fs::read(tool_config_manifest_path()).unwrap();
+
+            assert!(check_claude_desktop_config(root, key).unwrap().already_configured);
+            assert!(preview_tool_config_apply(|| apply_claude_desktop_config(root, key)).unwrap().already_configured);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert_eq!(fs::read(tool_config_manifest_path()).unwrap(), manifest);
+            let unchanged = apply_claude_desktop_config(root, key).unwrap();
+            assert!(unchanged.files.is_empty() && unchanged.backups.is_empty());
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+
+            let mapping = crate::tool_model_mapping::ModelMap::from([("sonnet".into(), "gemini-4-carbon".into())]);
+            apply_claude_desktop_config_with_model_info(root, key, &[], &crate::default_config(), Some(&mapping)).unwrap();
+            let after = read_json_or_default(&path, serde_json::json!({})).unwrap();
+            assert_eq!(after["inferenceGatewayApiKey"], sealed);
+            assert_eq!(crate::tool_model_mapping::from_desktop_profile(&after).unwrap(), mapping);
+            assert!(check_claude_desktop_config(root, key).unwrap().already_configured);
+
+            let rotated = "fixture-rotated-key";
+            assert!(!check_claude_desktop_config(root, rotated).unwrap().already_configured);
+            apply_claude_desktop_config(root, rotated).unwrap();
+            let mut after = read_json_or_default(&path, serde_json::json!({})).unwrap();
+            assert_eq!(after["inferenceGatewayApiKey"], rotated);
+            after["inferenceGatewayApiKey"] = desktop_sealed_fixture(0x42).into();
+            fs::write(&path, serde_json::to_vec(&after).unwrap()).unwrap();
+            assert!(check_claude_desktop_config(root, rotated).unwrap().already_configured);
+            assert!(!check_claude_desktop_config(root, key).unwrap().already_configured);
+        });
+    }
+
+    #[test]
+    fn claude_desktop_sealed_key_requires_the_right_gateway_and_field_ownership() {
+        with_temp_home(|_| {
+            let root = TOOL_CONFIG_ROOT_URL;
+            let key = "fixture-key";
+            apply_claude_desktop_config(root, key).unwrap();
+            let path = claude_desktop_paths().profile_path;
+            let mut profile = read_json_or_default(&path, serde_json::json!({})).unwrap();
+            for invalid in ["other-key", "__sealed__:v1:", "__sealed__:v1:??", "__sealed__:v1:YQ==", "__sealed__:v2:YWJj"] {
+                profile["inferenceGatewayApiKey"] = invalid.into();
+                fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
+                assert!(!check_claude_desktop_config(root, key).unwrap().already_configured);
+            }
+            let sealed = desktop_sealed_fixture(0x87);
+            profile["inferenceGatewayApiKey"] = sealed.as_str().into();
+            profile["inferenceGatewayBaseUrl"] = "http://127.0.0.1:12345/anthropic".into();
+            fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
+            assert!(!check_claude_desktop_config(root, key).unwrap().already_configured);
+            apply_claude_desktop_config(root, key).unwrap();
+            assert_eq!(read_json_or_default(&path, serde_json::json!({})).unwrap()["inferenceGatewayApiKey"], key);
+
+            profile["inferenceGatewayBaseUrl"] = TOOL_CONFIG_ANTHROPIC_BASE_URL.into();
+            fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
+            fs::remove_file(tool_config_manifest_path()).unwrap();
+            assert!(!check_claude_desktop_config(root, key).unwrap().already_configured);
+        });
+    }
+
+    #[test]
+    fn claude_desktop_mapping_is_saved_refreshed_and_removed_with_its_profile() {
+        with_temp_home(|_| {
+            use crate::tool_model_mapping::{self as routing, ModelMap};
+            let paths = claude_desktop_paths();
+            fs::create_dir_all(paths.profile_path.parent().unwrap()).unwrap();
+            fs::write(&paths.profile_path, r#"{"inferenceCustomHeaders":{"x-tenant":"fixture"}}"#).unwrap();
+            let mut cfg = crate::default_config();
+            cfg.allow_model_equivalence = false;
+            let models = ["claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-neon", "gpt-6.2-astra"]
+                .map(|id| ToolModelInfo { id: id.into(), supports_1m: id == "gemini-4-neon",
+                    context_tokens: Some(if id == "gemini-4-neon" { 1_048_576 } else { 200_000 }), ..Default::default() });
+            let mappings = ModelMap::from([("main".into(), "gpt-6.2-astra".into()), ("sonnet".into(), "gemini-4-neon".into())]);
+            let apply = |mapping: Option<&ModelMap>| {
+                apply_claude_desktop_config_with_model_info(TOOL_CONFIG_ROOT_URL, "sk-test", &models, &cfg, mapping).unwrap();
+                read_json_or_default(&paths.profile_path, serde_json::json!({})).unwrap()
+            };
+            let profile = apply(Some(&mappings));
+            assert_eq!(routing::from_desktop_profile(&profile).unwrap(), mappings);
+            assert_eq!(profile["inferenceCustomHeaders"]["x-tenant"], "fixture");
+            assert_eq!(profile["inferenceModels"][0]["name"], "const-claude-main");
+            assert_eq!(profile["inferenceModels"][0]["labelOverride"], "gpt-6.2-astra");
+            let entries = profile["inferenceModels"].as_array().unwrap();
+            assert!(entries.iter().any(|e| e["name"] == "const-claude-sonnet" && e["anthropicFamilyTier"] == "sonnet"
+                && e["labelOverride"] == "sonnet → gemini-4-neon" && e["supports1m"] == true
+                && e.get("prefer1m").is_none()));
+            assert!(entries.iter().any(|e| e["name"] == "claude-opus-5-5"));
+            assert!(!entries.iter().any(|e| e["name"] == "claude-sonnet-5-5"));
+            let checked = check_claude_desktop_config(TOOL_CONFIG_ROOT_URL, "sk-test").unwrap();
+            assert!(checked.already_configured);
+            assert_eq!(serde_json::from_str::<ModelMap>(&checked.details["tool_model_mapping"]).unwrap(), mappings);
+            assert_eq!(apply(None), profile);
+            apply_claude_desktop_config(TOOL_CONFIG_ROOT_URL, "sk-test").unwrap();
+            let cached = read_json_or_default(&paths.profile_path, serde_json::json!({})).unwrap();
+            assert_eq!(cached["inferenceModels"], profile["inferenceModels"]);
+            let cleared = apply(Some(&ModelMap::new()));
+            assert_eq!(cleared["inferenceGatewayBaseUrl"], TOOL_CONFIG_ANTHROPIC_BASE_URL);
+            assert_eq!(cleared["inferenceCustomHeaders"], serde_json::json!({"x-tenant":"fixture"}));
+            assert!(cleared["inferenceModels"].as_array().unwrap().iter().any(|e| e["name"] == "claude-sonnet-5-5"));
+        });
+    }
+
+    #[test]
+    fn claude_desktop_invalid_mapping_is_repairable_and_explicit_clear_restores_offline_defaults() {
+        with_temp_home(|_| {
+            let cfg = crate::default_config();
+            let map = crate::tool_model_mapping::ModelMap::from([("sonnet".into(), "model-a".into())]);
+            let models = ["claude-sonnet-5-5", "model-a"].map(|id| ToolModelInfo { id: id.into(), ..Default::default() });
+            let path = claude_desktop_paths().profile_path;
+            for broken in [None, Some("invalid!"), Some("eyJmdXR1cmUiOiJtb2RlbC1hIn0")] {
+                apply_claude_desktop_config_with_model_info(TOOL_CONFIG_ROOT_URL, "fixture", &models, &cfg, Some(&map)).unwrap();
+                let mut profile = read_json_or_default(&path, serde_json::json!({})).unwrap();
+                let headers = profile["inferenceCustomHeaders"].as_object_mut().unwrap();
+                headers.insert("x-tenant".into(), "fixture-owner".into());
+                if let Some(value) = broken { headers.insert(crate::tool_model_mapping::HEADER.into(), value.into()); }
+                else { headers.remove(crate::tool_model_mapping::HEADER); }
+                fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
+                let status = check_claude_desktop_config(TOOL_CONFIG_ROOT_URL, "fixture").unwrap();
+                assert!(!status.already_configured);
+                assert_eq!(status.details["tool_model_mapping_needs_repair"], "true");
+                // An implicit sync cannot overwrite a map a newer version may own.
+                assert!(apply_claude_desktop_config_with_model_info(TOOL_CONFIG_ROOT_URL, "fixture", &models, &cfg, None).is_err());
+                assert_eq!(read_json_or_default(&path, serde_json::Value::Null).unwrap(), profile);
+                apply_claude_desktop_config_with_model_info(TOOL_CONFIG_ROOT_URL, "fixture", &[], &cfg, Some(&Default::default())).unwrap();
+                let repaired = read_json_or_default(&path, serde_json::Value::Null).unwrap();
+                assert_eq!(repaired["inferenceCustomHeaders"], serde_json::json!({"x-tenant":"fixture-owner"}));
+                assert_eq!(repaired["inferenceGatewayBaseUrl"], TOOL_CONFIG_ANTHROPIC_BASE_URL);
+                assert!(repaired.get("inferenceModels").is_none(), "Desktop can now load its native catalog");
+            }
+        });
+    }
+
+    #[test]
+    fn claude_desktop_native_remove_without_manifest_cleans_only_the_scoped_mapping() {
+        with_temp_home(|_| {
+            let path = claude_desktop_paths().profile_path;
+            for mixed in [true, false] {
+                let cfg = crate::default_config();
+                let map = crate::tool_model_mapping::ModelMap::from([("sonnet".into(), "model-a".into())]);
+                apply_claude_desktop_config_with_model_info("http://127.0.0.1:4000", "old", &[], &cfg, Some(&map)).unwrap();
+                let mut profile = read_json_or_default(&path, serde_json::json!({})).unwrap();
+                if mixed { profile["inferenceCustomHeaders"]["x-tenant"] = "keep".into(); }
+                else { profile["inferenceCustomHeaders"].as_object_mut().unwrap().remove("x-tenant"); }
+                fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
+                fs::remove_file(tool_config_manifest_path()).unwrap();
+                remove_claude_desktop_config_with_mode(TOOL_CONFIG_ROOT_URL, "new", ToolConfigRemoveMode::NativeRoute).unwrap();
+                assert_eq!(path.exists(), mixed);
+                if mixed {
+                    let retained = read_json_or_default(&path, serde_json::json!({})).unwrap();
+                    assert_eq!(retained["inferenceCustomHeaders"], serde_json::json!({"x-tenant":"keep"}));
+                    assert_eq!(retained["inferenceGatewayBaseUrl"], "http://127.0.0.1:4000/anthropic");
+                }
+                let checked = check_claude_desktop_config(TOOL_CONFIG_ROOT_URL, "new").unwrap();
+                assert!(!checked.details.contains_key("tool_model_mapping"));
+            }
         });
     }
 

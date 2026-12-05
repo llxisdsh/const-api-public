@@ -36,7 +36,7 @@ describe("Muse Code subscription sign-in", () => {
     const onAuthorized = vi.fn();
     const onStarting = vi.fn();
     render(<MuseCodeAuthorization useSystemProxy={true} provider="cursor" disabled={false} onStarting={onStarting} onAuthorized={onAuthorized} onOpenUrl={vi.fn()} />);
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "登录 Cursor" })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "登录 Grok Build" })); });
     expect(onStarting).toHaveBeenCalledOnce();
     expect(screen.getByRole("status")).not.toHaveTextContent("登录确认码");
     await tick(3000);

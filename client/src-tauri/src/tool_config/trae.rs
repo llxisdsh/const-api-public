@@ -253,7 +253,7 @@ fn desired_models(
         // A capability is not an instruction to force a request mode. Let the
         // model/tool choose its default, preserving user overrides on refresh.
         let mut hyper = json!({"thinking_enable": 0});
-        if let Some(tokens) = model.context_tokens {
+        if let Some(tokens) = model.maximum_input_tokens() {
             hyper["prompt_max_tokens"] = json!(tokens);
         }
         if let Some(tokens) = model.output_tokens {

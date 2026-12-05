@@ -1,3 +1,5 @@
+import { tr } from "../i18n";
+
 export type AccountStatus = {
   state: "signed_out" | "refreshing" | "signed_in" | "expired";
   endpoint_state: "checking" | "online" | "offline";
@@ -267,5 +269,7 @@ export function emptyAccountStatus(): AccountStatus {
 }
 
 export function accountDisplayName(status: AccountStatus): string {
-  return status.username.trim() || status.email.trim() || "\u672a\u767b\u5f55";
+  return status.username.trim() || status.email.trim()
+    || tr(status.state === "signed_in" || status.state === "refreshing"
+      ? "account.overview.identityPending" : "account.settings.notSignedIn");
 }

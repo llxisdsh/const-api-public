@@ -575,6 +575,12 @@ fn decode_file(part: &Value) -> Result<FileBlock, AdapterError> {
             id: id.to_string(),
             media_type: None,
         }
+    } else if let Some(source) = file
+        .get("file_data")
+        .and_then(Value::as_str)
+        .and_then(decode_data_url)
+    {
+        source
     } else if let Some(url) = file.get("file_url").and_then(Value::as_str) {
         MediaSource::RemoteUrl {
             url: url.to_string(),
@@ -2202,21 +2208,25 @@ fn encode_audio(media: &MediaBlock) -> Result<Value, AdapterError> {
     }
 }
 fn encode_file(file: &FileBlock) -> Result<Value, AdapterError> {
-    let mut value = match &file.source {
-        MediaSource::ProviderFileId { id, .. } => {
-            json!({"type":"input_file","file_id":id,"filename":file.filename})
+    let mut source = match &file.source {
+        MediaSource::ProviderFileId { id, provider, .. } if provider == "openai" => {
+            json!({"file_id":id})
         }
-        MediaSource::RemoteUrl { url } => {
-            json!({"type":"input_file","file_url":url,"filename":file.filename})
+        MediaSource::InlineBase64 { media_type, data } => {
+            json!({"file_data":format!("data:{media_type};base64,{data}")})
         }
         _ => {
             return Err(AdapterError::new(
-                "encoder_plan_violation",
+                "provider_file_incompatible",
                 "$.content.file",
-                "Chat file cannot encode this source",
+                "Chat files require inline data or an OpenAI file ID",
             ));
         }
     };
+    if let Some(filename) = &file.filename {
+        source["filename"] = json!(filename);
+    }
+    let mut value = json!({"type":"file","file":source});
     encode_prompt_cache_breakpoint(&mut value, &file.metadata);
     Ok(value)
 }
@@ -2549,9 +2559,62 @@ fn decode_usage(value: Option<&Value>) -> Usage {
     }
     .with_inclusive_reasoning_output()
 }
-fn encode_usage(u: &Usage) -> Value {
-    let cache_write = u.cache_write_tokens.value.or(u.cache_creation_tokens.value);
-    json!({"prompt_tokens":u.input_tokens.value,"completion_tokens":u.output_tokens.value,"total_tokens":u.total_tokens.value,"prompt_tokens_details":{"cached_tokens":u.cache_read_tokens.value,"cache_write_tokens":cache_write,"audio_tokens":u.audio_input_units.value},"completion_tokens_details":{"reasoning_tokens":u.reasoning_tokens.value,"audio_tokens":u.audio_output_units.value,"accepted_prediction_tokens":u.accepted_prediction_tokens.value,"rejected_prediction_tokens":u.rejected_prediction_tokens.value}})
+pub(crate) fn encode_usage(usage: &Usage) -> Value {
+    let mut output = json!({});
+    for (name, count) in [
+        ("prompt_tokens", usage.input_tokens.value),
+        ("completion_tokens", usage.output_tokens.value),
+        ("total_tokens", usage.total_tokens.value),
+    ] {
+        if let Some(count) = count {
+            output[name] = json!(count);
+        }
+    }
+    for (group, name, count) in [
+        (
+            "prompt_tokens_details",
+            "cached_tokens",
+            usage.cache_read_tokens.value,
+        ),
+        (
+            "prompt_tokens_details",
+            "cache_write_tokens",
+            usage
+                .cache_write_tokens
+                .value
+                .or(usage.cache_creation_tokens.value),
+        ),
+        (
+            "prompt_tokens_details",
+            "audio_tokens",
+            usage.audio_input_units.value,
+        ),
+        (
+            "completion_tokens_details",
+            "reasoning_tokens",
+            usage.reasoning_tokens.value,
+        ),
+        (
+            "completion_tokens_details",
+            "audio_tokens",
+            usage.audio_output_units.value,
+        ),
+        (
+            "completion_tokens_details",
+            "accepted_prediction_tokens",
+            usage.accepted_prediction_tokens.value,
+        ),
+        (
+            "completion_tokens_details",
+            "rejected_prediction_tokens",
+            usage.rejected_prediction_tokens.value,
+        ),
+    ] {
+        if let Some(count) = count {
+            output[group][name] = json!(count);
+        }
+    }
+    output
 }
 
 #[cfg(test)]

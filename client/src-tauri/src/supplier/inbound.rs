@@ -17,8 +17,8 @@ pub(crate) async fn handle_supplier_request(
             .and_then(|body| top_level_json_bool(body.as_bytes(), "stream"))
             .unwrap_or(false)
     });
-    let response =
-        forward_supplier_request(client, config, &msg, stream_requested, outbound).await?;
+    let response = http_usage::INGRESS.scope("supplier_agent",
+        forward_supplier_request(client, config, &msg, stream_requested, outbound)).await?;
     if let Some(payload) = response {
         if wire.operation == Some(crate::surface::ApiOperation::VideosCreate)
             && let Some(tasks) = tasks
@@ -424,7 +424,7 @@ impl Drop for SupplierRequestTaskGuard {
     }
 }
 
-async fn execute_supplier_request_and_report(
+pub(crate) async fn execute_supplier_request_and_report(
     client: &Client,
     supplier: &SupplierConfig,
     message: SupplierMessage,
@@ -485,11 +485,16 @@ fn supplier_execution_error_payload(
         );
     }
     let diagnostic_text = evidence.diagnostics.as_ref()
-        .map(|diagnostics| format!(
-            "supplier execution failed: class={}, phase={}, causes={}, os_error={:?}, diagnostic={}",
-            diagnostics.error_class, diagnostics.phase, diagnostics.cause_codes.join(","),
-            diagnostics.os_error, diagnostics.chain_fingerprint,
-        ))
+        .map(|diagnostics| {
+            let reset = diagnostics.http2_peer_reset_code
+                .map(|code| format!(", http2_peer_reset={:?} ({code})", h2::Reason::from(code)))
+                .unwrap_or_default();
+            format!(
+                "supplier execution failed: class={}, phase={}, causes={}, os_error={:?}{reset}, diagnostic={}",
+                diagnostics.error_class, diagnostics.phase, diagnostics.cause_codes.join(","),
+                diagnostics.os_error, diagnostics.chain_fingerprint,
+            )
+        })
         .unwrap_or_default();
     let error_text = if evidence
         .diagnostics
@@ -500,25 +505,33 @@ fn supplier_execution_error_payload(
     } else {
         error.to_string()
     };
-    let ambiguous_transport = evidence.error_code == "ambiguous_transport";
-    let structured = error
-        .chain()
-        .find_map(|cause| structured_capability_mismatch(&cause.to_string()));
+    let transport_interruption = matches!(evidence.error_code.as_str(), "ambiguous_transport" | "upstream_stream_read_failed");
+    let before_dispatch = execution_failure_before_dispatch(&evidence);
+    let structured = if before_dispatch && evidence.fault_domain_hint == "capability" {
+        error.chain().find_map(|cause| structured_capability_mismatch(&cause.to_string()))
+    } else {
+        None
+    };
     let (status, body) = if evidence.error_code == "context_length_exceeded"
         && !evidence.upstream_attempted
     {
         (400, serde_json::json!({"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":error_text}}).to_string())
-    } else if ambiguous_transport {
+    } else if transport_interruption {
+        let message = if evidence.error_code == "ambiguous_transport" {
+            format!("upstream request outcome is unknown; automatic replay was refused; {diagnostic_text}")
+        } else {
+            format!("upstream response body was interrupted; {diagnostic_text}")
+        };
         (
             502,
             serde_json::json!({
-                "error_kind": "ambiguous_transport",
+                "error_kind": evidence.error_code,
                 "safe_to_retry_other_channel": false,
                 "safe_to_retry_same_channel": false,
                 "error": {
-                    "message": format!("upstream request outcome is unknown; automatic replay was refused; {diagnostic_text}"),
-                    "type": "ambiguous_transport",
-                    "code": "ambiguous_transport",
+                    "message": message,
+                    "type": evidence.error_code,
+                    "code": evidence.error_code,
                 }
             })
             .to_string(),
@@ -554,8 +567,8 @@ fn supplier_execution_error_payload(
     payload.insert(
         "error_kind".to_string(),
         serde_json::Value::String(
-            if ambiguous_transport {
-                "ambiguous_transport"
+            if transport_interruption {
+                &evidence.error_code
             } else {
                 "supplier_execution_error"
             }
@@ -567,15 +580,10 @@ fn supplier_execution_error_payload(
         serde_json::Value::String(evidence.error_code.clone()),
     );
     attach_execution_evidence(&mut payload, &evidence);
-    if ambiguous_transport {
+    if transport_interruption || evidence.response_started || evidence.usable_output_produced {
         payload.insert("safe_to_retry_other_channel".to_string(), false.into());
         payload.insert("safe_to_retry_same_channel".to_string(), false.into());
-    } else if evidence.recommendation.retry == "other_channel"
-        && !evidence.upstream_attempted
-        && !evidence.upstream_response_received
-        && !evidence.response_started
-        && !evidence.usable_output_produced
-    {
+    } else if before_dispatch {
         // Keep rolling upgrades safe: current servers adjudicate the structured
         // evidence, while older servers understand this conservative top-level
         // hint. It is only emitted when the provider was definitely untouched.
@@ -591,7 +599,6 @@ fn supplier_execution_error_payload(
             "protocol",
             "target_protocol",
             "model",
-            "safe_to_retry_other_channel",
         ] {
             if let Some(field) = value.get(key) {
                 payload.insert(key.to_string(), field.clone());
@@ -710,6 +717,24 @@ mod request_task_tests {
     }
 
     #[test]
+    fn subscription_adapter_rejection_can_reroute_before_dispatch() {
+        for message in [
+            "Cursor account catalog has no matching model/reasoning route for claude-sonnet-5",
+            "Kiro cannot execute hosted/provider tools",
+        ] {
+            let payload = supplier_execution_error_payload(&request_conversion_failure(format!("capability_mismatch: {message}")));
+            let wire = crate::surface_wire::SurfaceEnvelope::from_payload(&payload).unwrap();
+            assert_eq!(wire.status, Some(422));
+            assert_eq!(payload["error_kind"], "capability_mismatch");
+            assert_eq!(payload["error"], message);
+            assert_eq!(payload["safe_to_retry_other_channel"], true);
+            assert_eq!(payload["safe_to_retry_same_channel"], false);
+            assert_eq!(payload[EXECUTION_EVIDENCE_FIELD]["upstream_attempted"], false);
+            assert!(failure_payload_skips_attempt_budget(&payload));
+        }
+    }
+
+    #[test]
     fn route_mismatches_survive_supplier_error_reporting() {
         for (error_kind, issue_code, feature) in [
             (
@@ -736,19 +761,26 @@ mod request_task_tests {
             })
             .to_string();
 
-            let payload = supplier_execution_error_payload(&anyhow!(error));
-            let wire = SurfaceEnvelope::from_payload(&payload).expect("route mismatch wire");
-            let body: serde_json::Value =
-                serde_json::from_str(wire.body.utf8().expect("route mismatch body"))
-                    .expect("route mismatch json");
+            for failure in [anyhow!(error.clone()), request_conversion_failure(&error)] {
+                let payload = supplier_execution_error_payload(&failure);
+                let wire = SurfaceEnvelope::from_payload(&payload).expect("route mismatch wire");
+                let body: serde_json::Value =
+                    serde_json::from_str(wire.body.utf8().expect("route mismatch body"))
+                        .expect("route mismatch json");
 
-            assert_eq!(wire.status, Some(422));
-            assert_eq!(payload["error_kind"], error_kind);
-            assert_eq!(payload["error"], error_text);
-            assert_eq!(payload["feature"], feature);
-            assert_eq!(payload["safe_to_retry_other_channel"], true);
-            assert_eq!(body["error_kind"], error_kind);
-            assert_eq!(body["issue_code"], issue_code);
+                assert_eq!(wire.status, Some(422));
+                assert_eq!(payload["error_kind"], error_kind);
+                assert_eq!(payload["error"], error_text);
+                assert_eq!(payload["feature"], feature);
+                assert_eq!(payload["safe_to_retry_other_channel"], true);
+                assert_eq!(body["error_kind"], error_kind);
+                assert_eq!(body["issue_code"], issue_code);
+                let evidence = &payload[EXECUTION_EVIDENCE_FIELD];
+                assert_eq!(evidence["error_code"], issue_code);
+                assert_eq!(evidence["fault_domain_hint"], "capability");
+                assert_eq!(evidence["upstream_attempted"], false);
+                assert!(failure_payload_skips_attempt_budget(&payload));
+            }
         }
     }
 
@@ -803,6 +835,26 @@ mod request_task_tests {
         assert_eq!(evidence["recommendation"]["supplier_settlement"], "review");
         assert_eq!(evidence["recommendation"]["supplier_penalty"], "ineligible");
         assert_eq!(evidence["recommendation"]["retry"], "none");
+    }
+
+    #[test]
+    fn capability_context_cannot_override_execution_evidence() {
+        let mismatch = serde_json::json!({
+            "error_kind": "capability_mismatch",
+            "safe_to_retry_other_channel": true,
+        });
+        for (error, expected_kind, replay_hint) in [
+            (crate::channel_executor::ambiguous_transport_error("outcome unknown"), "ambiguous_transport", Some(false)),
+            (response_conversion_failure(true, true, "output already started"), "supplier_execution_error", Some(false)),
+            (response_conversion_failure(false, false, "unusable response"), "supplier_execution_error", None),
+        ] {
+            let payload = supplier_execution_error_payload(&error.context(mismatch.to_string()));
+            let wire = SurfaceEnvelope::from_payload(&payload).unwrap();
+            assert_eq!(wire.status, Some(502));
+            assert_eq!(payload["error_kind"], expected_kind);
+            assert_eq!(payload.get("safe_to_retry_other_channel").and_then(serde_json::Value::as_bool), replay_hint);
+            assert!(!failure_payload_skips_attempt_budget(&payload));
+        }
     }
 
     fn request_message(id: &str, raw_query: &str, stream: bool) -> SupplierMessage {

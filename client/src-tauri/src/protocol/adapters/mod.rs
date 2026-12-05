@@ -3,8 +3,12 @@ mod gemini_native;
 mod openai_chat;
 mod openai_responses;
 
-pub(crate) use gemini_native::{gemini_cached_content_names, gemini_thinking_config};
-pub(crate) use openai_chat::OpenAiChatAdapter;
+pub(crate) use gemini_native::{
+    decode_finish as decode_gemini_finish, decode_response_format as gemini_response_format,
+    decode_usage as decode_gemini_usage, encode_usage as encode_gemini_usage,
+    gemini_cached_content_names, gemini_thinking_config,
+};
+pub(crate) use openai_chat::{OpenAiChatAdapter, encode_usage as encode_chat_usage};
 pub(crate) use openai_responses::{
     OpenAiResponsesAdapter, project_responses_standalone_outputs, responses_finish_fields,
 };

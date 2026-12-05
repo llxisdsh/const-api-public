@@ -229,17 +229,6 @@ export function supplierDeletedNotice(channel: string, stoppedRuntime: boolean) 
     : "supplier.messages.deleted", { channel });
 }
 
-export function finishSupplierDeletion<
-  TChannel extends { id: string; models?: string[] },
->(remainingChannels: TChannel[]) {
-  const nextChannel = remainingChannels[0];
-  return {
-    closeDetail: true,
-    selectedChannelId: nextChannel?.id ?? "",
-    models: nextChannel?.models ?? [],
-  };
-}
-
 export type SupplierLifecyclePresentationInput = {
   saved: boolean;
   enabledForSupply: boolean;

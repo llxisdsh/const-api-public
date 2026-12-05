@@ -45,6 +45,112 @@ fn anthropic_function(name: &str) -> Value {
 }
 
 #[test]
+fn repeated_developer_instructions_reach_each_target_in_order() {
+    for source in [ProtocolKind::OpenAiResponses, ProtocolKind::OpenAiChat] {
+        for stream in [false, true] {
+            let messages = json!([
+                {"role":"developer","content":"First developer instruction."},
+                {"role":"system","content":"System instruction."},
+                {"role":"developer","content":"Second developer instruction."},
+                {"role":"user","content":"Answer briefly."}
+            ]);
+            let mut body = json!({"model":"source-model","stream":stream});
+            if source == ProtocolKind::OpenAiResponses {
+                body["instructions"] = json!("Request instruction.");
+                body["input"] = messages;
+            } else {
+                body["messages"] = messages;
+            }
+            for target in PROTOCOLS {
+                let converted = converted_request_body(source, target, &body);
+                let decoded =
+                    decode_request(target, &converted, &target_context(source, target)).unwrap();
+                let instructions = decoded
+                    .instructions
+                    .iter()
+                    .map(|instruction| visible_text(&instruction.blocks))
+                    .collect::<String>();
+                let prefix = if source == ProtocolKind::OpenAiResponses {
+                    "Request instruction."
+                } else {
+                    ""
+                };
+                assert_eq!(
+                    instructions,
+                    format!(
+                        "{prefix}First developer instruction.System instruction.Second developer instruction."
+                    ),
+                    "{source} -> {target}, stream={stream}"
+                );
+                assert_eq!(visible_text(&decoded.turns[0].blocks), "Answer briefly.");
+                if source == target {
+                    assert_eq!(converted, body);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn anthropic_deferred_function_preserves_its_callable_schema_across_protocols() {
+    let source = ProtocolKind::AnthropicMessages;
+    let schema =
+        json!({"type":"object", "properties":{"city":{"type":"string"}}, "required":["city"]});
+    let mut body = json!({
+        "model":"source-model", "max_tokens":64,
+        "tools":[{"name":"lookup", "description":"Look up a city", "input_schema":schema}],
+        "tool_choice":{"type":"tool","name":"lookup"},
+        "messages":[{"role":"user","content":"Use lookup."}]
+    });
+    for deferred in [true, false] {
+        body["tools"][0]["defer_loading"] = json!(deferred);
+        for target in PROTOCOLS {
+            let converted = converted_request_body(source, target, &body);
+            let decoded =
+                decode_request(target, &converted, &target_context(source, target)).unwrap();
+            let [ToolDefinition::Function(tool)] = decoded.tools.as_slice() else {
+                panic!("{target} lost the function declaration");
+            };
+            assert_eq!(tool.name, "lookup");
+            assert_eq!(tool.description.as_deref(), Some("Look up a city"));
+            assert_eq!(tool.input_schema, schema, "{target}");
+            let supports_delay = matches!(
+                target,
+                ProtocolKind::AnthropicMessages | ProtocolKind::OpenAiResponses
+            );
+            assert_eq!(
+                tool.defer_loading,
+                supports_delay.then_some(deferred),
+                "{target}"
+            );
+        }
+    }
+
+    body["tools"][0]["defer_loading"] = json!(true);
+    body["tools"][0]["allowed_callers"] = json!(["code_execution_20250825"]);
+    let target = ProtocolKind::GeminiNative;
+    let error = convert_non_stream(
+        source,
+        target,
+        &body,
+        &context(source, "source-model", "source-account"),
+        &target_context(source, target),
+        &CapabilityProfile::default(),
+        ConversionPolicy::Production,
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .report()
+            .unwrap()
+            .issues
+            .iter()
+            .any(|issue| issue.feature == Some(Feature::ToolAllowedCallers)
+                && issue.code == "unsupported_required_feature")
+    );
+}
+
+#[test]
 fn anthropic_inline_tools_reach_all_targets_with_latest_active_definitions() {
     let schema =
         json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]});
@@ -1087,6 +1193,125 @@ fn converted_request_body(source: ProtocolKind, target: ProtocolKind, body: &Val
     .body
 }
 
+#[test]
+fn gemini_function_results_are_objects_without_losing_json_types() {
+    for (content, expected) in [
+        ("[1,2]", json!({"output":[1,2]})),
+        ("23", json!({"output":23})),
+        ("null", json!({"output":null})),
+        ("false", json!({"output":false})),
+        (r#"{"ok":true}"#, json!({"ok":true})),
+        ("ok", json!({"content":"ok"})),
+    ] {
+        let body = json!({"model":"source-model","messages":[
+            {"role":"user","content":"run"},
+            {"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"run","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"c1","content":content}
+        ]});
+        let gemini =
+            converted_request_body(ProtocolKind::OpenAiChat, ProtocolKind::GeminiNative, &body);
+        assert_eq!(
+            gemini.pointer("/contents/2/parts/0/functionResponse/response"),
+            Some(&expected),
+            "{content}"
+        );
+    }
+}
+
+#[test]
+fn gemini_request_spellings_retain_system_sampling_and_response_schema() {
+    let schema = json!({"type":"object","properties":{"required":{"type":"string"}}});
+    let contents = json!([{"role":"user","parts":[{"text":"hello"}]}]);
+    let system = json!({"parts":[{"text":"be concise"}]});
+    let camel = json!({"contents":contents,"systemInstruction":system,"generationConfig":{
+        "topP":0.75,"maxOutputTokens":99,"responseMimeType":"application/json","responseJsonSchema":schema}});
+    let snake = json!({"contents":contents,"system_instruction":system,"generation_config":{
+        "top_p":0.75,"max_output_tokens":99,"response_mime_type":"application/json","response_json_schema":schema}});
+    for target in [
+        ProtocolKind::OpenAiResponses,
+        ProtocolKind::OpenAiChat,
+        ProtocolKind::AnthropicMessages,
+    ] {
+        let body = converted_request_body(ProtocolKind::GeminiNative, target, &snake);
+        assert_eq!(
+            body,
+            converted_request_body(ProtocolKind::GeminiNative, target, &camel),
+            "{target}"
+        );
+        assert!(
+            body.to_string().contains("be concise") && body.to_string().contains("0.75"),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn inline_pdf_survives_openai_files_and_provider_scoped_ids_do_not_cross_vendors() {
+    let data = "data:application/pdf;base64,JVBERg==";
+    let request = json!({"model":"source-model","input":[{"role":"user","content":[
+        {"type":"input_file","file_data":data,"filename":"doc.pdf"}
+    ]}]});
+    let chat = converted_request_body(
+        ProtocolKind::OpenAiResponses,
+        ProtocolKind::OpenAiChat,
+        &request,
+    );
+    let file = &chat["messages"][0]["content"][0];
+    assert_eq!(
+        file,
+        &json!({"type":"file","file":{"file_data":data,"filename":"doc.pdf"}})
+    );
+    let roundtrip = converted_request_body(
+        ProtocolKind::OpenAiChat,
+        ProtocolKind::OpenAiResponses,
+        &chat,
+    );
+    assert_eq!(roundtrip["input"][0]["content"][0]["file_data"], data);
+    let gemini = json!({"contents":[{"role":"user","parts":[{"fileData":{"fileUri":"files/only-google"}}]}]});
+    for target in [
+        ProtocolKind::OpenAiChat,
+        ProtocolKind::OpenAiResponses,
+        ProtocolKind::AnthropicMessages,
+    ] {
+        let error = convert_non_stream(
+            ProtocolKind::GeminiNative,
+            target,
+            &gemini,
+            &context(ProtocolKind::GeminiNative, "m", "a"),
+            &target_context(ProtocolKind::GeminiNative, target),
+            &CapabilityProfile::default(),
+            ConversionPolicy::Production,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.code(),
+            "provider_file_incompatible",
+            "{target}: {error}"
+        );
+    }
+}
+
+#[test]
+fn responses_parallel_calls_share_one_chat_turn_and_keep_result_ids() {
+    let request = json!({"model":"source-model","input":[{"role":"user","content":"run both"},
+        {"type":"function_call","call_id":"a","name":"one","arguments":"{}"},
+        {"type":"function_call","call_id":"b","name":"two","arguments":"{}"},
+        {"type":"function_call_output","call_id":"a","output":"first"},
+        {"type":"function_call_output","call_id":"b","output":"second"}
+    ]});
+    let chat = converted_request_body(
+        ProtocolKind::OpenAiResponses,
+        ProtocolKind::OpenAiChat,
+        &request,
+    );
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[1]["tool_calls"][0]["id"], "a");
+    assert_eq!(messages[1]["tool_calls"][1]["id"], "b");
+    assert_eq!(messages[2]["tool_call_id"], "a");
+    assert_eq!(messages[3]["tool_call_id"], "b");
+}
+
 fn assert_unsupported_feature(
     error: &ProtocolFacadeError,
     feature: Feature,
@@ -2047,6 +2272,53 @@ fn openai_conversion_omits_unsupported_thinking_budget_with_a_warning() {
 }
 
 #[test]
+fn gemini_xhigh_uses_the_target_models_supported_level_across_protocols() {
+    for source in [
+        ProtocolKind::OpenAiChat,
+        ProtocolKind::OpenAiResponses,
+        ProtocolKind::AnthropicMessages,
+    ] {
+        let mut body = fixture(source).request;
+        match source {
+            ProtocolKind::OpenAiChat => body["reasoning_effort"] = json!("xhigh"),
+            ProtocolKind::OpenAiResponses => body["reasoning"] = json!({"effort":"xhigh"}),
+            ProtocolKind::AnthropicMessages => body["output_config"] = json!({"effort":"xhigh"}),
+            _ => unreachable!(),
+        }
+        for (model, expected) in [
+            ("gemini-4-neon", "XHIGH"),
+            ("google/gemini-4-hydrogen", "XHIGH"),
+            ("gemini-4-neon-cyber-permissive", "XHIGH"),
+            ("gemini-4-carbon", "HIGH"),
+            ("gemini-4-argon", "HIGH"),
+            ("gemini-4-hydrogen-sonar", "HIGH"),
+        ] {
+            let result = convert_non_stream(
+                source,
+                ProtocolKind::GeminiNative,
+                &body,
+                &context(source, "source-model", "source-account"),
+                &context(ProtocolKind::GeminiNative, model, "target-account"),
+                &CapabilityProfile::default(),
+                ConversionPolicy::Production,
+            )
+            .unwrap();
+            assert_eq!(
+                result.body["generationConfig"]["thinkingConfig"]["thinkingLevel"], expected,
+                "{source:?} -> {model}"
+            );
+            let approximated = result
+                .plan
+                .report()
+                .issues
+                .iter()
+                .any(|issue| issue.code == "reasoning_effort_approximated");
+            assert_eq!(approximated, expected == "HIGH", "{source:?} -> {model}");
+        }
+    }
+}
+
+#[test]
 fn gemini_thinking_conversion_respects_documented_model_generations() {
     let convert = |model: &str, reasoning: Value| {
         let body = json!({"model":"source-model", "reasoning":reasoning,
@@ -2112,6 +2384,21 @@ fn gemini_thinking_conversion_respects_documented_model_generations() {
         assert_eq!(
             convert(model, json!({"effort":"minimal"})).unwrap().body["generationConfig"]["thinkingConfig"],
             json!({"thinkingLevel":"LOW"})
+        );
+    }
+    for effort in ["max", "ultra"] {
+        let result = convert("gemini-4-neon", json!({"effort":effort})).unwrap();
+        assert_eq!(
+            result.body["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel":"XHIGH"})
+        );
+        assert!(
+            result
+                .plan
+                .report()
+                .issues
+                .iter()
+                .any(|issue| issue.code == "reasoning_effort_approximated")
         );
     }
     for model in [
@@ -2413,10 +2700,18 @@ fn structured_output_schema_crosses_every_protocol_pair_without_semantic_loss() 
             else {
                 panic!("{source} -> {target} lost JSON schema");
             };
-            if source == ProtocolKind::GeminiNative || target == ProtocolKind::GeminiNative {
-                assert_eq!(name, "gemini_response", "{source} -> {target}");
-            } else {
-                assert_eq!(name, "answer", "{source} -> {target}");
+            // Gemini and Anthropic accept a schema without a transport-level name.
+            let expected_name = match (source, target) {
+                (_, ProtocolKind::GeminiNative) => "gemini_response",
+                (_, ProtocolKind::AnthropicMessages) => "response",
+                (ProtocolKind::GeminiNative, _) => "gemini_response",
+                (ProtocolKind::AnthropicMessages, _) => "response",
+                _ => "answer",
+            };
+            assert_eq!(name, expected_name, "{source} -> {target}");
+            if target == ProtocolKind::AnthropicMessages {
+                let format = &converted.body["output_config"]["format"];
+                assert!(format.get("name").is_none() && format.get("description").is_none());
             }
             assert_eq!(schema["required"][0], "steps", "{source} -> {target}");
             assert_eq!(

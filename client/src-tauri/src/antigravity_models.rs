@@ -32,6 +32,7 @@ enum ReasoningRoutePreference {
     Low,
     Medium,
     High,
+    XHigh,
 }
 
 impl ReasoningRoutePreference {
@@ -48,16 +49,13 @@ impl ReasoningRoutePreference {
         ) {
             return Some(Self::Disabled);
         }
-        let effort = ReasoningEffort::parse(value)?;
-        if effort == ReasoningEffort::None {
-            return Some(Self::Disabled);
-        }
-        match effort.route_tier() {
-            "low" => Some(Self::Low),
-            "medium" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            _ => None,
-        }
+        Some(match ReasoningEffort::parse(value)? {
+            ReasoningEffort::None => Self::Disabled,
+            ReasoningEffort::Minimal | ReasoningEffort::Low => Self::Low,
+            ReasoningEffort::Medium => Self::Medium,
+            ReasoningEffort::High => Self::High,
+            ReasoningEffort::XHigh | ReasoningEffort::Max | ReasoningEffort::Ultra => Self::XHigh,
+        })
     }
 
     const fn as_str(self) -> &'static str {
@@ -67,6 +65,7 @@ impl ReasoningRoutePreference {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::XHigh => "xhigh",
         }
     }
 
@@ -92,6 +91,13 @@ pub(crate) struct PreparedAntigravityRequest {
     pub(crate) native_body: String,
 }
 
+// These two entries are IDE inline completion and cursor navigation. They
+// carry quota metadata even when fetchAvailableModels omits isInternal.
+fn is_editor_tab_model(id: &str) -> bool {
+    id.eq_ignore_ascii_case("tab_flash_lite_preview")
+        || id.eq_ignore_ascii_case("tab_jump_flash_lite_preview")
+}
+
 pub(crate) fn model_routes_from_catalog(value: &serde_json::Value) -> Vec<AntigravityModelRoute> {
     let Some(models) = value.get("models").and_then(serde_json::Value::as_object) else {
         return Vec::new();
@@ -102,6 +108,7 @@ pub(crate) fn model_routes_from_catalog(value: &serde_json::Value) -> Vec<Antigr
         .filter_map(|(index, (upstream_model, metadata))| {
             let upstream_model = upstream_model.trim();
             if upstream_model.is_empty()
+                || is_editor_tab_model(upstream_model)
                 || metadata
                     .get("isInternal")
                     .and_then(serde_json::Value::as_bool)
@@ -163,11 +170,23 @@ pub(crate) fn public_models_from_routes(routes: &[AntigravityModelRoute]) -> Vec
 pub(crate) fn model_routes_from_credential(
     credential: &serde_json::Value,
 ) -> Vec<AntigravityModelRoute> {
-    credential
+    let mut routes = credential
         .get(ANTIGRAVITY_MODEL_ROUTES_KEY)
-        .cloned()
-        .and_then(|value| serde_json::from_value(value).ok())
-        .unwrap_or_default()
+        .and_then(|value| Vec::<AntigravityModelRoute>::deserialize(value).ok())
+        .unwrap_or_default();
+    // Older stored routes have the same wire IDs but predate these public
+    // families. An upgrade must work before the next catalog refresh.
+    routes.retain(|route| !is_editor_tab_model(&route.upstream_model));
+    for route in &mut routes {
+        if let Some((family, effort)) = fixed_effort_variant(&route.upstream_model)
+            && (route.canonical_model != family
+                || route.reasoning_effort.as_deref() != Some(effort))
+        {
+            route.canonical_model = family.to_owned();
+            route.reasoning_effort = Some(effort.to_owned());
+        }
+    }
+    routes
 }
 
 pub(crate) fn model_routes_json(
@@ -194,28 +213,46 @@ pub(crate) fn resolve_model_for_request(
         // An explicitly requested private route is authoritative. This keeps
         // backward compatibility for callers that deliberately select a
         // concrete `-high`/`-low` route instead of the public canonical model.
-        return resolved_from_route(route, false);
+        let disabled = request_bodies
+            .iter()
+            .find_map(|body| reasoning_preference_from_body(body))
+            == Some(ReasoningRoutePreference::Disabled);
+        return resolved_from_route(route, disabled);
     }
 
     let (canonical_model, inferred_effort) = canonical_model_and_effort(requested_base);
+    // An earlier catalog exposed this intermediate name. Its optional Extra
+    // level addresses the tiered wire mode, even when ordinary XHigh exists.
+    let tiered_alias = requested_base.eq_ignore_ascii_case("gemini-4-hydrogen-tiered");
+    let inferred = inferred_effort
+        .as_deref()
+        .and_then(ReasoningRoutePreference::parse);
     let desired_reasoning = suffix_effort
         .as_deref()
         .and_then(ReasoningRoutePreference::parse)
-        .or_else(|| {
-            inferred_effort
-                .as_deref()
-                .and_then(ReasoningRoutePreference::parse)
-        })
+        .or(inferred.filter(|_| !tiered_alias))
         .or_else(|| {
             request_bodies
                 .iter()
                 .find_map(|body| reasoning_preference_from_body(body))
-        });
+        })
+        .or(inferred);
     let preserve_explicit_disable = desired_reasoning == Some(ReasoningRoutePreference::Disabled);
-    let candidates = routes
+    let mut candidates = routes
         .iter()
         .filter(|route| route.canonical_model.eq_ignore_ascii_case(&canonical_model))
         .collect::<Vec<_>>();
+    if tiered_alias {
+        let is_tiered = |route: &&AntigravityModelRoute| {
+            route
+                .upstream_model
+                .to_ascii_lowercase()
+                .starts_with("gemini-4-hydrogen-tiered-")
+        };
+        if candidates.iter().any(is_tiered) {
+            candidates.retain(is_tiered);
+        }
+    }
     let available_candidates = candidates
         .iter()
         .copied()
@@ -228,14 +265,26 @@ pub(crate) fn resolve_model_for_request(
     };
 
     if let Some(desired_reasoning) = desired_reasoning {
-        if let Some(route) = candidates.iter().copied().find(|route| {
-            route
-                .reasoning_effort
-                .as_deref()
-                .and_then(ReasoningRoutePreference::parse)
-                == Some(desired_reasoning)
-        }) {
+        let matching_effort = |effort: ReasoningRoutePreference| {
+            candidates
+                .iter()
+                .copied()
+                .filter(|route| route.reasoning_effort.as_deref() == Some(effort.as_str()))
+                // Prefer the ordinary XHigh route when both modes are offered.
+                .min_by_key(|route| {
+                    route
+                        .upstream_model
+                        .to_ascii_lowercase()
+                        .ends_with("-tiered-xhigh")
+                })
+        };
+        if let Some(route) = matching_effort(desired_reasoning) {
             return resolved_from_route(route, preserve_explicit_disable);
+        }
+        if desired_reasoning == ReasoningRoutePreference::XHigh
+            && let Some(route) = matching_effort(ReasoningRoutePreference::High)
+        {
+            return resolved_from_route(route, false);
         }
         if desired_reasoning == ReasoningRoutePreference::Disabled {
             if let Some(route) = candidates.iter().copied().find(|route| {
@@ -246,7 +295,16 @@ pub(crate) fn resolve_model_for_request(
             }
         }
     }
-    if let Some(route) = candidates.iter().copied().find(|route| route.recommended) {
+    // The account can mark every level recommended. Prefer ordinary High
+    // on that tie; a single upstream recommendation still takes precedence.
+    if let Some(route) = candidates
+        .iter()
+        .copied()
+        .filter(|route| route.recommended)
+        .min_by_key(|route| {
+            fixed_effort_variant(&route.upstream_model).is_some_and(|(_, effort)| effort != "high")
+        })
+    {
         return resolved_from_route(route, preserve_explicit_disable);
     }
     if let Some(route) = candidates
@@ -256,7 +314,7 @@ pub(crate) fn resolve_model_for_request(
     {
         return resolved_from_route(route, preserve_explicit_disable);
     }
-    for effort in ["auto", "high", "medium", "low"] {
+    for effort in ["auto", "high", "medium", "low", "xhigh"] {
         if let Some(route) = candidates.iter().copied().find(|route| {
             route
                 .reasoning_effort
@@ -270,7 +328,7 @@ pub(crate) fn resolve_model_for_request(
         return resolved_from_route(route, preserve_explicit_disable);
     }
 
-    let upstream_model = if requested_base.eq_ignore_ascii_case(&canonical_model) {
+    let upstream_model = if tiered_alias || requested_base.eq_ignore_ascii_case(&canonical_model) {
         fallback_upstream_model(&canonical_model, desired_reasoning)
     } else {
         callable_upstream_model_id(requested_base)
@@ -377,7 +435,9 @@ fn normalize_antigravity_claude_request(body: &str) -> anyhow::Result<String> {
 
     let mut has_function_declarations = false;
     for declarations in tools.into_iter().flatten().filter_map(|tool| {
-        tool.get_mut("functionDeclarations")
+        let tool = tool.as_object_mut()?;
+        let field = proto_json_key(tool, "functionDeclarations", "function_declarations");
+        tool.get_mut(field)
             .and_then(serde_json::Value::as_array_mut)
     }) {
         for declaration in declarations {
@@ -386,7 +446,12 @@ fn normalize_antigravity_claude_request(body: &str) -> anyhow::Result<String> {
             };
             has_function_declarations = true;
             let parameters = declaration.remove("parameters");
-            let json_schema = declaration.remove("parametersJsonSchema");
+            let field = proto_json_key(
+                declaration,
+                "parametersJsonSchema",
+                "parameters_json_schema",
+            );
+            let json_schema = declaration.remove(field);
             let schema = parameters.or(json_schema);
             declaration.insert(
                 "parameters".to_string(),
@@ -866,7 +931,7 @@ fn ensure_antigravity_claude_object_schema(
     schema.insert("required".to_string(), serde_json::Value::Array(required));
 }
 
-fn append_antigravity_schema_hint(
+pub(crate) fn append_antigravity_schema_hint(
     schema: &mut serde_json::Map<String, serde_json::Value>,
     keyword: &str,
     value: &serde_json::Value,
@@ -896,21 +961,34 @@ fn append_antigravity_schema_text_hint(
     schema.insert("description".to_string(), serde_json::json!(description));
 }
 
+fn proto_json_key<'a>(
+    object: &serde_json::Map<String, serde_json::Value>,
+    camel: &'a str,
+    snake: &'a str,
+) -> &'a str {
+    if object.contains_key(snake) && !object.contains_key(camel) {
+        snake
+    } else {
+        camel
+    }
+}
+
 fn ensure_antigravity_claude_validated_mode(body: &mut serde_json::Value) {
     let Some(body) = body.as_object_mut() else {
         return;
     };
-    let tool_config = body
-        .entry("toolConfig")
-        .or_insert_with(|| serde_json::json!({}));
-    if !tool_config.is_object() {
-        return;
-    }
+    let field = proto_json_key(body, "toolConfig", "tool_config");
+    let tool_config = body.entry(field).or_insert_with(|| serde_json::json!({}));
     let Some(tool_config) = tool_config.as_object_mut() else {
         return;
     };
+    let field = proto_json_key(
+        tool_config,
+        "functionCallingConfig",
+        "function_calling_config",
+    );
     let function_config = tool_config
-        .entry("functionCallingConfig")
+        .entry(field)
         .or_insert_with(|| serde_json::json!({}));
     let Some(function_config) = function_config.as_object_mut() else {
         return;
@@ -932,14 +1010,44 @@ pub(crate) fn remove_route_encoded_reasoning(
         return Ok(body.to_string());
     }
     let mut value: serde_json::Value = serde_json::from_str(body)?;
-    remove_nested_object_field(&mut value, "generationConfig", "thinkingConfig");
-    remove_nested_object_field(&mut value, "generation_config", "thinking_config");
-    if let Some(object) = value.as_object_mut() {
-        object.remove("reasoning");
-        object.remove("reasoning_effort");
-        object.remove("thinking");
-        object.remove("thinking_level");
+    let Some(object) = value.as_object_mut() else {
+        return Ok(body.to_owned());
+    };
+    for (generation, thinking) in [
+        ("generationConfig", "thinkingConfig"),
+        ("generation_config", "thinking_config"),
+    ] {
+        let Some(config) = object
+            .get_mut(generation)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        if let Some(controls) = config
+            .get_mut(thinking)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            // includeThoughts controls response visibility independently of depth.
+            for key in [
+                "thinkingBudget",
+                "thinkingLevel",
+                "thinking_budget",
+                "thinking_level",
+            ] {
+                controls.remove(key);
+            }
+            if controls.is_empty() {
+                config.remove(thinking);
+            }
+        }
+        if config.is_empty() {
+            object.remove(generation);
+        }
     }
+    object.remove("reasoning");
+    object.remove("reasoning_effort");
+    object.remove("thinking");
+    object.remove("thinking_level");
     serde_json::to_string(&value).map_err(Into::into)
 }
 
@@ -956,6 +1064,9 @@ pub(crate) fn canonicalize_quota_windows(windows: Vec<QuotaWindow>) -> Vec<Quota
             collapsed.push(window);
             continue;
         };
+        if is_editor_tab_model(raw_model) {
+            continue;
+        }
         let canonical_model = canonical_model_id(raw_model);
         if canonical_model.is_empty() {
             continue;
@@ -1032,11 +1143,22 @@ fn resolved_from_route(
     route: &AntigravityModelRoute,
     preserve_explicit_disable: bool,
 ) -> ResolvedAntigravityModel {
+    // The account catalog can introduce a new family of fixed-depth routes.
+    // Only treat the suffix as authoritative when it agrees with both the
+    // catalog's family and its effort. Other wire aliases keep native controls.
+    let catalog_encodes_effort =
+        route
+            .upstream_model
+            .rsplit_once('-')
+            .is_some_and(|(family, level)| {
+                family.eq_ignore_ascii_case(&route.canonical_model)
+                    && ReasoningRoutePreference::parse(level).is_some_and(|effort| {
+                        route.reasoning_effort.as_deref() == Some(effort.as_str())
+                    })
+            });
     ResolvedAntigravityModel {
-        route_encodes_reasoning: route_encodes_reasoning(
-            &route.canonical_model,
-            &route.upstream_model,
-        ),
+        route_encodes_reasoning: catalog_encodes_effort
+            || route_encodes_reasoning(&route.canonical_model, &route.upstream_model),
         preserve_explicit_disable,
         canonical_model: route.canonical_model.clone(),
         upstream_model: route.upstream_model.clone(),
@@ -1071,6 +1193,31 @@ pub(crate) fn callable_upstream_model_id(model: &str) -> String {
     }
 }
 
+// Only documented model families share a pricing identity. Sonar and other
+// named modes must retain their own identity until their contract is known.
+fn fixed_effort_variant(id: &str) -> Option<(&'static str, &'static str)> {
+    let (family, suffix) = id.rsplit_once('-')?;
+    let effort = ["low", "medium", "high", "xhigh"]
+        .into_iter()
+        .find(|known| suffix.eq_ignore_ascii_case(known))?;
+    if family.eq_ignore_ascii_case("gemini-4-hydrogen-tiered") {
+        return match effort {
+            "high" => Some(("gemini-4-hydrogen", "auto")),
+            "xhigh" => Some(("gemini-4-hydrogen", "xhigh")),
+            _ => None,
+        };
+    }
+    let family = [
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+    ]
+    .into_iter()
+    .find(|known| family.eq_ignore_ascii_case(known))?;
+    (effort != "xhigh" || family.starts_with("gemini-")).then_some((family, effort))
+}
+
 fn canonical_model_and_effort(model: &str) -> (String, Option<String>) {
     let (model, suffix_effort) = split_model_suffix(model);
     let normalized = model.trim().to_ascii_lowercase();
@@ -1097,6 +1244,12 @@ fn canonical_model_and_effort(model: &str) -> (String, Option<String>) {
         | "gemini-claude-sonnet-4-5-thinking" => ("claude-sonnet-4-6", Some("high")),
         "gpt-oss-120b-medium" => ("gpt-oss-120b", Some("medium")),
         _ => {
+            if let Some((family, effort)) = fixed_effort_variant(&normalized) {
+                return (
+                    family.to_owned(),
+                    suffix_effort.or_else(|| Some(effort.to_owned())),
+                );
+            }
             if let Some(base) = normalized
                 .strip_prefix("claude-")
                 .and_then(|value| value.strip_suffix("-thinking"))
@@ -1129,6 +1282,20 @@ fn canonical_model_and_effort(model: &str) -> (String, Option<String>) {
         mapped.0.to_string(),
         suffix_effort.or_else(|| mapped.1.map(str::to_string)),
     )
+}
+
+pub(crate) fn requested_acp_model<'a>(
+    model: &'a str,
+    body: &str,
+) -> (&'a str, Option<String>, bool) {
+    let (id, suffix) = split_model_suffix(model);
+    let body_effort = reasoning_preference_from_body(body);
+    // An explicit model suffix selects a depth. An explicit disable in the
+    // request still controls whether the adapter may emit thought summaries.
+    let hide_thoughts = suffix.as_deref() == Some("disabled")
+        || body_effort == Some(ReasoningRoutePreference::Disabled);
+    let effort = suffix.or_else(|| body_effort.map(|level| level.as_str().to_owned()));
+    (id, effort, hide_thoughts)
 }
 
 fn split_model_suffix(model: &str) -> (&str, Option<String>) {
@@ -1254,7 +1421,7 @@ fn fallback_upstream_model(
                 Some(ReasoningRoutePreference::Automatic) => "tiered",
                 Some(ReasoningRoutePreference::Low) => "low",
                 Some(ReasoningRoutePreference::Medium) => "medium",
-                Some(ReasoningRoutePreference::High) => "high",
+                Some(ReasoningRoutePreference::High | ReasoningRoutePreference::XHigh) => "high",
                 Some(ReasoningRoutePreference::Disabled) => {
                     return canonical_model.to_string();
                 }
@@ -1281,34 +1448,19 @@ fn route_encodes_reasoning(canonical_model: &str, upstream_model: &str) -> bool 
     if canonical_model.eq_ignore_ascii_case(upstream_model) {
         return false;
     }
-    matches!(
-        upstream_model.to_ascii_lowercase().as_str(),
-        "gemini-3.6-flash-high"
-            | "gemini-3.6-flash-medium"
-            | "gemini-3.6-flash-low"
-            | "gemini-3.6-flash-tiered"
-            | "gemini-3-flash-agent"
-            | "gemini-3.5-flash-low"
-            | "gemini-3.5-flash-extra-low"
-            | "gpt-oss-120b-medium"
-    )
-}
-
-fn remove_nested_object_field(value: &mut serde_json::Value, parent: &str, field: &str) {
-    let Some(object) = value.as_object_mut() else {
-        return;
-    };
-    let remove_parent = object
-        .get_mut(parent)
-        .and_then(serde_json::Value::as_object_mut)
-        .map(|parent_object| {
-            parent_object.remove(field);
-            parent_object.is_empty()
-        })
-        .unwrap_or(false);
-    if remove_parent {
-        object.remove(parent);
-    }
+    let upstream_model = upstream_model.to_ascii_lowercase();
+    fixed_effort_variant(&upstream_model).is_some()
+        || matches!(
+            upstream_model.as_str(),
+            "gemini-3.6-flash-high"
+                | "gemini-3.6-flash-medium"
+                | "gemini-3.6-flash-low"
+                | "gemini-3.6-flash-tiered"
+                | "gemini-3-flash-agent"
+                | "gemini-3.5-flash-low"
+                | "gemini-3.5-flash-extra-low"
+                | "gpt-oss-120b-medium"
+        )
 }
 
 #[cfg(test)]
@@ -1319,6 +1471,218 @@ mod tests {
         serde_json::json!({
             ANTIGRAVITY_MODEL_ROUTES_KEY: routes
         })
+    }
+
+    #[test]
+    fn account_effort_routes_keep_the_wire_id_and_share_only_their_family() {
+        let mut models = serde_json::Map::new();
+        for family in [
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "gemini-4-neon",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-4-argon",
+            "gemini-4-carbon",
+        ] {
+            for effort in ["high", "low", "medium"] {
+                models.insert(
+                    format!("{family}-{effort}"),
+                    serde_json::json!({"recommended":true}),
+                );
+            }
+        }
+        for id in [
+            "gemini-4-neon-xhigh",
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-hydrogen-tiered-high",
+            "gemini-4-hydrogen-tiered-xhigh",
+            "gemini-4-hydrogen-sonar",
+            "tab_flash_lite_preview",
+            "tab_jump_flash_lite_preview",
+            "gemini-3.1-flash-image",
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-flash-thinking",
+            "gemini-2.5-pro",
+            "gemini-3-flash",
+            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash-tiered",
+            "gpt-oss-120b-medium",
+        ] {
+            models.insert(id.into(), serde_json::json!({}));
+        }
+        assert_eq!(models.len(), 38);
+        let mut routes = model_routes_from_catalog(&serde_json::json!({"models": models}));
+        let public = public_models_from_routes(&routes);
+        assert_eq!(public.len(), 16);
+        assert!(public.contains(&"gemini-4-hydrogen-sonar".into()));
+        assert!(public.contains(&"gemini-3.1-flash-image".into()));
+        routes.reverse();
+        let credential = credential_with_routes(routes);
+        let resolve = |model: &str, body: &str| {
+            resolve_model_for_request(&credential, model, &[body]).upstream_model
+        };
+        for family in ["claude-opus-5-5", "claude-sonnet-5-5"] {
+            for effort in ["low", "medium", "high"] {
+                let body = serde_json::json!({"thinking":{"type":"adaptive"},"output_config":{"effort":effort}}).to_string();
+                assert_eq!(resolve(family, &body), format!("{family}-{effort}"));
+            }
+            assert_eq!(resolve(family, "{}"), format!("{family}-high"));
+            assert_eq!(
+                resolve(family, r#"{"reasoning":{"effort":"xhigh"}}"#),
+                format!("{family}-high")
+            );
+        }
+        assert_eq!(
+            resolve("gemini-4-hydrogen", r#"{"reasoning":{"effort":"xhigh"}}"#),
+            "gemini-4-hydrogen-xhigh"
+        );
+        assert_eq!(
+            resolve("gemini-4-hydrogen", r#"{"thinking":{"type":"adaptive"}}"#),
+            "gemini-4-hydrogen-tiered-high"
+        );
+        assert_eq!(
+            resolve("gemini-4-hydrogen-tiered", "{}"),
+            "gemini-4-hydrogen-tiered-high"
+        );
+        assert_eq!(
+            resolve(
+                "gemini-4-hydrogen-tiered",
+                r#"{"reasoning_effort":"xhigh"}"#
+            ),
+            "gemini-4-hydrogen-tiered-xhigh"
+        );
+        assert_eq!(
+            resolve(
+                "gemini-4-hydrogen-tiered-xhigh",
+                r#"{"reasoning_effort":"low"}"#
+            ),
+            "gemini-4-hydrogen-tiered-xhigh"
+        );
+        assert_eq!(resolve("gemini-4-neon(xhigh)", "{}"), "gemini-4-neon-xhigh");
+        let native_config = r#"{"generationConfig":{"maxOutputTokens":256,"thinkingConfig":{"thinkingBudget":4096,"includeThoughts":true}}}"#;
+        for family in ["gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash"] {
+            let prepared = prepare_subscription_request(
+                &credential,
+                family,
+                r#"{"reasoning":{"effort":"medium"}}"#,
+                native_config,
+            )
+            .unwrap();
+            assert_eq!(prepared.upstream_model, format!("{family}-medium"));
+            let native: serde_json::Value = serde_json::from_str(&prepared.native_body).unwrap();
+            assert_eq!(
+                native["generationConfig"],
+                serde_json::json!({"maxOutputTokens":256, "thinkingConfig":{"includeThoughts":true}})
+            );
+        }
+        let direct =
+            prepare_subscription_request(&credential, "gemini-2.5-pro", "{}", native_config)
+                .unwrap();
+        assert_eq!(direct.upstream_model, "gemini-2.5-pro");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&direct.native_body).unwrap()["generationConfig"],
+            serde_json::from_str::<serde_json::Value>(native_config).unwrap()["generationConfig"]
+        );
+        assert_eq!(
+            resolve("gemini-4-hydrogen-sonar", "{}"),
+            "gemini-4-hydrogen-sonar"
+        );
+    }
+
+    #[test]
+    fn mixed_case_effort_routes_keep_the_account_spelling_on_the_wire() {
+        let routes = [
+            "Gemini-4-Hydrogen-Tiered-XHigh",
+            "Gemini-4-Hydrogen-XHigh",
+            "Claude-Sonnet-5-5-Low",
+            "Claude-Sonnet-5-5-High",
+            "Tab_Flash_Lite_Preview",
+        ];
+        let mut models = serde_json::Map::new();
+        for id in routes {
+            models.insert(id.to_owned(), serde_json::json!({"recommended": true}));
+        }
+        let catalog = serde_json::json!({"models": models});
+        let from_catalog = credential_with_routes(model_routes_from_catalog(&catalog));
+        let from_disk = serde_json::json!({ANTIGRAVITY_MODEL_ROUTES_KEY: routes.map(|id| serde_json::json!({
+            "canonical_model": id, "upstream_model": id, "recommended": true
+        }))});
+        for credential in [from_catalog, from_disk] {
+            assert_eq!(model_routes_from_credential(&credential).len(), 4);
+            let pick = |model: &str, body: &str| {
+                resolve_model_for_request(&credential, model, &[body]).upstream_model
+            };
+            assert_eq!(
+                pick(
+                    "gemini-4-hydrogen-tiered",
+                    r#"{"reasoning_effort":"xhigh"}"#
+                ),
+                routes[0]
+            );
+            assert_eq!(
+                pick("gemini-4-hydrogen", r#"{"reasoning_effort":"xhigh"}"#),
+                routes[1]
+            );
+            assert_eq!(pick("claude-sonnet-5-5", "{}"), routes[3]);
+        }
+    }
+
+    #[test]
+    fn historical_hydrogen_alias_uses_an_account_route_on_a_smaller_roster() {
+        let alias = "gemini-4-hydrogen-tiered";
+        let credential = serde_json::json!({ ANTIGRAVITY_MODEL_ROUTES_KEY: [
+            {"canonical_model":"gemini-4-hydrogen","upstream_model":"gemini-4-hydrogen-high"},
+            {"canonical_model":"gemini-4-hydrogen-xhigh","upstream_model":"gemini-4-hydrogen-xhigh"}
+        ] });
+        for (body, expected) in [
+            ("{}", "gemini-4-hydrogen-high"),
+            (r#"{"reasoning_effort":"xhigh"}"#, "gemini-4-hydrogen-xhigh"),
+        ] {
+            assert_eq!(
+                resolve_model_for_request(&credential, alias, &[body]).upstream_model,
+                expected
+            );
+        }
+        assert_eq!(
+            resolve_model_for_request(&serde_json::json!({}), alias, &["{}"]).upstream_model,
+            "gemini-4-hydrogen"
+        );
+    }
+
+    #[test]
+    fn saved_pre_upgrade_routes_work_before_the_next_successful_account_refresh() {
+        let old = serde_json::json!({ANTIGRAVITY_MODEL_ROUTES_KEY: [
+            {"canonical_model":"claude-sonnet-5-5-low","upstream_model":"claude-sonnet-5-5-low"},
+            {"canonical_model":"gemini-4-hydrogen-xhigh","upstream_model":"gemini-4-hydrogen-xhigh","available":false},
+            {"canonical_model":"gemini-4-hydrogen-tiered-xhigh","upstream_model":"gemini-4-hydrogen-tiered-xhigh"},
+            {"canonical_model":"tab_flash_lite_preview","upstream_model":"tab_flash_lite_preview"}
+        ]});
+        assert_eq!(
+            public_models_from_routes(&model_routes_from_credential(&old)),
+            ["claude-sonnet-5-5", "gemini-4-hydrogen"]
+        );
+        let prepared = prepare_subscription_request(&old, "gemini-4-hydrogen", r#"{"reasoning_effort":"xhigh"}"#,
+            r#"{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH","includeThoughts":true}}}"#).unwrap();
+        assert_eq!(prepared.upstream_model, "gemini-4-hydrogen-tiered-xhigh");
+        let native: serde_json::Value = serde_json::from_str(&prepared.native_body).unwrap();
+        assert_eq!(
+            native["generationConfig"]["thinkingConfig"],
+            serde_json::json!({"includeThoughts":true})
+        );
+        let disable = r#"{"generationConfig":{"thinkingConfig":{"thinkingBudget":0}}}"#;
+        assert_eq!(
+            prepare_subscription_request(&old, "claude-sonnet-5-5-low", disable, disable)
+                .unwrap()
+                .native_body,
+            disable
+        );
+        assert_eq!(
+            resolve_model_for_request(&old, "claude-sonnet-5-5", &["{}"]).upstream_model,
+            "claude-sonnet-5-5-low"
+        );
     }
 
     #[test]
@@ -1767,6 +2131,39 @@ mod tests {
     }
 
     #[test]
+    fn claude_bridge_keeps_the_schema_and_calling_config_for_proto_field_names() {
+        for declarations in ["function_declarations", "functionDeclarations"] {
+            for (requested, expected) in [("AUTO", "VALIDATED"), ("ANY", "ANY")] {
+                let native = serde_json::json!({
+                    "tools": [{(declarations): [{"name":"read_file", "parameters_json_schema":{
+                        "type":"object", "properties":{"path":{"type":"string"}}, "required":["path"]
+                    }}]}],
+                    "tool_config":{"function_calling_config":{"mode":requested,"allowed_function_names":["read_file"]}}
+                }).to_string();
+                let prepared = prepare_subscription_request(
+                    &serde_json::json!({}),
+                    "claude-sonnet-4-6",
+                    &native,
+                    &native,
+                )
+                .unwrap();
+                let body: serde_json::Value = serde_json::from_str(&prepared.native_body).unwrap();
+                let tool = &body["tools"][0][declarations][0];
+                assert_eq!(tool["parameters"]["required"], serde_json::json!(["path"]));
+                assert_eq!(tool["parameters"]["properties"]["path"]["type"], "string");
+                assert!(tool.get("parameters_json_schema").is_none());
+                assert!(body.get("toolConfig").is_none());
+                assert_eq!(
+                    body["tool_config"],
+                    serde_json::json!({"function_calling_config":{
+                        "mode":expected, "allowed_function_names":["read_file"]
+                    }})
+                );
+            }
+        }
+    }
+
+    #[test]
     fn claude_tool_normalization_preserves_explicit_tool_choice() {
         let native_body = serde_json::json!({
             "contents": [],
@@ -1929,6 +2326,38 @@ mod tests {
         assert_eq!(collapsed.len(), 1);
         assert_eq!(collapsed[0].model.as_deref(), Some("gemini-3.6-flash"));
         assert_eq!(collapsed[0].remaining_ratio, 0.8);
+    }
+
+    #[test]
+    fn account_quota_keeps_distinct_products_and_skips_editor_tools() {
+        let windows = [
+            ("claude-opus-5-5-low", 0.0),
+            ("claude-opus-5-5-high", 0.6),
+            ("gemini-4-hydrogen-tiered-xhigh", 0.3),
+            ("gemini-4-hydrogen-sonar", 0.1),
+            ("tab_jump_flash_lite_preview", 1.0),
+        ]
+        .into_iter()
+        .map(|(id, ratio)| QuotaWindow {
+            window: id.into(),
+            model: Some(id.into()),
+            remaining_ratio: ratio,
+            ..Default::default()
+        })
+        .collect();
+        let public = canonicalize_quota_windows(windows);
+        let quotas: Vec<_> = public
+            .iter()
+            .map(|q| (q.model.as_deref(), q.remaining_ratio))
+            .collect();
+        assert_eq!(
+            quotas,
+            [
+                (Some("claude-opus-5-5"), 0.6),
+                (Some("gemini-4-hydrogen"), 0.3),
+                (Some("gemini-4-hydrogen-sonar"), 0.1)
+            ]
+        );
     }
 
     #[test]

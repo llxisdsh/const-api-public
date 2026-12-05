@@ -64,6 +64,9 @@ impl ActiveReleaseSources {
 pub(crate) fn bundled_release_sources() -> Result<ActiveReleaseSources> {
     Ok(ActiveReleaseSources)
 }
+pub(crate) fn compiled_release_source_key_config() -> Option<&'static str> {
+    None
+}
 pub(crate) fn trusted_release_sources(_: &Path) -> Result<ActiveReleaseSources> {
     bundled_release_sources()
 }

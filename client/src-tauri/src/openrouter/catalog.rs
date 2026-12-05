@@ -1,13 +1,12 @@
 //! Account-scoped discovery. Never turn an authentication failure or an empty
 //! allowed list into a successful refresh of the public, unfiltered catalog.
-use crate::model_catalog::{ModelCatalogKind, ModelObservation};
+use crate::model_catalog::{MAX_CATALOG_BYTES, ModelCatalogKind, ModelObservation};
 use crate::upstream_transport::UpstreamRequestBuilderExt;
 use anyhow::{Context, Result, anyhow, ensure};
 use reqwest::{Client, Url};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
-const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CATALOG_PAGES: usize = 100;
 
 pub(crate) fn protocol_probe_model(
