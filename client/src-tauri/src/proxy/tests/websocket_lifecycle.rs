@@ -265,18 +265,37 @@ async fn websocket_lifecycle_proxy_stop_closes_idle_socket_and_restart_has_new_a
 #[tokio::test]
 async fn websocket_lifecycle_proxy_stop_drains_turn_and_forbids_next_native_and_http_bridge() {
     use tokio_tungstenite::tungstenite::Message as Ws;
+    async fn reject_steer(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        parent: &str,
+        sequence: u64,
+    ) {
+        let input = serde_json::json!([{"role":"user","content":[{"type":"input_text","text":"later@example.test"}]}]);
+        let submission = serde_json::json!({"previous_response_id":parent, "input":input});
+        let mut frame = submission.clone();
+        frame["type"] = "response.steer".into();
+        socket.send(Ws::Binary(frame.to_string().into_bytes().into())).await.unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+        let reply: serde_json::Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(reply["type"], "response.steer.failed");
+        assert_eq!(reply["error"]["code"], "steering_not_supported");
+        assert_eq!(reply["error"]["type"], "invalid_request_error");
+        assert_eq!(reply["sequence_number"], sequence);
+        assert_eq!(reply["steer"], submission);
+        assert_eq!(reply["stream_id"].as_str(), (sequence > 0).then_some("lifecycle"));
+    }
     for native in [true, false] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_address = listener.local_addr().unwrap();
-        let (started, started_rx) = tokio::sync::oneshot::channel();
         let (finish, finish_rx) = tokio::sync::oneshot::channel();
         let upstream = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
+            let created = r#"{"type":"response.created","response":{"id":"resp-drained"}}"#;
             let done = r#"{"type":"response.completed","response":{"id":"resp-drained","status":"completed","output":[]}}"#;
             if native {
                 let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
                 assert!(socket.next().await.unwrap().unwrap().is_text());
-                started.send(()).unwrap();
+                socket.send(Ws::Text(created.into())).await.unwrap();
                 finish_rx.await.unwrap();
                 socket.send(Ws::Text(done.into())).await.unwrap();
                 let next = tokio::time::timeout(Duration::from_secs(3), socket.next())
@@ -294,10 +313,11 @@ async fn websocket_lifecycle_proxy_stop_drains_turn_and_forbids_next_native_and_
                     assert!(count > 0);
                     request.extend_from_slice(&buf[..count]);
                 }
-                started.send(()).unwrap();
-                finish_rx.await.unwrap();
+                let head = format!("data: {created}\n\n");
                 let body = format!("data: {done}\n\ndata: [DONE]\n\n");
-                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}", head.len() + body.len()).as_bytes()).await.unwrap();
+                finish_rx.await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
             }
         });
         let mut config = lifecycle_config();
@@ -316,8 +336,10 @@ async fn websocket_lifecycle_proxy_stop_drains_turn_and_forbids_next_native_and_
         }
         let channel_id = channel.id.clone();
         config.channels.push(channel);
+        config.protect_outgoing_secrets = true;
         let (state, address, _) = lifecycle_proxy(config).await;
         let mut socket = lifecycle_socket(address).await;
+        reject_steer(&mut socket, "unknown", 0).await;
         assert_eq!(
             crate::channel_concurrency::current(&channel_id),
             0,
@@ -325,15 +347,14 @@ async fn websocket_lifecycle_proxy_stop_drains_turn_and_forbids_next_native_and_
         );
         socket
             .send(Ws::Text(
-                r#"{"type":"response.create","model":"lifecycle-model","input":[],"stream":true}"#
+                r#"{"type":"response.create","model":"lifecycle-model","input":[],"stream":true,"stream_id":"lifecycle"}"#
                     .into(),
             ))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), started_rx)
-            .await
-            .unwrap()
-            .unwrap();
+        let created = tokio::time::timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+        assert!(created.to_text().unwrap().contains("resp-drained"));
+        reject_steer(&mut socket, "resp-drained", 1).await;
         assert_eq!(crate::channel_concurrency::current(&channel_id), 1);
         crate::stop_proxy_inner(&state).await.unwrap();
         assert_eq!(

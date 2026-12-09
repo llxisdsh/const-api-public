@@ -407,6 +407,7 @@ fn quota_windows(value: &Value, workspace: &str, now: i64) -> Result<Vec<QuotaWi
             checked_at_unix: now,
             model: None,
             token_type: None,
+            ..Default::default()
         });
     }
     // Wallet dollars and subscription credits are separate units. In particular,

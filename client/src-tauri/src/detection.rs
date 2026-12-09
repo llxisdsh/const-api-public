@@ -4475,7 +4475,7 @@ mod openai_subscription_catalog_cache_tests {
             {"name":"models/prediction","supportedGenerationMethods":["predict"],"outputModalities":["image"]}
         ]});
         let route = warp::get()
-            .and(warp::path!("v1beta" / "models"))
+            .and(warp::path!("v1" / "models"))
             .map(move || warp::reply::json(&models));
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
@@ -5033,6 +5033,7 @@ pub(crate) fn claude_quota_windows_from_usage(value: &serde_json::Value) -> Vec<
                 // Additional usage buckets are informational, not exact model IDs.
                 model: None,
                 token_type: None,
+                ..Default::default()
             })
         })
         .collect()
@@ -5227,30 +5228,42 @@ mod grok_subscription_catalog_cache_tests {
     }
 }
 
+/// The supplier executes headlessly. Grok derives its UA platform from the
+/// executing host for both inference and control-plane HTTP clients.
+pub(crate) fn grok_cli_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let agent = format!(
+        "{GROK_CLI_CLIENT_IDENTIFIER}/{GROK_CLI_VERSION} ({}; {})",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    );
+    headers.insert(
+        USER_AGENT,
+        HeaderValue::from_str(&agent).expect("Grok client constants are ASCII"),
+    );
+    headers.insert(
+        "x-grok-client-version",
+        HeaderValue::from_static(GROK_CLI_VERSION),
+    );
+    headers.insert("x-grok-client-mode", HeaderValue::from_static("headless"));
+    headers.insert("x-xai-token-auth", HeaderValue::from_static("xai-grok-cli"));
+    headers
+}
+
 pub(crate) async fn fetch_grok_subscription_catalog(
     client: &Client,
     token: &str,
 ) -> Result<Vec<crate::model_catalog::ModelObservation>> {
-    let mut headers = HeaderMap::new();
+    let mut headers = grok_cli_headers();
     headers.insert(
         AUTHORIZATION,
         HeaderValue::from_str(&format!("Bearer {}", token.trim()))?,
     );
     headers.insert("accept", HeaderValue::from_static("application/json"));
-    headers.insert("x-xai-token-auth", HeaderValue::from_static("xai-grok-cli"));
-    headers.insert(
-        "x-grok-client-version",
-        HeaderValue::from_static(GROK_CLI_VERSION),
-    );
     headers.insert(
         "x-grok-client-identifier",
         HeaderValue::from_static(GROK_CLI_CLIENT_IDENTIFIER),
     );
-    headers.insert(
-        "x-grok-client-mode",
-        HeaderValue::from_static("interactive"),
-    );
-    headers.insert("user-agent", HeaderValue::from_static(GROK_CLI_USER_AGENT));
     let models = fetch_model_catalog(
         client,
         Url::parse(GROK_MODELS_URL)?,
@@ -5281,7 +5294,7 @@ pub(crate) async fn fetch_grok_subscription_quota_windows(
     fetch_grok_subscription_quota_windows_with_urls(
         client,
         token,
-        GROK_BILLING_WEEKLY_URL,
+        GROK_BILLING_CREDITS_URL,
         GROK_BILLING_MONTHLY_URL,
     )
     .await
@@ -5290,26 +5303,36 @@ pub(crate) async fn fetch_grok_subscription_quota_windows(
 async fn fetch_grok_subscription_quota_windows_with_urls(
     client: &Client,
     token: &str,
-    weekly_url: &str,
+    credits_url: &str,
     monthly_url: &str,
 ) -> Result<Vec<QuotaWindow>> {
     // Independent metadata queries: overlap latency, but keep either successful
     // result and both errors' backoff hints instead of short-circuiting on one.
-    let (weekly, monthly) = tokio::join!(
-        fetch_grok_billing_payload(client, token, weekly_url),
+    let (credits, monthly) = tokio::join!(
+        fetch_grok_billing_payload(client, token, credits_url),
         fetch_grok_billing_payload(client, token, monthly_url),
     );
-    let (weekly, monthly) = match (weekly, monthly) {
-        (Err(weekly), Err(monthly)) => return Err(combined_quota_error(weekly, monthly)),
+    let (credits, monthly) = match (credits, monthly) {
+        (Err(credits), Err(monthly)) => return Err(combined_quota_error(credits, monthly)),
         results => results,
     };
     let checked_at_unix = now_unix();
     let mut windows = Vec::new();
-    if let Ok(value) = weekly {
-        append_grok_billing_window(&mut windows, &value, "weekly", checked_at_unix, true);
+    if let Ok(value) = credits {
+        append_grok_billing_window(
+            &mut windows,
+            &value,
+            GrokBillingKind::Credits,
+            checked_at_unix,
+        );
     }
     if let Ok(value) = monthly {
-        append_grok_billing_window(&mut windows, &value, "monthly", checked_at_unix, false);
+        append_grok_billing_window(
+            &mut windows,
+            &value,
+            GrokBillingKind::SpendingCap,
+            checked_at_unix,
+        );
     }
     Ok(windows)
 }
@@ -5321,47 +5344,61 @@ async fn fetch_grok_billing_payload(
 ) -> Result<serde_json::Value> {
     let response = client
         .get(url)
+        .headers(grok_cli_headers())
         .header("Accept", "application/json")
         .header("Content-Type", "application/json")
         .header("Authorization", format!("Bearer {}", token.trim()))
-        .header("X-XAI-Token-Auth", "xai-grok-cli")
-        .header("x-grok-client-version", GROK_CLI_VERSION)
-        .header("User-Agent", GROK_BILLING_USER_AGENT)
         .send_upstream()
         .await?;
     let value = quota_response_json(response, "Grok billing").await?;
     Ok(value)
 }
 
+enum GrokBillingKind {
+    Credits,
+    SpendingCap,
+}
+
 fn append_grok_billing_window(
     out: &mut Vec<QuotaWindow>,
     value: &serde_json::Value,
-    window: &str,
+    kind: GrokBillingKind,
     checked_at_unix: i64,
-    weekly: bool,
 ) {
     let config = value.get("config").unwrap_or(value);
-    let used_percent = if weekly {
-        numeric_json_value(config.get("creditUsagePercent"))
-    } else {
-        let used = grok_billing_cent_value(config.get("used"));
-        let limit = grok_billing_cent_value(config.get("monthlyLimit"));
-        used.zip(limit)
-            .filter(|(used, limit)| used.is_finite() && limit.is_finite())
-            .and_then(|(used, limit)| (limit > 0.0).then_some(used / limit * 100.0))
+    let (source, window, reset_path, used_percent) = match kind {
+        GrokBillingKind::Credits => {
+            let period = match config
+                .pointer("/currentPeriod/type")
+                .or_else(|| value.pointer("/currentPeriod/type"))
+                .and_then(serde_json::Value::as_str)
+            {
+                Some("USAGE_PERIOD_TYPE_WEEKLY" | "weekly") => "weekly",
+                Some("USAGE_PERIOD_TYPE_MONTHLY" | "monthly") => "monthly",
+                _ => "primary",
+            };
+            (
+                "grok_credits",
+                period,
+                "/currentPeriod/end",
+                numeric_json_value(config.get("creditUsagePercent")),
+            )
+        }
+        GrokBillingKind::SpendingCap => {
+            let used = grok_billing_cent_value(config.get("used"));
+            let limit = grok_billing_cent_value(config.get("monthlyLimit"));
+            let percent = used
+                .zip(limit)
+                .filter(|(used, limit)| used.is_finite() && limit.is_finite())
+                .and_then(|(used, limit)| (limit > 0.0).then_some(used / limit * 100.0));
+            ("grok_billing", "monthly", "/billingPeriodEnd", percent)
+        }
     };
     let Some(used_percent) = used_percent
         .filter(|value| value.is_finite())
         .map(|value| value.max(0.0))
     else {
         return;
-    };
-    // A missing weekly reset must not borrow the monthly spending-cap reset
-    // (or vice versa), which could turn a short quota pause into weeks.
-    let reset_path = if weekly {
-        "/currentPeriod/end"
-    } else {
-        "/billingPeriodEnd"
     };
     let reset_at_unix = config
         .pointer(reset_path)
@@ -5370,7 +5407,7 @@ fn append_grok_billing_window(
         .and_then(parse_token_expiry_text)
         .unwrap_or_default();
     out.push(QuotaWindow {
-        source: "grok_billing".to_string(),
+        source: source.to_string(),
         window: window.to_string(),
         remaining_ratio: (1.0 - used_percent / 100.0).clamp(0.0, 1.0),
         used_percent,
@@ -5378,12 +5415,17 @@ fn append_grok_billing_window(
         checked_at_unix,
         model: None,
         token_type: None,
+        ..Default::default()
     });
 }
 
 fn grok_billing_cent_value(value: Option<&serde_json::Value>) -> Option<f64> {
     let value = value?;
     if let Some(object) = value.as_object() {
+        // A zero-valued protobuf Cent is serialized as {}.
+        if object.is_empty() {
+            return Some(0.0);
+        }
         return numeric_json_value(object.get("val"));
     }
     numeric_json_value(Some(value))
@@ -5426,6 +5468,40 @@ pub(crate) fn openai_quota_windows_from_usage(value: &serde_json::Value) -> Vec<
     let mut windows = Vec::new();
     if let Some(rate_limit) = value.get("rate_limit") {
         append_openai_rate_limit_windows(&mut windows, rate_limit, "codex", checked_at_unix);
+        // Ordinary usage can be allowed at 100% utilization or backed by credits.
+        // Both require the backend's account status and no spending restriction.
+        let credits = value
+            .pointer("/credits/has_credits")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            || value
+                .pointer("/credits/unlimited")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+        let spend_control = value
+            .get("spend_control")
+            .filter(|control| !control.is_null());
+        let spend_reached = spend_control.and_then(|control| control["reached"].as_bool());
+        let restricted = value
+            .get("rate_limit_reached_type")
+            .is_some_and(|v| !v.is_null())
+            || value.get("rate_limit_upsell").is_some_and(|v| !v.is_null())
+            || spend_reached == Some(true);
+        let allowed = rate_limit
+            .get("allowed")
+            .and_then(serde_json::Value::as_bool);
+        let access = if restricted || (allowed == Some(false) && !credits) {
+            Some(crate::model::QuotaAccountAccess::Restricted)
+        } else if allowed.is_some_and(|allowed| allowed || credits)
+            && (spend_control.is_none() || spend_reached == Some(false))
+        {
+            Some(crate::model::QuotaAccountAccess::Allowed)
+        } else {
+            None
+        };
+        for window in &mut windows {
+            window.account_access = access;
+        }
     }
     if let Some(items) = value
         .get("additional_rate_limits")
@@ -5521,6 +5597,7 @@ fn append_openai_rate_limit_windows(
         let used_percent = used_percent.max(0.0);
         out.push(QuotaWindow {
             source: "openai_wham_usage".to_string(),
+            codex_slot: Some(key.trim_end_matches("_window").to_string()),
             window: if label == "codex" {
                 window_name
             } else {
@@ -5532,6 +5609,7 @@ fn append_openai_rate_limit_windows(
             checked_at_unix,
             model: None,
             token_type: Some(label.to_string()),
+            ..Default::default()
         });
     }
 }
@@ -6245,6 +6323,7 @@ fn antigravity_quota_windows_from_model_catalog_at(
                         checked_at_unix,
                         model: Some(model.clone()),
                         token_type: None,
+                        ..Default::default()
                     })
                 })
                 .collect()
@@ -7067,6 +7146,7 @@ pub(crate) fn antigravity_quota_windows_from_retrieve_user_quota(
                         checked_at_unix,
                         model,
                         token_type,
+                        ..Default::default()
                     })
                 })
                 .collect()

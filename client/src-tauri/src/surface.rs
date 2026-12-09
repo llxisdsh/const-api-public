@@ -46,9 +46,12 @@ pub(crate) fn official_model_api_family_id_for_path(
                 .flatten()
                 .filter_map(move |template| {
                     let template = template.as_str()?;
-                    let static_prefix = template.split_once('{').map_or(template, |(head, _)| head);
-                    let matched = if static_prefix.len() != template.len() {
-                        path.starts_with(static_prefix)
+                    let (static_prefix, parameter) =
+                        template.split_once('{').unwrap_or((template, ""));
+                    let matched = if let Some((_, suffix)) = parameter.split_once('}') {
+                        path.strip_prefix(static_prefix)
+                            .and_then(|tail| tail.strip_suffix(suffix))
+                            .is_some_and(|value| !value.is_empty())
                     } else {
                         path == template
                             || path
@@ -317,7 +320,7 @@ impl RoutePath {
                 .strip_prefix(prefix)
                 .is_some_and(|value| !value.is_empty() && !value.contains('/')),
             Self::GeminiAction(suffix) => path
-                .strip_prefix("/gemini/v1beta/models/")
+                .strip_prefix("/gemini/v1/models/")
                 .and_then(|value| value.strip_suffix(suffix))
                 .is_some_and(|model| !model.is_empty() && !model.contains('/')),
             Self::OpenAiResponseResource(suffix) => path
@@ -362,7 +365,7 @@ impl RoutePath {
                 })
                 .is_some_and(|id| !id.is_empty() && !id.contains('/') && !reserved.contains(&id)),
             Self::GeminiInteractionResource(suffix) => path
-                .strip_prefix("/gemini/v1beta/interactions/")
+                .strip_prefix("/gemini/v1/interactions/")
                 .and_then(|value| {
                     if suffix.is_empty() {
                         Some(value)
@@ -645,6 +648,8 @@ pub(crate) const fn api_operation_uses_streaming_upload(operation: ApiOperation)
 
 pub(crate) fn native_opaque_streaming_upload_family(path: &str) -> Option<&'static str> {
     let path = path.split_once('?').map_or(path, |(path, _)| path);
+    let canonical = canonical_gemini_route_path(path);
+    let path = canonical.as_ref();
     match path {
         "/v1/audio/voice_consents" | "/v1/audio/voices" => Some("openai_audio"),
         "/v1/skills" => Some("openai_resource"),
@@ -658,9 +663,7 @@ pub(crate) fn native_opaque_streaming_upload_family(path: &str) -> Option<&'stat
         _ if path.starts_with("/anthropic/v1/skills/") && path.ends_with("/versions") => {
             Some("anthropic_resource")
         }
-        _ if path.starts_with("/gemini/upload/v1beta/fileSearchStores/") => {
-            Some("gemini_file_search")
-        }
+        _ if path.starts_with("/gemini/upload/v1/fileSearchStores/") => Some("gemini_file_search"),
         _ => None,
     }
 }
@@ -1677,7 +1680,7 @@ const ROUTE_SPECS: &[RouteSpec] = &[
     ),
     route(
         "GET",
-        "/gemini/v1beta/models",
+        "/gemini/v1/models",
         ApiSurface::Gemini,
         None,
         ApiOperation::ListModels,
@@ -1685,11 +1688,11 @@ const ROUTE_SPECS: &[RouteSpec] = &[
         TransportKind::Http,
         Statefulness::Stateless,
         BillingClass::None,
-        RoutePath::Exact("/gemini/v1beta/models"),
+        RoutePath::Exact("/gemini/v1/models"),
     ),
     route(
         "GET",
-        "/gemini/v1beta/models/{model}",
+        "/gemini/v1/models/{model}",
         ApiSurface::Gemini,
         None,
         ApiOperation::GetModel,
@@ -1697,11 +1700,11 @@ const ROUTE_SPECS: &[RouteSpec] = &[
         TransportKind::Http,
         Statefulness::Stateless,
         BillingClass::None,
-        RoutePath::ModelDetail("/gemini/v1beta/models/"),
+        RoutePath::ModelDetail("/gemini/v1/models/"),
     ),
     route(
         "POST",
-        "/gemini/v1beta/models/{model}:generateContent",
+        "/gemini/v1/models/{model}:generateContent",
         ApiSurface::Gemini,
         Some(ProtocolKind::GeminiNative),
         ApiOperation::GenerateContent,
@@ -1713,7 +1716,7 @@ const ROUTE_SPECS: &[RouteSpec] = &[
     ),
     route(
         "POST",
-        "/gemini/v1beta/models/{model}:streamGenerateContent",
+        "/gemini/v1/models/{model}:streamGenerateContent",
         ApiSurface::Gemini,
         Some(ProtocolKind::GeminiNative),
         ApiOperation::StreamGenerateContent,
@@ -1725,7 +1728,7 @@ const ROUTE_SPECS: &[RouteSpec] = &[
     ),
     route(
         "POST",
-        "/gemini/v1beta/models/{model}:countTokens",
+        "/gemini/v1/models/{model}:countTokens",
         ApiSurface::Gemini,
         Some(ProtocolKind::GeminiNative),
         ApiOperation::CountTokens,
@@ -1737,7 +1740,7 @@ const ROUTE_SPECS: &[RouteSpec] = &[
     ),
     route(
         "POST",
-        "/gemini/v1beta/models/{model}:embedContent",
+        "/gemini/v1/models/{model}:embedContent",
         ApiSurface::Gemini,
         Some(ProtocolKind::GeminiNative),
         ApiOperation::EmbedContent,
@@ -1749,7 +1752,7 @@ const ROUTE_SPECS: &[RouteSpec] = &[
     ),
     native_api_route(
         "POST",
-        "/gemini/v1beta/models/{model}:batchEmbedContents",
+        "/gemini/v1/models/{model}:batchEmbedContents",
         "batch_embed_contents",
         ApiSurface::Gemini,
         Statefulness::Stateless,
@@ -1758,7 +1761,7 @@ const ROUTE_SPECS: &[RouteSpec] = &[
     ),
     route(
         "POST",
-        "/gemini/v1beta/interactions",
+        "/gemini/v1/interactions",
         ApiSurface::Gemini,
         Some(ProtocolKind::GeminiNative),
         ApiOperation::InteractionsCreate,
@@ -1766,11 +1769,11 @@ const ROUTE_SPECS: &[RouteSpec] = &[
         TransportKind::Http,
         Statefulness::ResourceCreate,
         BillingClass::Metered,
-        RoutePath::Exact("/gemini/v1beta/interactions"),
+        RoutePath::Exact("/gemini/v1/interactions"),
     ),
     route(
         "GET",
-        "/gemini/v1beta/interactions/{interaction_id}",
+        "/gemini/v1/interactions/{interaction_id}",
         ApiSurface::Gemini,
         Some(ProtocolKind::GeminiNative),
         ApiOperation::InteractionsGet,
@@ -1782,7 +1785,7 @@ const ROUTE_SPECS: &[RouteSpec] = &[
     ),
     route(
         "DELETE",
-        "/gemini/v1beta/interactions/{interaction_id}",
+        "/gemini/v1/interactions/{interaction_id}",
         ApiSurface::Gemini,
         Some(ProtocolKind::GeminiNative),
         ApiOperation::InteractionsDelete,
@@ -1794,7 +1797,7 @@ const ROUTE_SPECS: &[RouteSpec] = &[
     ),
     route(
         "POST",
-        "/gemini/v1beta/interactions/{interaction_id}/cancel",
+        "/gemini/v1/interactions/{interaction_id}/cancel",
         ApiSurface::Gemini,
         Some(ProtocolKind::GeminiNative),
         ApiOperation::InteractionsCancel,
@@ -1866,7 +1869,7 @@ const ROUTE_SPECS: &[RouteSpec] = &[
     ),
     route(
         "POST",
-        "/gemini/upload/v1beta/files",
+        "/gemini/upload/v1/files",
         ApiSurface::Gemini,
         None,
         ApiOperation::FilesCreate,
@@ -1874,11 +1877,11 @@ const ROUTE_SPECS: &[RouteSpec] = &[
         TransportKind::Http,
         Statefulness::ResourceCreate,
         BillingClass::None,
-        RoutePath::Exact("/gemini/upload/v1beta/files"),
+        RoutePath::Exact("/gemini/upload/v1/files"),
     ),
     route(
         "GET",
-        "/gemini/v1beta/files",
+        "/gemini/v1/files",
         ApiSurface::Gemini,
         None,
         ApiOperation::FilesList,
@@ -1886,11 +1889,11 @@ const ROUTE_SPECS: &[RouteSpec] = &[
         TransportKind::Http,
         Statefulness::ResourceRead,
         BillingClass::None,
-        RoutePath::Exact("/gemini/v1beta/files"),
+        RoutePath::Exact("/gemini/v1/files"),
     ),
     route(
         "GET",
-        "/gemini/v1beta/files/{file_id}",
+        "/gemini/v1/files/{file_id}",
         ApiSurface::Gemini,
         None,
         ApiOperation::FilesGet,
@@ -1898,11 +1901,11 @@ const ROUTE_SPECS: &[RouteSpec] = &[
         TransportKind::Http,
         Statefulness::ResourceRead,
         BillingClass::None,
-        RoutePath::SingleSegmentResource("/gemini/v1beta/files/", "", &[]),
+        RoutePath::SingleSegmentResource("/gemini/v1/files/", "", &[]),
     ),
     route(
         "DELETE",
-        "/gemini/v1beta/files/{file_id}",
+        "/gemini/v1/files/{file_id}",
         ApiSurface::Gemini,
         None,
         ApiOperation::FilesDelete,
@@ -1910,7 +1913,7 @@ const ROUTE_SPECS: &[RouteSpec] = &[
         TransportKind::Http,
         Statefulness::ResourceDelete,
         BillingClass::None,
-        RoutePath::SingleSegmentResource("/gemini/v1beta/files/", "", &[]),
+        RoutePath::SingleSegmentResource("/gemini/v1/files/", "", &[]),
     ),
     native_api_route(
         "POST",
@@ -2025,6 +2028,23 @@ pub(crate) fn is_reserved_management_path(path: &str) -> bool {
     .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}/")))
 }
 
+/// Only for matching registered routes and resource owners. Keep the original path on the wire.
+pub(crate) fn canonical_gemini_route_path(path: &str) -> std::borrow::Cow<'_, str> {
+    let Some(rest) = path
+        .strip_prefix("/gemini/v1beta/")
+        .or_else(|| path.strip_prefix("/gemini/upload/v1beta/"))
+    else {
+        return path.into();
+    };
+    match rest.split(['/', ':', '?']).next() {
+        Some(
+            "models" | "interactions" | "files" | "fileSearchStores" | "batches" | "media"
+            | "operations",
+        ) => path.replacen("/v1beta/", "/v1/", 1).into(),
+        _ => path.into(),
+    }
+}
+
 pub(crate) fn resolve_api_route(method: &str, path: &str, websocket: bool) -> Option<ApiRoute> {
     if is_reserved_management_path(path) {
         return None;
@@ -2035,8 +2055,9 @@ pub(crate) fn resolve_api_route(method: &str, path: &str, websocket: bool) -> Op
     } else {
         TransportKind::Http
     };
+    let match_path = canonical_gemini_route_path(path);
     if let Some(spec) = ROUTE_SPECS.iter().copied().find(|spec| {
-        spec.surface == surface && spec.transport == transport && spec.matches(method, path)
+        spec.surface == surface && spec.transport == transport && spec.matches(method, &match_path)
     }) {
         return Some(ApiRoute {
             surface,
@@ -2077,8 +2098,9 @@ pub(crate) fn known_route_allowed_methods(
         TransportKind::Http
     };
     let mut methods = Vec::new();
+    let match_path = canonical_gemini_route_path(path);
     for spec in ROUTE_SPECS.iter().filter(|spec| {
-        spec.surface == surface && spec.transport == transport && spec.matches_path(path)
+        spec.surface == surface && spec.transport == transport && spec.matches_path(&match_path)
     }) {
         // A colon may introduce an unregistered Gemini RPC. Its opaque POST
         // path remains available even though GET can look up a model suffix.
@@ -2111,40 +2133,34 @@ fn surface_relative_path(surface: ApiSurface, path: &str) -> &str {
 
 pub(crate) fn surface_manifest() -> serde_json::Value {
     let contract = api_surface_contract_document();
-    let surfaces = [ApiSurface::OpenAi, ApiSurface::Anthropic, ApiSurface::Gemini]
-        .into_iter()
-        .map(|surface| {
-            let protocols = match surface {
-                ApiSurface::OpenAi => vec!["openai_responses", "openai_chat"],
-                ApiSurface::Anthropic => vec!["anthropic_messages"],
-                ApiSurface::Gemini => vec!["gemini_native"],
-            };
-            let authentication = match surface {
-                ApiSurface::OpenAi => vec!["bearer", "x_api_key", "api_key"],
-                ApiSurface::Anthropic => vec!["x_api_key", "bearer"],
-                ApiSurface::Gemini => vec!["x_goog_api_key", "query_key", "bearer"],
-            };
-            serde_json::json!({
-                "id": surface.as_str(),
-                "mount": surface.mount(),
-                "protocols": protocols,
-                "authentication": authentication,
-                "operations": ROUTE_SPECS.iter().filter(|spec| spec.surface == surface).map(|spec| serde_json::json!({
-                    "id": spec.operation_id(),
-                    "method": spec.method,
-                    "path": spec.path_template,
-                    "operation": spec.operation.as_str(),
-                    "transport": spec.transport,
-                    "ownership": spec.ownership,
-                    "statefulness": spec.statefulness,
-                    "billing_class": spec.billing_class,
-                    "request_body_mode": spec.request_body_mode(),
-                    "response_modes": spec.response_modes(),
-                    "execution_policy": spec.execution_policy(),
-                    "required_context_declarations": spec.required_context_declarations(),
-                    "required_conversion_evidence": spec.required_conversion_evidence(),
-                })).collect::<Vec<_>>()
-            })
+    let surfaces = contract["surfaces"]
+        .as_array()
+        .expect("embedded surface declarations")
+        .iter()
+        .map(|declaration| {
+            let mut published = declaration.clone();
+            published["operations"] = serde_json::json!(
+                ROUTE_SPECS
+                    .iter()
+                    .filter(|spec| Some(spec.surface.as_str()) == declaration["id"].as_str())
+                    .map(|spec| serde_json::json!({
+                        "id": spec.operation_id(),
+                        "method": spec.method,
+                        "path": spec.path_template,
+                        "operation": spec.operation.as_str(),
+                        "transport": spec.transport,
+                        "ownership": spec.ownership,
+                        "statefulness": spec.statefulness,
+                        "billing_class": spec.billing_class,
+                        "request_body_mode": spec.request_body_mode(),
+                        "response_modes": spec.response_modes(),
+                        "execution_policy": spec.execution_policy(),
+                        "required_context_declarations": spec.required_context_declarations(),
+                        "required_conversion_evidence": spec.required_conversion_evidence(),
+                    }))
+                    .collect::<Vec<_>>()
+            );
+            published
         })
         .collect::<Vec<_>>();
     serde_json::json!({
@@ -2323,6 +2339,7 @@ mod tests {
         for prefix in [
             "/v1/models/",
             "/anthropic/v1/models/",
+            "/gemini/v1/models/",
             "/gemini/v1beta/models/",
         ] {
             for model in [
@@ -2342,7 +2359,7 @@ mod tests {
                     "{path}"
                 );
                 assert_eq!(route.billing_class, BillingClass::None, "{path}");
-                if prefix == "/gemini/v1beta/models/" && model != "gpt-5.6" {
+                if prefix.starts_with("/gemini/") && model != "gpt-5.6" {
                     assert!(
                         known_route_allowed_methods(&path, false).is_none(),
                         "{path}"
@@ -2413,6 +2430,19 @@ mod tests {
 
     #[test]
     fn official_family_lookup_uses_the_longest_public_path_and_excludes_management() {
+        for version in ["v1", "v1beta"] {
+            for (rpc, family) in [
+                ("countTokens", "gemini.generation"),
+                ("generateContent", "gemini.generation"),
+                ("batchEmbedContents", "gemini.embeddings"),
+            ] {
+                let path = format!("/gemini/{version}/models/name:free:{rpc}?alt=json");
+                assert_eq!(
+                    official_model_api_family_id_for_path(ApiSurface::Gemini, &path).as_deref(),
+                    Some(family)
+                );
+            }
+        }
         assert_eq!(
             official_model_api_family_id_for_path(
                 ApiSurface::OpenAi,
@@ -2639,7 +2669,7 @@ mod tests {
             let spec = ROUTE_SPECS
                 .iter()
                 .copied()
-                .find(|spec| spec.matches(method, path))
+                .find(|spec| spec.method == method && spec.path_template == route.path_template)
                 .expect("native API route spec");
             assert_eq!(spec.operation_id(), operation_id);
             assert!(spec.native_api_only);

@@ -460,7 +460,7 @@ pub(crate) async fn activate_supplier_channel_inner(
         SUPPLIER_ACTIVATION_PROBE_TIMEOUT,
         crate::detection::with_channel_check_deadline(
             SUPPLIER_ACTIVATION_PROBE_TIMEOUT - Duration::from_secs(2),
-            prepare_channels_with_mode(&mut cfg, &selected_ids, SupplierCheckMode::Activation, |_| true),
+            prepare_channels_with_mode(&mut cfg, &selected_ids, SupplierCheckMode::Activation, |_| true, None),
         ),
     )
     .await
@@ -685,9 +685,7 @@ pub(crate) async fn prepare_supplier_channels_with_mode(
     channel_ids: &[String],
     mode: SupplierCheckMode,
 ) -> Result<Vec<SupplierChannelHealth>> {
-    prepare_channels_with_mode(cfg, channel_ids, mode, |channel| {
-        crate::source_driver::channel_shares_to_market(channel)
-    })
+    prepare_channels_with_mode(cfg, channel_ids, mode, crate::source_driver::channel_shares_to_market, None)
     .await
 }
 
@@ -696,6 +694,7 @@ async fn prepare_channels_with_mode(
     channel_ids: &[String],
     mode: SupplierCheckMode,
     include_channel: impl Fn(&ChannelConfig) -> bool,
+    quota_monitor: Option<&StdMutex<SupplierTransportSnapshot>>,
 ) -> Result<Vec<SupplierChannelHealth>> {
     let enabled_ids: std::collections::HashSet<String> = cfg
         .channels
@@ -733,7 +732,12 @@ async fn prepare_channels_with_mode(
             prepared.push(channel);
             continue;
         }
-        match probe_order.clone().scope(validate_supplier_channel(channel.clone(), mode)).await {
+        let check = Box::pin(probe_order.clone().scope(validate_supplier_channel(channel.clone(), mode)));
+        let result = match quota_monitor {
+            Some(transport) => health_recovery::monitor_quota(transport, &channel, check).await,
+            None => check.await,
+        };
+        match result {
             Ok((next_channel, channel_health)) => {
                 prepared.push(next_channel);
                 health.push(channel_health);
@@ -1594,6 +1598,7 @@ async fn refresh_monitored_channel_health(
     proxy_config: &Arc<crate::config::LiveClientConfig>,
     requested_channel_ids: &[String],
     scope: ChannelMonitorScope,
+    quota_monitor: Option<&StdMutex<SupplierTransportSnapshot>>,
 ) -> Result<Option<(ClientConfig, Vec<String>, Vec<SupplierChannelHealth>)>> {
     let mut cfg = load_config_from_path(config_path)?;
     let channel_ids = monitored_channel_ids(&cfg, requested_channel_ids, scope);
@@ -1607,6 +1612,7 @@ async fn refresh_monitored_channel_health(
         &channel_ids,
         SupplierCheckMode::Snapshot,
         |channel| scope.includes(channel),
+        quota_monitor,
     )
     .await?;
     let mut health = successful_supplier_monitor_health(&observed_health);
@@ -1698,6 +1704,7 @@ pub(crate) async fn refresh_local_only_channel_health_once(
         &state.proxy_config,
         &channel_ids,
         scope,
+        None,
     )
     .await
     .map_err(|error| error.to_string())?
@@ -1751,6 +1758,7 @@ pub(crate) async fn monitor_supplier_channels(
                     &proxy_config,
                     &channel_ids,
                     ChannelMonitorScope::PlatformSupplier,
+                    Some(&transport_state),
                 ).await {
                     Ok(Some((_, refreshed_ids, health))) => {
                         let live = proxy_config.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

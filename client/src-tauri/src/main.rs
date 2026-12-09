@@ -274,13 +274,11 @@ const GROK_OAUTH_REDIRECT_URI: &str = "http://127.0.0.1:56121/callback";
 const GROK_OAUTH_SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";
 const GROK_MODELS_URL: &str = "https://cli-chat-proxy.grok.com/v1/models";
 const GROK_RESPONSES_URL: &str = "https://cli-chat-proxy.grok.com/v1/responses";
-const GROK_BILLING_WEEKLY_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
+const GROK_BILLING_CREDITS_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const GROK_BILLING_MONTHLY_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing";
-// Official https://x.ai/cli/stable, checked 2026-12-05.
-const GROK_CLI_VERSION: &str = "1.0.104";
-const GROK_CLI_USER_AGENT: &str = "xai-grok-workspace/1.0.104";
+// Official https://x.ai/cli/stable, checked against the headless client on 2026-12-08.
+const GROK_CLI_VERSION: &str = "1.0.106";
 const GROK_CLI_CLIENT_IDENTIFIER: &str = "grok-shell";
-const GROK_BILLING_USER_AGENT: &str = "grok-pager/1.0.104 grok-shell/1.0.104 (macos; aarch64)";
 const ANTIGRAVITY_OAUTH_CLIENT_ID: &str = match option_env!("CONST_LOCAL_ANTIGRAVITY_CLIENT_ID") { Some(value) => value, None => "" };
 const ANTIGRAVITY_OAUTH_CLIENT_SECRET: &str = match option_env!("CONST_LOCAL_ANTIGRAVITY_CLIENT_SECRET") { Some(value) => value, None => "" };
 const ANTIGRAVITY_OAUTH_AUTHORIZE_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -291,7 +289,7 @@ const ANTIGRAVITY_DAILY_API_BASE_URL: &str = "https://daily-cloudcode-pa.googlea
 const ANTIGRAVITY_REDIRECT_URI: &str = "http://localhost:51121/oauth-callback";
 const ANTIGRAVITY_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
 // Current Antigravity Hub version used when an updater override is absent;
-// checked against the official updater manifest on 2026-11-20.
+// checked against the official updater manifest on 2026-12-08.
 const ANTIGRAVITY_DEFAULT_USER_AGENT_VERSION: &str = "2.38.0";
 const ANTIGRAVITY_GOOG_API_CLIENT: &str = "gl-node/22.21.1";
 const SKIP_LOCAL_SHORT_CIRCUIT_HEADER: &str = "x-const-api-skip-local";

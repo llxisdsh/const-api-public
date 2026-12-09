@@ -84,7 +84,7 @@ fn const_api_local_tool_url_surface(value: &str) -> Option<&str> {
     match surface {
         "" | "v1" | "anthropic" | "gemini" => Some(surface),
         "anthropic/v1" | "tools/claude-desktop/anthropic" => Some("anthropic"),
-        "gemini/v1beta" => Some("gemini"),
+        "gemini/v1" | "gemini/v1beta" => Some("gemini"),
         _ => None,
     }
 }
@@ -103,7 +103,7 @@ fn local_tool_url_port(value: &str) -> Option<u16> {
         let (port, surface) = endpoint.split_once('/').unwrap_or((endpoint, ""));
         if !matches!(
             surface,
-            "" | "v1" | "anthropic" | "gemini" | "anthropic/v1" | "gemini/v1beta"
+            "" | "v1" | "anthropic" | "gemini" | "anthropic/v1" | "gemini/v1" | "gemini/v1beta"
         ) {
             continue;
         }
@@ -124,6 +124,7 @@ fn tool_surface_url(root_url: &str, surface: &str) -> String {
     for suffix in [
         "/anthropic/v1",
         "/gemini/v1beta",
+        "/gemini/v1",
         "/v1",
         "/anthropic",
         "/gemini",
@@ -166,13 +167,14 @@ fn remove_opencode_const_api_provider_aliases(
     root: &mut serde_json::Value,
     base_url: &str,
     api_key: &str,
-) {
+) -> bool {
     let Some(providers) = root
         .get_mut("provider")
         .and_then(|value| value.as_object_mut())
     else {
-        return;
+        return false;
     };
+    let previous_len = providers.len();
     for provider_id in [CODEX_CONST_API_PROVIDER_ID, LEGACY_CONST_API_PROVIDER_ID] {
         let owned = providers
             .get(provider_id)
@@ -184,6 +186,7 @@ fn remove_opencode_const_api_provider_aliases(
             providers.remove(provider_id);
         }
     }
+    providers.len() != previous_len
 }
 
 fn opencode_const_api_provider(
@@ -321,7 +324,7 @@ fn opencode_api_url(base_url: &str, protocol: ToolProtocol) -> String {
     let base = tool_surface_url(base_url, protocol.surface());
     match protocol {
         ToolProtocol::AnthropicMessages => format!("{base}/v1"),
-        ToolProtocol::GeminiNative => format!("{base}/v1beta"),
+        ToolProtocol::GeminiNative => format!("{base}/v1"),
         _ => base,
     }
 }
@@ -614,7 +617,7 @@ fn pi_sdk_protocol(api: &str) -> Option<ToolProtocol> {
 fn pi_sdk_base_url(base_url: &str, protocol: ToolProtocol) -> String {
     let base = tool_surface_url(base_url, protocol.surface());
     if protocol == ToolProtocol::GeminiNative {
-        format!("{base}/v1beta")
+        format!("{base}/v1")
     } else {
         base
     }
@@ -634,14 +637,15 @@ fn remove_openclaw_const_api_providers(
     root: &mut serde_json::Value,
     base_url: &str,
     api_key: &str,
-) {
+) -> bool {
     let Some(providers) = root
         .get_mut("models")
         .and_then(|models| models.get_mut("providers"))
         .and_then(serde_json::Value::as_object_mut)
     else {
-        return;
+        return false;
     };
+    let previous_len = providers.len();
     for provider_id in [CODEX_CONST_API_PROVIDER_ID, LEGACY_CONST_API_PROVIDER_ID] {
         let owned = providers
             .get(provider_id)
@@ -666,6 +670,7 @@ fn remove_openclaw_const_api_providers(
             providers.remove(provider_id);
         }
     }
+    providers.len() != previous_len
 }
 
 fn remove_openclaw_legacy_default_model(root: &mut serde_json::Value) {

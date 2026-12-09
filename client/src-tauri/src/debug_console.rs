@@ -42,7 +42,7 @@ pub(crate) fn local_proxy_test_spec(
         },
         "anthropic_messages" => LocalProxyTestSpec {
             protocol: "anthropic_messages".to_string(),
-            path: "/v1/messages".to_string(),
+            path: "/anthropic/v1/messages".to_string(),
             body: serde_json::json!({
                 "model": model,
                 "messages": [
@@ -55,7 +55,7 @@ pub(crate) fn local_proxy_test_spec(
         "gemini_native" => LocalProxyTestSpec {
             protocol: "gemini_native".to_string(),
             path: format!(
-                "/v1beta/models/{}:generateContent",
+                "/gemini/v1/models/{}:generateContent",
                 model.replace('/', "%2F")
             ),
             body: serde_json::json!({

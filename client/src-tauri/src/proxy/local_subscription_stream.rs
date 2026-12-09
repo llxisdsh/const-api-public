@@ -109,7 +109,8 @@ impl LocalOpenAiSubscriptionStreamState {
 
         let (upstream_usage, terminal_error, receipt_terminal) = self.upstream_usage.take()
             .map(SupplierUpstreamUsageAccumulator::finish_subscription).unwrap_or_default();
-        let terminal_seen = receipt_terminal || self.terminal_seen();
+        let interrupted = self.converter.interrupted();
+        let terminal_seen = interrupted || receipt_terminal || self.terminal_seen();
         let downstream_cancelled = finalization == LocalOpenAiStreamFinalization::DownstreamDropped
             && !terminal_seen
             && terminal_error.is_none();
@@ -121,21 +122,25 @@ impl LocalOpenAiSubscriptionStreamState {
                 &self.model,
             ));
 
-        let mut payload = terminal_error.unwrap_or_else(|| {
-            if downstream_cancelled {
-                subscription_error_response(
-                    499,
-                    "downstream_cancelled",
-                    "local client closed the response stream before an upstream terminal event",
-                )
-            } else if finalization == LocalOpenAiStreamFinalization::UpstreamReadFailed {
-                let mut failure = subscription_error_response(502, "upstream_stream_read_failed", "upstream response body was interrupted");
-                failure.insert("error_kind".into(), "upstream_stream_read_failed".into());
-                failure
-            } else {
-                http_response_payload(self.status, "text/event-stream", String::new())
-            }
-        });
+        let mut payload = if let Some(failure) = terminal_error {
+            failure
+        } else if interrupted {
+            let mut failure = http_response_payload(499, "text/event-stream", String::new());
+            attach_interrupted_response_evidence(&mut failure, true, self.output.produced);
+            failure
+        } else if downstream_cancelled {
+            subscription_error_response(
+                499,
+                "downstream_cancelled",
+                "local client closed the response stream before an upstream terminal event",
+            )
+        } else if finalization == LocalOpenAiStreamFinalization::UpstreamReadFailed {
+            let mut failure = subscription_error_response(502, "upstream_stream_read_failed", "upstream response body was interrupted");
+            failure.insert("error_kind".into(), "upstream_stream_read_failed".into());
+            failure
+        } else {
+            http_response_payload(self.status, "text/event-stream", String::new())
+        };
         if finalization != LocalOpenAiStreamFinalization::UpstreamFinished {
             // The local HTTP response has already been returned before its body is polled.
             payload.insert("upstream_response_received".into(), true.into());
@@ -518,7 +523,7 @@ async fn forward_openai_subscription_local_stream_response_with_cache_identity(
             return None;
         }
         let mut terminal_chunk = bytes::Bytes::new();
-        loop {
+        while !state.converter.interrupted() {
             let next = match tokio::time::timeout(
                 Duration::from_secs(crate::protocol::stream::STREAM_INACTIVITY_TIMEOUT_SECS),
                 state.stream.next(),

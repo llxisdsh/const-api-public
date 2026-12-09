@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use bytes::BufMut;
 use serde_json::{Value, json};
 use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
 use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 use warp::{Filter, Reply, http::StatusCode};
 
@@ -117,7 +118,8 @@ pub(crate) struct ToolBridge {
     server: JoinHandle<()>,
     url: String,
     pub(super) names: Vec<String>,
-    pub(crate) calls: mpsc::Receiver<Value>,
+    active: Arc<Mutex<Option<mpsc::Sender<Value>>>>,
+    calls: Option<mpsc::Receiver<Value>>,
     listed: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -126,7 +128,8 @@ impl ToolBridge {
         let socket = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let url = format!("http://{}/{nonce}", socket.local_addr()?);
-        let (tx, calls) = mpsc::channel(1);
+        let active = Arc::new(Mutex::new(None::<mpsc::Sender<Value>>));
+        let endpoint = active.clone();
         let (listed_tx, listed) = tokio::sync::watch::channel(false);
         let catalog = std::sync::Arc::new(tools);
         let names = catalog
@@ -136,7 +139,9 @@ impl ToolBridge {
             .collect();
         let handle_request = move |origin: Option<String>, msg: Value| {
             let catalog = catalog.clone();
-            let tx = tx.clone();
+            // Capture the owner on admission. A pending HTTP call can never
+            // deliver a function to a subsequent API request on this listener.
+            let tx = endpoint.lock().expect("agy tool turn").clone();
             let listed = listed_tx.clone();
             async move {
                 if origin.is_some() {
@@ -157,7 +162,10 @@ impl ToolBridge {
                         listed.send_replace(true);
                         Ok(json!({"tools":catalog.advertised()}))
                     }
-                    Some("tools/call") => catalog.call(&msg["params"], &tx).await,
+                    Some("tools/call") => match tx {
+                        Some(tx) => catalog.call(&msg["params"], &tx).await,
+                        None => Err((-32800, "No active turn")),
+                    },
                     _ => Err((-32601, "Unknown method")),
                 };
                 let reply = match result {
@@ -180,7 +188,8 @@ impl ToolBridge {
         Ok(Self {
             server,
             url,
-            calls,
+            active,
+            calls: None,
             names,
             listed,
         })
@@ -188,6 +197,17 @@ impl ToolBridge {
 
     pub(crate) fn descriptor(&self) -> Value {
         json!({"type":"http","name":"consttools","url":self.url,"headers":[]})
+    }
+
+    pub(crate) fn start_turn(&mut self) {
+        let (tx, rx) = mpsc::channel(1);
+        *self.active.lock().expect("agy tool turn") = Some(tx);
+        self.calls = Some(rx);
+    }
+
+    pub(super) fn end_turn(&mut self) {
+        self.active.lock().expect("agy tool turn").take();
+        self.calls.take();
     }
 
     pub(crate) async fn wait_for_list(&mut self) -> Result<()> {
@@ -202,7 +222,7 @@ impl ToolBridge {
 }
 
 // Invoked by agy's PreToolUse hook before a tool can run inside its process.
-// The only permitted namespace is served by our per-request loopback listener,
+// The only permitted namespace is served by our session-local loopback listener,
 // which validates the declared name and returns the call to the API consumer.
 pub(crate) fn run_gate() -> std::process::ExitCode {
     use std::io::{Read, Write};
@@ -263,14 +283,20 @@ pub(super) fn permission(params: &Value, session: &str, names: &[String]) -> Val
 
 impl Drop for ToolBridge {
     fn drop(&mut self) {
-        self.calls.close();
+        self.end_turn();
         self.server.abort();
     }
 }
 
 pub(crate) async fn next_call(bridge: &mut Option<ToolBridge>) -> Result<Value> {
     match bridge {
-        Some(bridge) => bridge.calls.recv().await.context("agy MCP listener closed"),
+        Some(bridge) => bridge
+            .calls
+            .as_mut()
+            .expect("active agy tool turn")
+            .recv()
+            .await
+            .context("agy MCP listener closed"),
         None => std::future::pending().await,
     }
 }
@@ -288,6 +314,36 @@ mod tests {
         assert!(ToolCatalog::new(vec![tool.clone()]).entry.is_none());
         tool["description"] = json!(format!("{description}!"));
         assert!(ToolCatalog::new(vec![tool]).entry.is_some());
+    }
+
+    #[tokio::test]
+    async fn antigravity_agy_tool_listener_has_a_separate_owner_each_turn() {
+        let tools = ToolCatalog::new(vec![
+            json!({"name":"weather","inputSchema":{"type":"object"}}),
+        ]);
+        let mut bridge = ToolBridge::listen(tools).await.unwrap();
+        let url = bridge.url.clone();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let invoke = |turn| {
+            let request = client
+                .post(&url)
+                .json(&json!({"jsonrpc":"2.0","id":turn,"method":"tools/call",
+                "params":{"name":"weather","arguments":{"turn":turn}}}));
+            async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+        };
+        assert_eq!(invoke(0).await["error"]["code"], -32800);
+        bridge.start_turn();
+        let first = tokio::spawn(invoke(1));
+        let call = bridge.calls.as_mut().unwrap().recv().await.unwrap();
+        assert_eq!(call["args"]["turn"], 1);
+        bridge.end_turn();
+        bridge.start_turn();
+        assert_eq!(first.await.unwrap()["error"]["code"], -32800);
+        let second = tokio::spawn(invoke(2));
+        let call = bridge.calls.as_mut().unwrap().recv().await.unwrap();
+        assert_eq!(call["args"]["turn"], 2);
+        bridge.end_turn();
+        assert_eq!(second.await.unwrap()["error"]["code"], -32800);
     }
 
     #[tokio::test]

@@ -1883,7 +1883,7 @@
                 InboundCase {
                     name: "gemini_native",
                     path: format!(
-                        "/v1beta/models/source-gemini:{}",
+                        "/v1/models/source-gemini:{}",
                         if stream {
                             "streamGenerateContent?alt=sse"
                         } else {
@@ -2379,7 +2379,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"compaction"},"usage":{"out
 
         assert_eq!(
             path,
-            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+            "/v1/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
         );
         assert_eq!(inbound, "openai_chat");
         assert_eq!(target, "gemini_native");
@@ -2413,7 +2413,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"compaction"},"usage":{"out
 
         assert_eq!(
             path,
-            "/v1beta/models/gemini-2.5-flash:generateContent"
+            "/v1/models/gemini-2.5-flash:generateContent"
         );
         assert_eq!(inbound, "openai_chat");
         assert_eq!(target, "gemini_native");
@@ -2421,6 +2421,20 @@ data: {"type":"message_delta","delta":{"stop_reason":"compaction"},"usage":{"out
             value["contents"][0]["parts"][0]["inlineData"],
             serde_json::json!({"mimeType":"audio/wav","data":"AAAA"})
         );
+    }
+
+    #[test]
+    fn converted_gemini_speech_uses_beta_while_native_keeps_the_callers_version() {
+        let (path, body, _, _) = upstream_request_for_api_format(
+            "gemini_native", "/v1/chat/completions",
+            r#"{"model":"voice","messages":[{"role":"user","content":"hi"}],"modalities":["audio"]}"#, "voice",
+        ).unwrap();
+        assert_eq!(path, "/v1beta/models/voice:generateContent");
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["generationConfig"]["responseModalities"], serde_json::json!(["AUDIO"]));
+        let stable = "/v1/models/voice:generateContent";
+        let (path, _, _, _) = upstream_request_for_api_format("gemini_native", stable, &body, "voice").unwrap();
+        assert_eq!(path, stable);
     }
 
     #[test]

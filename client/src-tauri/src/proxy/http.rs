@@ -140,7 +140,7 @@ pub(crate) async fn forward_once_preferred(
             platform_api_key,
             model_route_mode,
             upstream_attempt_budget,
-            Some((transport.tcp_client(true), &endpoint.base_url)),
+            Some((transport.tcp_client(), &endpoint.base_url)),
         )
         .await
         {
@@ -165,7 +165,7 @@ pub(crate) async fn forward_once_preferred(
         headers,
         body,
         stream_requested,
-        transport.tcp_client(stream_requested),
+        transport.tcp_client(),
         cfg,
         &endpoint.base_url,
         None,

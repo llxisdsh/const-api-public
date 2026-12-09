@@ -3,14 +3,21 @@ mod gemini_native;
 mod openai_chat;
 mod openai_responses;
 
+pub(crate) use anthropic_messages::{
+    decode_stop_reason as decode_anthropic_stop, encode_stop_reason as encode_anthropic_stop,
+};
 pub(crate) use gemini_native::{
     decode_finish as decode_gemini_finish, decode_response_format as gemini_response_format,
     decode_usage as decode_gemini_usage, encode_usage as encode_gemini_usage,
     gemini_cached_content_names, gemini_thinking_config,
 };
-pub(crate) use openai_chat::{OpenAiChatAdapter, encode_usage as encode_chat_usage};
+pub(crate) use openai_chat::{
+    OpenAiChatAdapter, decode_finish_reason as decode_chat_finish,
+    encode_finish_reason as encode_chat_finish, encode_usage as encode_chat_usage,
+};
 pub(crate) use openai_responses::{
     OpenAiResponsesAdapter, project_responses_standalone_outputs, responses_finish_fields,
+    responses_incomplete_reason,
 };
 
 use std::{collections::HashMap, fmt};
@@ -20,9 +27,9 @@ use serde_json::{Value, json};
 
 use crate::protocol::conversion::{ConversionPlan, IssuerIdentity};
 use crate::protocol::ir::{
-    ArtifactAffinity, BlockMetadata, CanonicalRequestV2, CanonicalResponseV2, ContentBlock,
-    ExtensionCriticality, FinishReason, PromptCacheBreakpointMode, PromptCacheConfig,
-    PromptCacheMode, ProviderExtension, ResponseStatus, Turn,
+    ArtifactAffinity, BlockMetadata, CanonicalError, CanonicalRequestV2, CanonicalResponseV2,
+    ContentBlock, ExtensionCriticality, FinishDetail, FinishReason, PromptCacheBreakpointMode,
+    PromptCacheConfig, PromptCacheMode, ProviderExtension, ResponseStatus, Turn,
 };
 use crate::protocol::kind::ProtocolKind;
 
@@ -291,6 +298,49 @@ pub(super) fn affinity_matches_context(
         }
         _ => false,
     }
+}
+
+const INTERRUPTION_MESSAGE: &str = "Upstream generation was interrupted before completion";
+
+pub(crate) fn interrupted_response_body(protocol: ProtocolKind) -> Value {
+    match protocol {
+        ProtocolKind::GeminiNative => {
+            serde_json::json!({"error":{"code":499,"status":"CANCELLED","message":INTERRUPTION_MESSAGE}})
+        }
+        ProtocolKind::AnthropicMessages => {
+            serde_json::json!({"type":"error","error":{"type":"response_interrupted","message":INTERRUPTION_MESSAGE}})
+        }
+        _ => {
+            serde_json::json!({"error":{"type":"response_interrupted","code":"response_interrupted","message":INTERRUPTION_MESSAGE}})
+        }
+    }
+}
+
+/// Some protocols can only express an interrupted generation as an error.
+pub(crate) fn terminal_error(
+    protocol: ProtocolKind,
+    finish: &FinishDetail,
+) -> Option<(&'static str, &'static str)> {
+    match finish.reason {
+        FinishReason::Cancelled if protocol != ProtocolKind::OpenAiResponses => {
+            Some(("response_interrupted", INTERRUPTION_MESSAGE))
+        }
+        FinishReason::Error => Some(("upstream_error", "Upstream generation failed")),
+        _ => None,
+    }
+}
+
+fn buffered_response_error(
+    protocol: ProtocolKind,
+    response: &CanonicalResponseV2,
+) -> Result<Option<&CanonicalError>, AdapterError> {
+    if response.error.is_none()
+        && let Some((code, message)) = terminal_error(protocol, &response.finish)
+    {
+        // A buffered SDK needs a failed HTTP response, not a 200 with an error-shaped body.
+        return Err(AdapterError::new(code, "$.status", message));
+    }
+    Ok(response.error.as_ref())
 }
 
 pub(super) fn response_status_from_finish(reason: &FinishReason) -> ResponseStatus {

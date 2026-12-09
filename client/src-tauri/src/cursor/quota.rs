@@ -93,6 +93,7 @@ fn windows(value: Value, checked_at_unix: i64) -> Result<Vec<QuotaWindow>> {
             model: None,
             // Non-global buckets are advisory on existing clients AND servers.
             token_type: Some(bucket.into()),
+            ..Default::default()
         });
         Ok(())
     };

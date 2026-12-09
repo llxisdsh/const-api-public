@@ -290,6 +290,52 @@ fn attach_channel_stream_failure(
     }
 }
 
+fn interrupted_response_payload(
+    protocol: &str,
+    usage: Option<&SupplierUpstreamUsage>,
+    started: bool,
+    output: bool,
+) -> Result<serde_json::Map<String, serde_json::Value>> {
+    let protocol = crate::protocol::kind::ProtocolKind::parse(protocol)?;
+    let body = crate::protocol::adapters::interrupted_response_body(protocol);
+    let headers = reqwest::header::HeaderMap::from_iter([(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    )]);
+    let mut payload =
+        crate::surface_wire::http_response_payload(499, &headers, &serde_json::to_vec(&body)?)?;
+    attach_upstream_usage(&mut payload, usage);
+    attach_interrupted_response_evidence(&mut payload, started, output);
+    Ok(payload)
+}
+
+pub(crate) fn attach_interrupted_response_evidence(
+    payload: &mut serde_json::Map<String, serde_json::Value>,
+    started: bool,
+    output: bool,
+) {
+    attach_execution_evidence(
+        payload,
+        &ExecutionEvidence {
+            version: 1,
+            outcome: "failure".into(),
+            stage: "upstream_response".into(),
+            fault_domain_hint: "upstream_provider".into(),
+            error_code: "response_interrupted".into(),
+            upstream_attempted: true,
+            upstream_response_received: true,
+            response_started: started,
+            usable_output_produced: output,
+            diagnostics: None,
+            recommendation: recommendation("deny", "deny", "none", "ineligible", "none"),
+        },
+    );
+    payload.insert("error_kind".into(), "response_interrupted".into());
+    payload.insert("failure_scope".into(), "request".into());
+    payload.insert("safe_to_retry_other_channel".into(), false.into());
+    payload.insert("safe_to_retry_same_channel".into(), false.into());
+}
+
 async fn send_supplier_execution_failure(
     outbound: &SupplierOutbound,
     request_id: &str,
@@ -309,12 +355,12 @@ async fn send_supplier_execution_failure(
 
 // Shared by local short-circuit and platform forwarding. Preserve context intent
 // before replacing the public model with the provider's exact wire identity.
-pub(crate) fn rewrite_retained_subscription_body_model(
+pub(crate) fn rewrite_retained_subscription_model(
     provider: &str,
     path: &str,
     body: &str,
     selected_model: Option<&str>,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let mut selected_model = selected_model?.to_string();
     if provider == "cursor" && requested_model_from_body_or_path(body, path)
         .is_some_and(|model| crate::cursor::models::same_family(&model, &selected_model)) {
@@ -326,7 +372,10 @@ pub(crate) fn rewrite_retained_subscription_body_model(
         .is_some_and(|model| crate::config::without_context_hint(&model) != model.trim()) {
         selected_model = format!("{}[1m]", crate::config::without_context_hint(&selected_model));
     }
-    Some(rewrite_supplier_body_model(body, &selected_model))
+    Some((
+        supplier_upstream_path(path, &selected_model),
+        rewrite_supplier_body_model(body, &selected_model),
+    ))
 }
 
 pub(crate) async fn forward_supplier_request(
@@ -342,7 +391,7 @@ pub(crate) async fn forward_supplier_request(
         crate::surface_wire::SurfaceEnvelope::from_payload(&msg.payload).map_err(|error| {
             platform_execution_failure("request_surface_decode", "invalid_surface_wire", error)
         })?;
-    let resolved = resolve_supplier_wire_route(&wire).map_err(|error| {
+    let mut resolved = resolve_supplier_wire_route(&wire).map_err(|error| {
         platform_execution_failure("request_surface_validate", "invalid_surface_route", error)
     })?;
     let request_capacity = SubscriptionRequestCapacity::from_supplier_payload(
@@ -403,10 +452,15 @@ pub(crate) async fn forward_supplier_request(
                 error,
             )
         })?;
-        let routed_body = rewrite_retained_subscription_body_model(
+        let routed = rewrite_retained_subscription_model(
             provider, &resolved.request_target, original_body, target_upstream_model,
         );
-        let body = routed_body.as_deref().unwrap_or(original_body);
+        let body = if let Some((path, ref body)) = routed {
+            resolved.request_target = path;
+            body.as_str()
+        } else {
+            original_body
+        };
         let provider = provider.to_string();
         let upstream_override = retained_subscription_upstream_override(&provider);
         let force_buffered =
@@ -749,36 +803,6 @@ pub(crate) async fn forward_supplier_request(
             None,
         )?));
     }
-    if !stream_requested && is_event_stream {
-        let raw = crate::sse_buffer::read_sse_body_with_limits(resp).await?;
-        let mut upstream_usage = SupplierUpstreamUsageAccumulator::new(usage_protocol);
-        upstream_usage.push(raw.as_bytes());
-        let upstream_usage = upstream_usage.finish();
-        let converted = sse_body_from_target_as_inbound_with_report_with_tools(
-            &raw,
-            &inbound_protocol,
-            &target_protocol,
-            &upstream_model,
-            &tool_mapping,
-        )
-        .map_err(|error| response_conversion_failure(false, false, error))?;
-        improvement_faults.extend(converted.faults);
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(
-            reqwest::header::CONTENT_TYPE,
-            reqwest::header::HeaderValue::from_static("application/json"),
-        );
-        return Ok(Some(channel_http_response_payload(
-            status,
-            &headers,
-            converted.body.as_bytes(),
-            &improvement_faults,
-            upstream_usage.as_ref(),
-            diagnostics.as_ref(),
-            Some(&upstream_model),
-            None,
-        )?));
-    }
     if stream_requested && !is_event_stream {
         let raw = resp.text().await?;
         let upstream_usage = upstream_usage_from_body(usage_protocol, raw.as_bytes());
@@ -810,6 +834,15 @@ pub(crate) async fn forward_supplier_request(
             payload: crate::surface_wire::stream_chunk_payload(converted.body.as_bytes())?,
         };
         send_supplier_message(outbound, chunk).await?;
+        if converted.interrupted {
+            let mut output = crate::protocol::stream::DeliveredStreamOutput::new(&inbound_protocol);
+            output.observe(converted.body.as_bytes());
+            let payload = interrupted_response_payload(&inbound_protocol, upstream_usage.as_ref(), true, output.produced)?;
+            send_supplier_message(outbound, SupplierMessage {
+                id: msg.id.clone(), kind: "error".into(), payload, output_credit: None,
+            }).await?;
+            return Ok(None);
+        }
         let end = SupplierMessage {
             output_credit: None,
             id: msg.id.clone(),
@@ -838,7 +871,8 @@ pub(crate) async fn forward_supplier_request(
         let mut utf8 = crate::protocol::stream::Utf8ChunkDecoder::new();
         let mut started = false;
         let mut output = crate::protocol::stream::DeliveredStreamOutput::new(&inbound_protocol);
-        loop {
+        // The terminal interruption already carries the receipt, even if HTTP stays open.
+        while !converter.interrupted() {
             let chunk = match supplier_sse_read_result(stream.next().await, &upstream_usage, started, output.produced)? {
                 SupplierStreamRead::Chunk(batch) => batch.bytes,
                 SupplierStreamRead::End => break,
@@ -988,6 +1022,14 @@ pub(crate) async fn forward_supplier_request(
             )
             .await?;
         }
+        let (receipt, failure) = upstream_usage.finish_observed(Some(&upstream_model));
+        if converter.interrupted() {
+            let payload = interrupted_response_payload(&inbound_protocol, receipt.as_ref(), true, output.produced)?;
+            send_supplier_message(outbound, SupplierMessage {
+                id: msg.id.clone(), kind: "error".into(), payload, output_credit: None,
+            }).await?;
+            return Ok(None);
+        }
         let end = SupplierMessage {
             output_credit: None,
             id: msg.id.clone(),
@@ -995,8 +1037,7 @@ pub(crate) async fn forward_supplier_request(
             payload: {
                 let mut payload = serde_json::Map::new();
                 attach_improvement_faults(&mut payload, &response_faults);
-                let (upstream_usage, failure) = upstream_usage.finish_observed(Some(&upstream_model));
-                attach_upstream_usage(&mut payload, upstream_usage.as_ref());
+                attach_upstream_usage(&mut payload, receipt.as_ref());
                 attach_channel_stream_failure(&mut payload, failure, started, output.produced);
                 if let Some(diagnostics) = &diagnostics { diagnostics.attach(&mut payload); }
                 payload
@@ -1005,16 +1046,24 @@ pub(crate) async fn forward_supplier_request(
         send_supplier_message(outbound, end).await?;
         return Ok(None);
     }
-    let body = resp.text().await?;
-    let upstream_usage = upstream_usage_from_body(usage_protocol, body.as_bytes());
-    let converted = response_body_from_target_as_inbound_with_report_with_tools(
-        &body,
-        &inbound_protocol,
-        &target_protocol,
-        &upstream_model,
-        &tool_mapping,
-    )
-    .map_err(|error| response_conversion_failure(false, false, error))?;
+    let (converted, upstream_usage) = if is_event_stream {
+        let raw = crate::sse_buffer::read_sse_body_with_limits(resp).await?;
+        let mut usage = SupplierUpstreamUsageAccumulator::new(usage_protocol);
+        usage.push(raw.as_bytes());
+        (sse_body_from_target_as_inbound_with_report_with_tools(
+            &raw, &inbound_protocol, &target_protocol, &upstream_model, &tool_mapping,
+        ), usage.finish())
+    } else {
+        let raw = resp.text().await?;
+        let usage = upstream_usage_from_body(usage_protocol, raw.as_bytes());
+        (response_body_from_target_as_inbound_with_report_with_tools(
+            &raw, &inbound_protocol, &target_protocol, &upstream_model, &tool_mapping,
+        ), usage)
+    };
+    let converted = converted.map_err(|error| response_conversion_failure(false, false, error))?;
+    if converted.interrupted {
+        return Ok(Some(interrupted_response_payload(&inbound_protocol, upstream_usage.as_ref(), false, false)?));
+    }
     improvement_faults.extend(converted.faults);
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(
@@ -1125,11 +1174,11 @@ mod opaque_subscription_tests {
     fn local_and_platform_subscription_body_rewrite_preserves_context_intent() {
         for stream in [false, true] {
             let body = format!(r#"{{ "model": "claude-sonnet-4-6[1m]", "stream": {stream}, "messages": [{{"role":"user","content":[{{"type":"text","text":"stable cache prefix","cache_control":{{"type":"ephemeral"}}}}]}}] }}"#);
-            let routed = rewrite_retained_subscription_body_model(
+            let (_, routed) = rewrite_retained_subscription_model(
                 "claude", "/anthropic/v1/messages", &body, Some("claude-opus-4-6"),
             ).unwrap();
             assert_eq!(routed, body.replacen("claude-sonnet-4-6[1m]", "claude-opus-4-6[1m]", 1));
-            let unrelated = rewrite_retained_subscription_body_model("openai", "/v1/responses", &body, Some("gpt-test")).unwrap();
+            let (_, unrelated) = rewrite_retained_subscription_model("openai", "/v1/responses", &body, Some("gpt-test")).unwrap();
             assert_eq!(unrelated, body.replacen("claude-sonnet-4-6[1m]", "gpt-test", 1));
         }
     }
@@ -1138,10 +1187,16 @@ mod opaque_subscription_tests {
     fn cursor_fast_legacy_intent_survives_platform_and_local_model_selection() {
         for stream in [false, true] {
             let body = format!(r#"{{"model":"gpt-5.5-fast","stream":{stream},"input":"test","future_field":true}}"#);
-            assert!(rewrite_retained_subscription_body_model("cursor", "/v1/responses", &body, Some("gpt-5.5")).is_none());
-            let substituted = rewrite_retained_subscription_body_model("cursor", "/v1/responses", &body, Some("gpt-6.1-sol")).unwrap();
+            assert!(rewrite_retained_subscription_model("cursor", "/v1/responses", &body, Some("gpt-5.5")).is_none());
+            let (_, substituted) = rewrite_retained_subscription_model("cursor", "/v1/responses", &body, Some("gpt-6.1-sol")).unwrap();
             assert_eq!(serde_json::from_str::<serde_json::Value>(&substituted).unwrap()["model"], "gpt-6.1-sol");
-            assert!(rewrite_retained_subscription_body_model("openai", "/v1/responses", &body, Some("gpt-5.5")).is_some());
+            assert!(rewrite_retained_subscription_model("openai", "/v1/responses", &body, Some("gpt-5.5")).is_some());
+            let action = if stream { "streamGenerateContent?alt=sse" } else { "generateContent" };
+            let path = format!("/gemini/v1/models/gpt-5.5-high-fast:{action}");
+            let body = r#"{"contents":[]}"#;
+            assert!(rewrite_retained_subscription_model("cursor", &path, body, Some("gpt-5.5")).is_none());
+            let (routed_path, _) = rewrite_retained_subscription_model("antigravity", &path, body, Some("gemini-4-neon")).unwrap();
+            assert_eq!(routed_path, format!("/gemini/v1/models/gemini-4-neon:{action}"));
         }
     }
 
@@ -1498,6 +1553,105 @@ mod opaque_subscription_tests {
             if expected_len.is_some_and(|expected| request.len() >= expected) {
                 return request;
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_interruption_preserves_usage_across_response_modes() {
+        use warp::{Filter, Reply};
+
+        for upstream_stream in [false, true] {
+            let terminal = serde_json::json!({"status":"incomplete","id":"resp-test","model":"code-cheap",
+                "incomplete_details":{"reason":"steered"},"output":[],"usage":{"input_tokens":17,"output_tokens":3}});
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = calls.clone();
+            let route = warp::path!("v1" / "responses")
+                .and(warp::post())
+                .and(warp::body::json())
+                .map(move |request: serde_json::Value| {
+                    observed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if upstream_stream {
+                        let event =
+                            serde_json::json!({"type":"response.incomplete","response":terminal});
+                        if request["stream"] == true {
+                            let terminal = Ok::<_, std::convert::Infallible>(
+                                warp::sse::Event::default().data(event.to_string()),
+                            );
+                            return warp::sse::reply(
+                                futures_util::stream::iter([terminal])
+                                    .chain(futures_util::stream::pending()),
+                            )
+                            .into_response();
+                        }
+                        warp::reply::with_header(
+                            format!("data: {event}\n\n"),
+                            "content-type",
+                            "text/event-stream",
+                        )
+                        .into_response()
+                    } else {
+                        warp::reply::json(&terminal).into_response()
+                    }
+                });
+            let (address, server) = crate::bind_ephemeral!(route, ([127, 0, 0, 1], 0));
+            let server = tokio::spawn(server);
+            let mut config = default_supplier_config();
+            let base = format!("http://{address}");
+            configure_verified_openai_http_surface(&mut config, &base);
+            config.api_format = "openai_responses".into();
+            config.upstream_base_url = base;
+            config.default_target.protocol = crate::protocol::kind::ProtocolKind::OpenAiResponses;
+            config.supported_protocols = vec![config.api_format.clone()];
+            config.surface_bindings[0].protocols[0].protocol = config.api_format.clone();
+            for stream in [false, true] {
+                let (outbound, mut rx) = mpsc::channel(8);
+                let body = serde_json::json!({"model":"code-cheap","messages":[{"role":"user","content":"hello"}],"stream":stream});
+                let msg = supplier_message(
+                    "interrupt",
+                    SurfaceEnvelope {
+                        surface: Some(ApiSurface::OpenAi),
+                        operation: Some(ApiOperation::ChatCompletions),
+                        protocol: Some("openai_chat".into()),
+                        method: "POST".into(),
+                        path: "/v1/chat/completions".into(),
+                        body: WireBody::from_bytes(body.to_string().as_bytes()),
+                        stream: Some(stream),
+                        ..Default::default()
+                    },
+                );
+                let response = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    forward_supplier_request(&Client::new(), &config, &msg, stream, &outbound),
+                )
+                .await
+                .expect("a terminal interruption does not require HTTP EOF")
+                .unwrap();
+                let payload = if stream {
+                    assert!(response.is_none());
+                    assert_eq!(rx.try_recv().unwrap().kind, "stream_start");
+                    let mut msg = rx.try_recv().unwrap();
+                    while msg.kind == "stream_chunk" {
+                        msg = rx.try_recv().unwrap();
+                    }
+                    assert_eq!(msg.kind, "error");
+                    msg.payload
+                } else {
+                    response.unwrap()
+                };
+                let wire = SurfaceEnvelope::from_payload(&payload).unwrap();
+                assert_eq!(wire.status, Some(499));
+                assert!(wire.body.utf8().unwrap().contains("response_interrupted"));
+                assert_eq!(
+                    payload[EXECUTION_EVIDENCE_FIELD]["response_started"],
+                    stream
+                );
+                assert_eq!(payload["safe_to_retry_other_channel"], false);
+                assert_eq!(payload["upstream_usage"]["input_tokens"], 17);
+                assert_eq!(payload["upstream_usage"]["output_tokens"], 3);
+                assert!(rx.try_recv().is_err());
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+            server.abort();
         }
     }
 

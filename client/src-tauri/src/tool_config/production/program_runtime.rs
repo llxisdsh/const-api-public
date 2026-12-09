@@ -17,13 +17,38 @@ pub(crate) fn remove_codex_config_with_progress_and_mode(
 ) -> Result<ToolApplyResult> {
     remove_mode.validate_for_tool("codex")?;
     let dir = codex_home();
-    let transaction_paths = vec![dir.join("config.toml"), dir.join("auth.json")];
+    let peer = if remove_mode == ToolConfigRemoveMode::NativeRoute {
+        other_profile_codex_receipt(&dir).unwrap_or_default()
+    } else {
+        CodexPeerReceipt::default()
+    };
+    let mut transaction_paths = vec![dir.join("config.toml"), dir.join("auth.json")];
+    let catalog = codex_managed_catalog_path();
+    if peer.created_catalog_hash.is_some()
+        && fs::symlink_metadata(&catalog).is_ok_and(|meta| meta.is_file())
+    {
+        transaction_paths.push(catalog.clone());
+    }
     let mut finished = with_tool_config_file_transaction("codex", &transaction_paths, || {
-        let mut result = restore_tool_config_from_manifest("codex")?;
-        cleanup_codex_provider_aliases(&mut result, base_url, api_key)?;
+        let mut result = restore_tool_config_files(
+            "codex",
+            |_| true,
+            |path, current, ownership, matches_applied| {
+                // Native Codex does not read the detached catalog. An unfinished
+                // personal edit can be kept verbatim without parsing its JSON.
+                if remove_mode == ToolConfigRemoveMode::NativeRoute && path == catalog {
+                    if matches_applied && fs::symlink_metadata(path)?.is_file() {
+                        return Ok((ownership_original_bytes(ownership)?, 0));
+                    }
+                    return Ok((current.map(<[u8]>::to_vec), usize::from(current.is_some())));
+                }
+                restore_owned_tool_file(path, current, ownership, matches_applied)
+            },
+        )?;
         if remove_mode == ToolConfigRemoveMode::NativeRoute {
-            normalize_codex_native_route(&mut result, api_key)?;
+            normalize_codex_native_route(&mut result, api_key, &peer)?;
         }
+        cleanup_codex_provider_aliases(&mut result, base_url, api_key)?;
         Ok(result)
     })?;
     let config_path = codex_home().join("config.toml");
@@ -204,23 +229,105 @@ fn attach_tool_config_remove_mode(
     }
 }
 
-fn normalize_codex_native_route(result: &mut ToolApplyResult, api_key: &str) -> Result<()> {
+fn codex_gateway_uses_saved_key(doc: &DocumentMut, key: &str) -> bool {
+    let id = doc
+        .get("model_provider")
+        .and_then(Item::as_str)
+        .unwrap_or("openai");
+    let endpoint = if id == "openai" {
+        doc.get("openai_base_url")
+    } else {
+        let Some(provider) = doc
+            .get("model_providers")
+            .and_then(|providers| providers.get(id))
+        else {
+            return false;
+        };
+        if provider.get("env_key").is_some() || provider.get("auth").is_some() {
+            return false;
+        }
+        match provider
+            .get("experimental_bearer_token")
+            .and_then(Item::as_str)
+        {
+            Some(token) if token != key => return false,
+            None if provider.get("requires_openai_auth").and_then(Item::as_bool) != Some(true) => {
+                return false;
+            }
+            _ => {}
+        }
+        provider.get("base_url")
+    };
+    endpoint
+        .and_then(Item::as_str)
+        .and_then(|url| reqwest::Url::parse(url).ok())
+        .is_some_and(|url| {
+            url.host_str().is_some_and(|host| {
+                !matches!(host, "openai.com" | "chatgpt.com")
+                    && !host.ends_with(".openai.com")
+                    && !host.ends_with(".chatgpt.com")
+            })
+        })
+}
+
+fn normalize_codex_native_route(
+    result: &mut ToolApplyResult,
+    api_key: &str,
+    peer: &CodexPeerReceipt,
+) -> Result<()> {
     let dir = codex_home();
     let config_path = dir.join("config.toml");
+    let auth_path = dir.join("auth.json");
+    let auth_bytes = read_optional_file(&auth_path)?;
+    let mut auth: serde_json::Value = match &auth_bytes {
+        Some(before) => serde_json::from_slice(before)
+            .with_context(|| format!("parse {} for native Codex auth", auth_path.display()))?,
+        None => serde_json::Value::Null,
+    };
+    let mut gateway_uses_key = false;
     if config_path.exists() {
         let before = fs::read(&config_path)?;
         let mut doc = String::from_utf8_lossy(&before)
             .parse::<DocumentMut>()
             .with_context(|| format!("parse {} for native Codex route", config_path.display()))?;
-        // Native mode is an explicit routing reset, unlike three-way restore.
-        // Leaving these overrides would still send voice traffic to a gateway.
+        gateway_uses_key = auth["OPENAI_API_KEY"]
+            .as_str()
+            .is_some_and(|key| codex_gateway_uses_saved_key(&doc, key));
         let mut changed = false;
+        if uses_codex_managed_catalog(&doc, &codex_managed_catalog_path())
+            && let Some(field) = &peer.web_search
+            && toml_field_values_match(&toml_field_value_at(&doc, &field.path), &field.applied)?
+        {
+            set_toml_field_value(doc.as_table_mut(), &field.path, &field.original)?;
+            changed = true;
+        }
+        // A user can invoke this without a CONST receipt to leave a different gateway.
         for key in [
+            "model",
+            "review_model",
             "model_provider",
+            "model_catalog_json",
+            "openai_base_url",
+            "chatgpt_base_url",
+            "profile",
             "experimental_realtime_ws_base_url",
             "experimental_realtime_webrtc_call_base_url",
+            "experimental_realtime_ws_model",
         ] {
             changed |= doc.as_table_mut().remove(key).is_some();
+        }
+        if let Some(providers) = doc
+            .get_mut("model_providers")
+            .and_then(Item::as_table_like_mut)
+            && let Some(provider) = providers
+                .get_mut("openai")
+                .and_then(Item::as_table_like_mut)
+            && provider.remove("model_catalog_url").is_some()
+        {
+            if provider.is_empty() {
+                providers.remove("openai");
+            }
+            changed = true;
         }
         if changed {
             record_post_restore_cleanup(
@@ -233,26 +340,36 @@ fn normalize_codex_native_route(result: &mut ToolApplyResult, api_key: &str) -> 
         }
     }
 
-    let auth_path = dir.join("auth.json");
-    if auth_path.exists() {
-        let before = fs::read(&auth_path)?;
-        let mut auth = serde_json::from_slice::<serde_json::Value>(&before)
-            .with_context(|| format!("parse {} for native Codex auth", auth_path.display()))?;
+    if let Some(before) = auth_bytes {
         let has_official_login = codex_account_status_from_auth(&auth) == "official";
         let object = auth
             .as_object_mut()
             .ok_or_else(|| anyhow!("{} must contain a JSON object", auth_path.display()))?;
-        let remove_const_key = object
+        let remove_gateway_key = object
             .get("OPENAI_API_KEY")
             .and_then(serde_json::Value::as_str)
             .map(|value| {
-                has_official_login
+                value.trim().is_empty()
+                    || has_official_login
+                    || gateway_uses_key
                     || value == LOCAL_PLACEHOLDER_KEY
                     || (!api_key.trim().is_empty() && value == api_key.trim())
+                    || peer
+                        .api_key_hash
+                        .as_ref()
+                        .is_some_and(|hash| *hash == sha256_hex(value.as_bytes()))
             })
             .unwrap_or(false);
-        if remove_const_key {
+        if remove_gateway_key {
             object.remove("OPENAI_API_KEY");
+        }
+        // Core honors an explicit API-key login even when the key is gone and OAuth tokens remain.
+        let stale_key_login = object.get("OPENAI_API_KEY").is_none_or(serde_json::Value::is_null)
+            && object.get("auth_mode").and_then(serde_json::Value::as_str) == Some("apikey");
+        if stale_key_login {
+            object.remove("auth_mode");
+        }
+        if remove_gateway_key || stale_key_login {
             let after = if object.is_empty() {
                 None
             } else {
@@ -261,6 +378,15 @@ fn normalize_codex_native_route(result: &mut ToolApplyResult, api_key: &str) -> 
                 Some(bytes)
             };
             record_post_restore_cleanup(result, &auth_path, before, after, "codex")?;
+        }
+    }
+    let catalog = codex_managed_catalog_path();
+    if let Some(hash) = &peer.created_catalog_hash
+        && fs::symlink_metadata(&catalog).is_ok_and(|meta| meta.is_file())
+    {
+        let current = fs::read(&catalog)?;
+        if sha256_hex(&current) == *hash {
+            record_post_restore_cleanup(result, &catalog, current, None, "codex")?;
         }
     }
     Ok(())
@@ -274,18 +400,32 @@ fn normalize_claude_code_native_route(
         return Ok(());
     }
     let before = fs::read(settings_path)?;
-    let mut settings = serde_json::from_slice::<serde_json::Value>(&before)
-        .with_context(|| format!("parse {} for native Claude Code route", settings_path.display()))?;
+    let mut settings = serde_json::from_slice::<serde_json::Value>(&before).with_context(|| {
+        format!(
+            "parse {} for native Claude Code route",
+            settings_path.display()
+        )
+    })?;
+    let mut changed = false;
     let object = settings
         .as_object_mut()
         .ok_or_else(|| anyhow!("{} must contain a JSON object", settings_path.display()))?;
-    let mut changed = false;
     if let Some(env) = object
         .get_mut("env")
         .and_then(serde_json::Value::as_object_mut)
     {
         let before_len = env.len();
         remove_json_environment_names(env, CLAUDE_CODE_EXTERNAL_ENVIRONMENT_NAMES);
+        for path in CLAUDE_MODEL_CONFIG_PATHS {
+            let name = path[1];
+            env.remove(name);
+            if name.starts_with("ANTHROPIC_DEFAULT_") {
+                for suffix in ["_NAME", "_DESCRIPTION", "_SUPPORTS"] {
+                    env.remove(&format!("{name}{suffix}"));
+                }
+            }
+        }
+        remove_json_environment_names(env, CLAUDE_CODE_MODEL_OPTION_ENV_NAMES);
         changed |= env.len() != before_len;
     }
     for setting in CLAUDE_CODE_NATIVE_ROUTE_SETTING_NAMES {
@@ -353,15 +493,7 @@ fn normalize_claude_desktop_native_route(
             .ok_or_else(|| anyhow!("{} must contain a JSON object", paths.meta_path.display()))?;
         let mut changed = false;
         for field in ["appliedId", "appliedProfileId"] {
-            let selected_id = object.get(field).and_then(serde_json::Value::as_str);
-            if selected_id == Some(CLAUDE_DESKTOP_PROFILE_ID)
-                || (selected_id == Some(CLAUDE_DESKTOP_LEGACY_PROFILE_ID)
-                    && !has_cc_switch_entry
-                    && legacy_profile_was_const)
-            {
-                object.remove(field);
-                changed = true;
-            }
+            changed |= object.remove(field).is_some();
         }
         if let Some(entries) = object
             .get_mut("entries")
@@ -414,6 +546,16 @@ fn normalize_gemini_native_route(
     env_path: &Path,
     settings_path: &Path,
 ) -> Result<()> {
+    let mut settings = read_json_or_default(settings_path, serde_json::json!({}))?;
+    if settings
+        .pointer("/security/auth/enforcedType")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| !kind.is_empty() && kind != "oauth-personal")
+    {
+        return Err(anyhow!(
+            "GEMINI_AUTH_TYPE_ENFORCED: settings.json requires a different authentication type"
+        ));
+    }
     if env_path.exists() {
         let before = fs::read(env_path)?;
         let current = String::from_utf8_lossy(&before);
@@ -428,12 +570,21 @@ fn normalize_gemini_native_route(
         record_post_restore_cleanup(result, env_path, before, after, "gemini")?;
     }
 
-    let mut settings = read_json_or_default(settings_path, serde_json::json!({}))?;
     ensure_json_object(&mut settings);
-    if settings
-        .pointer("/security/auth/selectedType")
-        .and_then(serde_json::Value::as_str)
-        == Some("oauth-personal")
+    let cleared_model = settings
+        .get_mut("model")
+        .and_then(serde_json::Value::as_object_mut)
+        .is_some_and(|model| model.remove("name").is_some());
+    let cleared_external = settings
+        .pointer_mut("/security/auth")
+        .and_then(serde_json::Value::as_object_mut)
+        .is_some_and(|auth| auth.remove("useExternal").is_some());
+    if !cleared_model
+        && !cleared_external
+        && settings
+            .pointer("/security/auth/selectedType")
+            .and_then(serde_json::Value::as_str)
+            == Some("oauth-personal")
     {
         return Ok(());
     }
@@ -456,15 +607,25 @@ fn normalize_gemini_native_route(
 }
 
 pub(crate) fn remove_opencode_config(base_url: &str, api_key: &str) -> Result<ToolApplyResult> {
-    let mut result = restore_tool_config_from_manifest("opencode")?;
-    cleanup_opencode_provider_aliases(&mut result, base_url, api_key)?;
-    Ok(result)
+    remove_provider_tool_config("opencode", &opencode_config_path()?, |root, _| {
+        let removed = remove_opencode_const_api_provider_aliases(root, base_url, api_key);
+        if removed
+            && root["provider"]
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty)
+        {
+            root.as_object_mut()
+                .expect("provider belongs to an object")
+                .remove("provider");
+        }
+        Ok(removed)
+    })
 }
 
 pub(crate) fn remove_openclaw_config(root_url: &str, api_key: &str) -> Result<ToolApplyResult> {
-    let mut result = restore_tool_config_from_manifest("openclaw")?;
-    cleanup_openclaw_provider_aliases(&mut result, root_url, api_key)?;
-    Ok(result)
+    remove_provider_tool_config("openclaw", &openclaw_config_path()?, |root, _| {
+        Ok(remove_openclaw_const_api_providers(root, root_url, api_key))
+    })
 }
 
 pub(crate) fn remove_hermes_config(root_url: &str, api_key: &str) -> Result<ToolApplyResult> {

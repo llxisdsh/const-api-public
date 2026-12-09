@@ -48,6 +48,30 @@ pub(crate) fn upstream_request_for_api_format_with_profiles_report(
     )
 }
 
+fn generation_path_for_request(
+    target: crate::protocol::kind::ProtocolKind,
+    model: &str,
+    stream: bool,
+    inbound_path: &str,
+    converted: Option<&serde_json::Value>,
+) -> String {
+    let path = target.path(model, stream);
+    if target != crate::protocol::kind::ProtocolKind::GeminiNative {
+        return path;
+    }
+    // Preserve an explicit native version. Speech output on a converted request
+    // uses the beta API; audio input alone is supported on the stable endpoint.
+    let beta_output = converted
+        .and_then(|body| body.pointer("/generationConfig/responseModalities"))
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|modalities| modalities.iter().any(|item| item == "AUDIO"));
+    if beta_output || crate::surface::provider_relative_path(inbound_path).starts_with("/v1beta/models/") {
+        path.replacen("/v1/", "/v1beta/", 1)
+    } else {
+        path
+    }
+}
+
 fn upstream_request_for_api_format_with_capability_profile(
     api_format: &str,
     path: &str,
@@ -92,7 +116,7 @@ fn upstream_request_for_api_format_with_capability_profile(
             .into_iter()
             .find(|key| count.get(*key).is_some());
         let history = field.map_or(&count, |key| &count[key]);
-        let generation_path = target.path(upstream_model, false);
+        let generation_path = generation_path_for_request(target, upstream_model, false, path, None);
         let mut conversion = upstream_request_for_api_format_with_capability_profile(
             api_format,
             &generation_path,
@@ -129,7 +153,7 @@ fn upstream_request_for_api_format_with_capability_profile(
         let upstream_path = if target == crate::protocol::kind::ProtocolKind::GeminiNative
             && is_gemini_generation_operation(path)
         {
-            target.path(upstream_model, stream_requested)
+            generation_path_for_request(target, upstream_model, stream_requested, path, None)
         } else {
             supplier_upstream_path_for_format(
                 api_format,
@@ -348,7 +372,7 @@ fn upstream_request_for_api_format_with_capability_profile(
     }
     Ok(UpstreamRequestConversion {
         tool_mapping: conversion.plan.tool_mapping,
-        path: target.path(upstream_model, stream_requested),
+        path: generation_path_for_request(target, upstream_model, stream_requested, path, (inbound != target).then_some(&target_body)),
         body: serde_json::to_string(&target_body)?,
         inbound_protocol: inbound.as_str().to_string(),
         target_protocol: target.as_str().to_string(),
@@ -746,14 +770,18 @@ pub(crate) fn improvement_faults_from_conversion_plan(
                 issue.code, source_protocol, target_protocol, model, group.path, group.count,
                 issue.path, issue.summary,
             );
-            crate::supplier::ImprovementFault::conversion_warning(
+            let mut fault = crate::supplier::ImprovementFault::conversion_warning(
                 &issue.code,
                 source_protocol,
                 target_protocol,
                 model,
                 if group.count > 1 { &group.path } else { &issue.path },
                 &issue.summary,
-            )
+            );
+            if issue.code == "unsupported_feature_omitted" {
+                fault.omitted_feature = issue.feature;
+            }
+            fault
         })
         .collect()
 }
@@ -768,11 +796,12 @@ struct ConversionWarningLogGroup<'a> {
 fn conversion_warning_log_level(
     issue: &crate::protocol::conversion::ConversionIssue,
 ) -> log::Level {
+    use crate::protocol::capability::Feature;
     // These are expected interop adjustments, not request failures. Unknown limitations and
     // reasoning-history loss remain warnings; do not demote all unsupported features wholesale.
     if issue.code == "provider_extension_omitted"
         || (issue.code == "unsupported_feature_omitted"
-            && issue.feature == Some(crate::protocol::capability::Feature::CacheControl))
+            && matches!(issue.feature, Some(Feature::CacheControl | Feature::UserIdentity)))
     {
         log::Level::Debug
     } else {
@@ -854,10 +883,36 @@ mod conversion_advisory_log_tests {
         let output: serde_json::Value = serde_json::from_str(&converted.body).unwrap();
         assert_eq!(output["tools"].as_array().unwrap().len(), 48);
         let faults = serde_json::to_value(converted.faults).unwrap();
-        let paths: Vec<_> = faults.as_array().unwrap().iter()
-            .filter_map(|fault| fault["field_path"].as_str())
-            .filter(|path| path.ends_with(".cache_policy")).collect();
-        assert_eq!(paths, ["tools[*].cache_policy"]);
+        let cache_faults: Vec<_> = faults.as_array().unwrap().iter()
+            .filter(|fault| fault["field_path"].as_str().is_some_and(|path| path.ends_with(".cache_policy")))
+            .collect();
+        assert_eq!(cache_faults.len(), 1);
+        assert_eq!(cache_faults[0]["field_path"], "tools[*].cache_policy");
+        assert_eq!(cache_faults[0]["omitted_feature"], "cache_control");
+    }
+
+    #[test]
+    fn gemini_reports_optional_anthropic_metadata_without_losing_the_field_details() {
+        let body = serde_json::json!({
+            "model": "gemini-4-hydrogen", "max_tokens": 32,
+            "metadata": {"user_id": "test-user"},
+            "system": [{"type": "text", "text": "hello", "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        let converted = upstream_request_for_api_format_with_profiles_report(
+            "gemini_native", "/v1/messages", &body.to_string(), "gemini-4-hydrogen", &[],
+        )
+        .unwrap();
+        let faults = serde_json::to_value(converted.faults).unwrap();
+        let faults = faults.as_array().unwrap();
+        for feature in ["cache_control", "user_identity"] {
+            assert!(faults.iter().any(|fault| {
+                fault["omitted_feature"] == feature
+                    && fault["code"] == "unsupported_feature_omitted"
+                    && fault["resolution"] == "conversion_completed_with_warning"
+                    && fault["field_path"].as_str().is_some_and(|path| !path.is_empty())
+            }), "missing diagnostic for {feature}");
+        }
     }
 
     #[test]
@@ -883,6 +938,8 @@ mod conversion_advisory_log_tests {
 
         issues[0].code = "unsupported_feature_omitted".into();
         issues[0].feature = Some(crate::protocol::capability::Feature::CacheControl);
+        assert_eq!(conversion_warning_log_level(&issues[0]), log::Level::Debug);
+        issues[0].feature = Some(crate::protocol::capability::Feature::UserIdentity);
         assert_eq!(conversion_warning_log_level(&issues[0]), log::Level::Debug);
         issues[0].feature = None;
         assert_eq!(conversion_warning_log_level(&issues[0]), log::Level::Warn);

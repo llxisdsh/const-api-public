@@ -219,16 +219,13 @@ pub(crate) fn grok_subscription_response_request(
         .to_string();
     let mut request = client
         .post(url)
+        .headers(crate::detection::grok_cli_headers())
         .header("Accept", "text/event-stream, application/json")
         .header("Content-Type", "application/json")
         .header("Authorization", format!("Bearer {token}"))
-        .header("X-XAI-Token-Auth", "xai-grok-cli")
-        .header("x-grok-client-version", GROK_CLI_VERSION)
-        .header("X-Grok-Client-Mode", "interactive")
         .header("x-grok-client-identifier", GROK_CLI_CLIENT_IDENTIFIER)
         .header("x-authenticateresponse", "authenticate-response")
-        .header("x-grok-model-override", model)
-        .header("User-Agent", GROK_CLI_USER_AGENT);
+        .header("x-grok-model-override", model);
     // xAI accepts both forms for sticky cache routing. Derive the header from
     // the effective body key so an explicit caller key cannot disagree with it.
     if let Some(key) = value
@@ -250,7 +247,7 @@ fn codex_response_identity_headers(
     // Like current Codex, HTTP /responses sends no Responses beta header.
     let mut headers = codex_subscription_model_request_context_headers(request_headers, identity);
     if let Some(inbound) = request_headers {
-        crate::codex_identity::copy_response_exclusions(inbound, &mut headers);
+        crate::codex_identity::apply_response_exclusions(&mut headers, Some(inbound));
     }
     let Ok(body) = serde_json::from_str::<serde_json::Value>(body) else {
         return headers;

@@ -149,7 +149,7 @@ struct ClientLogFilter {
     // Fixed categories, never one entry per URL/account/request. These known
     // high-volume failures/advisories retain their first sample and, on the
     // next occurrence after a minute, a count of log records in that category.
-    repeated_windows: Mutex<[RepeatedLogWindow; 3]>,
+    repeated_windows: Mutex<[RepeatedLogWindow; 4]>,
 }
 
 fn repeated_log_category(record: &Record<'_>) -> Option<usize> {
@@ -174,17 +174,18 @@ fn repeated_log_category(record: &Record<'_>) -> Option<usize> {
             return Some(1);
         }
     }
-    if record.level() == log::Level::Warn
-        && record.target() == "const_api_client::proxy"
-        && record
-            .args()
-            .to_string()
-            .starts_with("[const-api][protocol] conversion warning code=reasoning_history_omitted ")
-    {
-        // Only this known advisory is aggregated across requests/models. Every
-        // structured conversion issue still reaches the request diagnostics;
-        // unknown warnings and conversion failures must never enter this bucket.
-        return Some(2);
+    if record.level() == log::Level::Warn && record.target() == "const_api_client::proxy" {
+        let message = record.args().to_string();
+        let (code, _) = message
+            .strip_prefix("[const-api][protocol] conversion warning code=")?
+            .split_once(' ')?;
+        // Losing historical reasoning and rendering a response as text have
+        // different effects. Keep a first sample of each.
+        return match code {
+            "reasoning_history_omitted" => Some(2),
+            "response_reasoning_approximated" => Some(3),
+            _ => None,
+        };
     }
     None
 }
@@ -460,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_history_logs_keep_a_sample_and_never_hide_conversion_failures() {
+    fn reasoning_logs_keep_separate_samples_and_never_hide_conversion_failures() {
         #[derive(Default)]
         struct Writer(Mutex<Vec<String>>);
         impl LogLineWriter for Writer {
@@ -492,6 +493,21 @@ mod tests {
             .unwrap();
         assert!(writer.0.lock().unwrap()[1].ends_with("occurrences_since_last_report=1000"));
 
+        let response = Record::builder()
+            .target(advisory.target())
+            .level(advisory.level())
+            .args(format_args!(
+                "[const-api][protocol] conversion warning code=response_reasoning_approximated source=gemini_native target=anthropic_messages"
+            ))
+            .build();
+        for _ in 0..2 {
+            filter
+                .write(&mut DeferredNow::new(), &response, &writer)
+                .unwrap();
+        }
+        assert_eq!(writer.0.lock().unwrap().len(), 3);
+        assert!(writer.0.lock().unwrap()[2].ends_with("occurrences_since_last_report=1"));
+
         for message in [
             "[const-api][protocol] conversion warning code=reasoning_history_omitted_unknown source=openai_chat",
             "[const-api][protocol] conversion warning code=unsupported_feature_omitted source=openai_chat",
@@ -511,7 +527,7 @@ mod tests {
                     .unwrap();
             }
         }
-        assert_eq!(writer.0.lock().unwrap().len(), 8);
+        assert_eq!(writer.0.lock().unwrap().len(), 9);
         let error = Record::builder()
             .target(advisory.target())
             .level(log::Level::Error)

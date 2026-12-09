@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use bytes::Bytes;
 use serde_json::{Map, Value, json};
 
-use crate::protocol::adapters::responses_finish_fields;
+use crate::protocol::adapters::{
+    encode_anthropic_stop, encode_chat_finish, responses_finish_fields, terminal_error,
+};
 use crate::protocol::continuation::{
     encode_carrier, previous_part_entries, reasoning_entries, stream_artifact, tool_call_entries,
 };
@@ -22,7 +24,6 @@ pub(crate) struct StreamRenderer {
     response_id: String,
     started: bool,
     done: bool,
-    failed: bool,
     interrupted: bool,
     anthropic_active_block: Option<u32>,
     anthropic_pending: BTreeMap<u32, (usize, Vec<CanonicalStreamEvent>)>,
@@ -51,7 +52,6 @@ impl StreamRenderer {
             response_id: String::new(),
             started: false,
             done: false,
-            failed: false,
             interrupted: false,
             anthropic_active_block: None,
             anthropic_pending: BTreeMap::new(),
@@ -196,21 +196,19 @@ impl StreamRenderer {
                 self.ensure_block(*index, ContentBlockKind::Refusal, output);
                 self.refusal_delta(*index, text, output);
             }
-            CanonicalStreamEvent::BlockDone { index, .. } => self.block_done(*index, output),
+            CanonicalStreamEvent::BlockDone { index, block } => {
+                // A buffered Responses snapshot can explicitly complete an item before a later cutoff.
+                let completed = matches!(block, Some(crate::protocol::ir::ContentBlock::ToolCall(call))
+                    if call.metadata.status == Some(crate::protocol::ir::ItemStatus::Completed));
+                self.block_done(*index, self.interrupted && !completed, output);
+            }
             CanonicalStreamEvent::UsageUpdate(usage) => merge_usage(&mut self.usage, usage),
             CanonicalStreamEvent::StatusUpdate(status) => {
-                self.interrupted = matches!(
-                    status,
-                    ResponseStatus::Incomplete
-                        | ResponseStatus::Refused
-                        | ResponseStatus::Cancelled
-                        | ResponseStatus::Failed
-                );
+                self.interrupted = status.is_interrupted();
             }
             CanonicalStreamEvent::Error(error) => {
                 self.ensure_started(output);
                 self.render_error(error, output);
-                self.failed = true;
                 self.done = true;
             }
             CanonicalStreamEvent::ResponseDone(finish) => self.response_done(finish, output),
@@ -745,14 +743,14 @@ impl StreamRenderer {
         }
     }
 
-    fn block_done(&mut self, index: u32, output: &mut Vec<u8>) {
+    fn block_done(&mut self, index: u32, interrupted: bool, output: &mut Vec<u8>) {
         if !self.done_blocks.insert(index) {
             return;
         }
         let wire_index = self.wire_index(index);
         if self.protocol == ProtocolKind::GeminiNative {
             self.flush_gemini_reasoning_carrier(index, output);
-            if !self.interrupted {
+            if !interrupted {
                 self.flush_gemini_tool(index, output);
             }
             self.flush_previous_part_carrier(index, output);
@@ -783,7 +781,7 @@ impl StreamRenderer {
                         "response.function_call_arguments.done"
                     };
                     let field = if custom { "input" } else { "arguments" };
-                    if !self.interrupted {
+                    if !interrupted {
                         named_event(
                             output,
                             event,
@@ -795,7 +793,7 @@ impl StreamRenderer {
                     }
                     let mut item = json!({
                         "id":item_id,"type":if custom {"custom_tool_call"} else {"function_call"},
-                        "status":if self.interrupted {"incomplete"} else {"completed"},
+                        "status":if interrupted {"incomplete"} else {"completed"},
                         "call_id":header.call_id,"name":header.name,field:arguments
                     });
                     if let Some(namespace) = &header.tool_namespace {
@@ -879,7 +877,7 @@ impl StreamRenderer {
                     "role":"assistant","content":[]
                 }),
             };
-            if !(self.interrupted && header.kind == ContentBlockKind::ToolCall) {
+            if !(interrupted && header.kind == ContentBlockKind::ToolCall) {
                 named_event(
                     output,
                     "response.output_item.done",
@@ -1111,17 +1109,21 @@ impl StreamRenderer {
 
     fn render_error(&mut self, error: &CanonicalError, output: &mut Vec<u8>) {
         // A parser-level error can arrive after content_block_start but before
-        // the provider's terminal event. Close those Anthropic blocks before
-        // emitting the error so consumers do not retain an unterminated block.
+        // the provider's terminal event. A stop on an interrupted tool would
+        // incorrectly authorize SDK consumers to finalize its arguments.
         if self.protocol == ProtocolKind::AnthropicMessages {
             for index in self
                 .blocks
                 .keys()
                 .copied()
-                .filter(|index| !self.done_blocks.contains(index))
+                .filter(|index| {
+                    !self.done_blocks.contains(index)
+                        && !(error.code == "response_interrupted"
+                            && self.block_kind(*index) == Some(ContentBlockKind::ToolCall))
+                })
                 .collect::<Vec<_>>()
             {
-                self.block_done(index, output);
+                self.block_done(index, self.interrupted, output);
             }
         }
         let payload = json!({
@@ -1160,20 +1162,23 @@ impl StreamRenderer {
             return;
         }
         self.ensure_started(output);
-        if finish.reason == FinishReason::Error && !self.failed {
-            self.render_error(
-                &CanonicalError {
-                    code: "upstream_error".to_string(),
-                    message: "Upstream generation failed".to_string(),
-                    provider_code: finish.original_reason.clone(),
-                    details: None,
-                    retryable: false,
+        if let Some((code, message)) = terminal_error(self.protocol, finish) {
+            let cancelled = finish.reason == FinishReason::Cancelled;
+            let gemini_cancelled = cancelled && self.protocol == ProtocolKind::GeminiNative;
+            let error = CanonicalError {
+                code: code.into(),
+                message: message.into(),
+                provider_code: if gemini_cancelled {
+                    Some("CANCELLED".into())
+                } else if cancelled {
+                    Some(code.into())
+                } else {
+                    finish.original_reason.clone()
                 },
-                output,
-            );
-            self.failed = true;
-        }
-        if self.failed {
+                details: gemini_cancelled.then(|| json!({"http_code":499})),
+                retryable: false,
+            };
+            self.render_error(&error, output);
             self.done = true;
             return;
         }
@@ -1184,17 +1189,21 @@ impl StreamRenderer {
         }
         if self.protocol == ProtocolKind::OpenAiResponses {
             for index in self.blocks.keys().copied().collect::<Vec<_>>() {
-                self.block_done(index, output);
+                self.block_done(index, self.interrupted, output);
             }
         }
         let usage = self.target_usage();
         match self.protocol {
             ProtocolKind::OpenAiChat => {
+                let has_refusal = self
+                    .blocks
+                    .values()
+                    .any(|block| block.kind == ContentBlockKind::Refusal);
                 data_event(
                     output,
                     json!({
                         "id":chat_id(&self.response_id),"object":"chat.completion.chunk","model":self.model,
-                        "choices":[{"index":0,"delta":{},"finish_reason":chat_finish(finish.reason)}],
+                        "choices":[{"index":0,"delta":{},"finish_reason":encode_chat_finish(finish.reason, has_refusal)}],
                         "usage":self.wire_usage(crate::protocol::adapters::encode_chat_usage(&usage))
                     }),
                 );
@@ -1203,10 +1212,10 @@ impl StreamRenderer {
             ProtocolKind::OpenAiResponses => {
                 let (status, incomplete_details) =
                     responses_finish_fields(ResponseStatus::Completed, finish);
-                let event = if status == "incomplete" {
-                    "response.incomplete"
-                } else {
-                    "response.completed"
+                let event = match status {
+                    "incomplete" => "response.incomplete",
+                    "cancelled" => "response.cancelled",
+                    _ => "response.completed",
                 };
                 let mut response = self.responses_response(status);
                 if let Some(details) = incomplete_details {
@@ -1219,7 +1228,8 @@ impl StreamRenderer {
                     output,
                     "message_delta",
                     json!({
-                        "type":"message_delta","delta":{"stop_reason":anthropic_finish(finish.reason),"stop_sequence":Value::Null},
+                        "type":"message_delta","delta":{"stop_reason":encode_anthropic_stop(finish),
+                            "stop_sequence":finish.incomplete_details.as_ref().and_then(|details| details.get("stop_sequence"))},
                         "usage":self.wire_usage(anthropic_delta_usage(&usage))
                     }),
                 );
@@ -1396,26 +1406,6 @@ fn responses_usage(usage: &Usage) -> Value {
         },
         "output_tokens_details":{"reasoning_tokens":usage_value(&usage.reasoning_tokens)}
     })
-}
-
-fn chat_finish(reason: FinishReason) -> &'static str {
-    match reason {
-        FinishReason::ToolCalls => "tool_calls",
-        FinishReason::PauseTurn => "stop",
-        FinishReason::Length => "length",
-        FinishReason::ContentFilter | FinishReason::Refusal => "content_filter",
-        _ => "stop",
-    }
-}
-
-fn anthropic_finish(reason: FinishReason) -> &'static str {
-    match reason {
-        FinishReason::ToolCalls => "tool_use",
-        FinishReason::PauseTurn => "pause_turn",
-        FinishReason::Length => "max_tokens",
-        FinishReason::Refusal | FinishReason::ContentFilter => "refusal",
-        _ => "end_turn",
-    }
 }
 
 fn gemini_finish(reason: FinishReason) -> &'static str {

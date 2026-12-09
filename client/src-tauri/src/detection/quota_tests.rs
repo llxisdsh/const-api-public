@@ -9,18 +9,16 @@ fn grok_billing_percentages_keep_units_and_ignore_invalid_numbers() {
             &serde_json::json!({
                 "config": {"creditUsagePercent": percent}
             }),
-            "weekly",
+            GrokBillingKind::Credits,
             1000,
-            true,
         );
         append_grok_billing_window(
             &mut windows,
             &serde_json::json!({
                 "config": {"used": {"val": percent}, "monthlyLimit": {"val": 100}}
             }),
-            "monthly",
+            GrokBillingKind::SpendingCap,
             1000,
-            false,
         );
         assert_eq!(windows.len(), 2);
         assert!(
@@ -37,18 +35,16 @@ fn grok_billing_percentages_keep_units_and_ignore_invalid_numbers() {
         &serde_json::json!({
             "config": {"creditUsagePercent": "NaN"}
         }),
-        "weekly",
+        GrokBillingKind::Credits,
         1000,
-        true,
     );
     append_grok_billing_window(
         &mut windows,
         &serde_json::json!({
             "config": {"used": 10, "monthlyLimit": "inf"}
         }),
-        "monthly",
+        GrokBillingKind::SpendingCap,
         1000,
-        false,
     );
     assert!(windows.is_empty());
 }
@@ -76,8 +72,8 @@ fn grok_billing_reset_times_do_not_cross_weekly_and_monthly_windows() {
                 config
             };
             let mut windows = Vec::new();
-            append_grok_billing_window(&mut windows, &value, "weekly", 1000, true);
-            append_grok_billing_window(&mut windows, &value, "monthly", 1000, false);
+            append_grok_billing_window(&mut windows, &value, GrokBillingKind::Credits, 1000);
+            append_grok_billing_window(&mut windows, &value, GrokBillingKind::SpendingCap, 1000);
             assert_eq!(windows.len(), 2);
             assert_eq!(
                 windows[0].reset_at_unix,
@@ -93,6 +89,62 @@ fn grok_billing_reset_times_do_not_cross_weekly_and_monthly_windows() {
             assert!(!crate::supplier::quota_window_limits_supply(&windows[1]));
         }
     }
+}
+
+#[test]
+fn grok_credit_period_replaces_the_old_balance_and_keeps_the_spending_cap() {
+    let mut windows = vec![QuotaWindow {
+        source: "grok_billing".into(),
+        window: "weekly".into(),
+        remaining_ratio: 0.0,
+        used_percent: 100.0,
+        checked_at_unix: 10,
+        ..Default::default()
+    }];
+    let mut cap = Vec::new();
+    append_grok_billing_window(
+        &mut cap,
+        &serde_json::json!({"used": {}, "monthlyLimit": {"val": 100}}),
+        GrokBillingKind::SpendingCap,
+        20,
+    );
+    assert_eq!(cap[0].used_percent, 0.0);
+    crate::supplier::merge_official_quota_windows(&mut windows, &cap);
+    for (time, reported, expected) in [
+        (20, Some("USAGE_PERIOD_TYPE_MONTHLY"), "monthly"),
+        (21, Some("USAGE_PERIOD_TYPE_WEEKLY"), "weekly"),
+        (22, None, "primary"),
+        (23, Some("USAGE_PERIOD_TYPE_UNSPECIFIED"), "primary"),
+    ] {
+        let mut credits = Vec::new();
+        append_grok_billing_window(
+            &mut credits,
+            &serde_json::json!({"currentPeriod": {"type": reported}, "config": {"creditUsagePercent": 25}}),
+            GrokBillingKind::Credits,
+            time,
+        );
+        crate::supplier::merge_official_quota_windows(&mut windows, &credits);
+        assert_eq!(windows.len(), 2);
+        assert_eq!(
+            (&*windows[0].source, &*windows[0].window),
+            ("grok_credits", expected)
+        );
+        assert!(crate::supplier::quota_window_limits_supply(&windows[0]));
+        assert!(!crate::supplier::quota_window_limits_supply(&windows[1]));
+        assert_eq!(
+            crate::supplier::channel_quota_summary(&windows)
+                .unwrap()
+                .remaining_ratio,
+            0.75
+        );
+    }
+    let mut stale = windows[0].clone();
+    stale.source = "grok_billing".into();
+    stale.window = "weekly".into();
+    stale.checked_at_unix = 10;
+    crate::supplier::merge_official_quota_windows(&mut windows, &[stale]);
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0].window, "primary");
 }
 
 #[test]

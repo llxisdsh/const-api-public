@@ -218,6 +218,7 @@ pub(crate) fn supplier_register_payload(
         .as_object()
         .cloned()
         .unwrap_or_default();
+    payload.insert("gemini_v1".into(), true.into());
     if let Some(observation) = availability::health_observation(&channel_from_supplier(channel_id.clone(), config)) {
         payload.insert("health_observation".into(), serde_json::json!(observation));
     }

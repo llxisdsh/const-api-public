@@ -429,6 +429,7 @@ fn parse_quota(value: &Value, now: i64) -> Result<Vec<crate::model::QuotaWindow>
                 checked_at_unix: now,
                 model: None,
                 token_type: None,
+                ..Default::default()
             });
         }
     }

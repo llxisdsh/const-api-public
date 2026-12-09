@@ -1718,10 +1718,14 @@ pub(crate) struct AntigravitySubscriptionHealth {
     pub(crate) refreshed: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub(crate) struct QuotaWindow {
     pub(crate) source: String,
     pub(crate) window: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) account_access: Option<QuotaAccountAccess>,
     #[serde(default)]
     pub(crate) remaining_ratio: f64,
     #[serde(default)]
@@ -1734,6 +1738,15 @@ pub(crate) struct QuotaWindow {
     pub(crate) model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) token_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum QuotaAccountAccess {
+    Allowed,
+    Restricted,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone)]

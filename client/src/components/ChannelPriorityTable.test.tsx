@@ -5,9 +5,9 @@ import { applyLocalPriorities } from "../channelOrdering";
 import { ChannelPriorityTable } from "./ChannelPriorityTable";
 
 const initial = [
-  { id: "a", name: "Account A", local_priority: 1 },
-  { id: "b", name: "Account B", local_priority: 1 },
-  { id: "c", name: "Backup", local_priority: 3 },
+  { id: "a", name: "Account A", local_priority: 1, enabled: true },
+  { id: "b", name: "Account B", local_priority: 1, enabled: true },
+  { id: "c", name: "Backup", local_priority: 3, enabled: false },
 ];
 const onOpen = vi.fn();
 beforeEach(() => {
@@ -65,10 +65,12 @@ describe("inline channel priority drag", () => {
   test("pressing lifts immediately, but click jitter does not start dragging or save", () => {
     const save = vi.fn().mockResolvedValue(true);
     const { container } = render(<Harness save={save} />);
+    expect(handle("Backup").closest("[data-priority-channel]")).toHaveAttribute("data-channel-enabled", "false");
     begin("Backup", 250);
     expect(container.querySelector(".priority-drag-source")).not.toBeNull();
     expect(document.querySelector(".supplier-priority-drag-preview")).toHaveTextContent("Backup3");
     const overlay = document.querySelector<HTMLElement>(".supplier-priority-drag-preview")!;
+    expect(overlay.querySelector(".supplier-channel-row")).toHaveAttribute("data-channel-enabled", "false");
     expect(overlay.style.left).toBe("0px");
     expect(overlay.style.top).toBe("217px");
     move(252, 528);

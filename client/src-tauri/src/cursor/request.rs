@@ -98,7 +98,7 @@ pub(crate) fn prepare_with_models(
         !request
             .extensions
             .iter()
-            .any(|e| e.criticality == ExtensionCriticality::Critical),
+            .any(|e| e.criticality != ExtensionCriticality::Advisory),
         "capability_mismatch: Cursor cannot preserve a required provider extension"
     );
     if fast && !actual_fast {

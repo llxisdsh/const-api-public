@@ -115,10 +115,15 @@ describe("call log channel identity and selection", () => {
     const { rerender } = render(modal("local_supplier", [{ ...record, agy_reused_turns: 4 }]));
     expect(screen.getByText("agy session").parentElement).toHaveTextContent("Resumed with 4 prior messages");
     expect(screen.getAllByText(formatCacheRate(0)).length).toBeGreaterThan(0);
+    rerender(modal("local_supplier", [{ ...record, agy_reused_turns: 4, agy_session_mode: "live", agy_prepare_ms: 0, agy_first_text_ms: 170 }]));
+    expect(screen.getByText("agy session").parentElement).toHaveTextContent("Same process with 4 prior messages");
+    expect(screen.getByText("Time to submit the agy prompt").parentElement).toHaveTextContent("0ms");
+    expect(screen.getByText("Time to first agy answer text").parentElement).toHaveTextContent("170ms");
     rerender(modal("local_supplier", [{ ...record, agy_reused_turns: 0 }]));
     expect(screen.getByText("agy session").parentElement).toHaveTextContent("New");
     rerender(modal("local_supplier", [record]));
     expect(screen.queryByText("agy session")).toBeNull();
+    expect(screen.queryByText("Time to first agy answer text")).toBeNull();
   });
 
   test("channel logs use the current configured name and keep the recorded name for deleted channels", async () => {

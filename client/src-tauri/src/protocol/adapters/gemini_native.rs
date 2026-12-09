@@ -244,7 +244,7 @@ impl ProtocolAdapter for GeminiNativeAdapter {
         context: &AdapterContext,
     ) -> Result<Value, AdapterError> {
         ensure_encoding_plan(plan, ProtocolKind::GeminiNative)?;
-        if let Some(error) = &response.error {
+        if let Some(error) = super::buffered_response_error(ProtocolKind::GeminiNative, response)? {
             return Ok(json!({
                 "error": {
                     "code": error.details.as_ref().and_then(|details| details.get("http_code")).and_then(Value::as_u64).unwrap_or(500),
@@ -1176,7 +1176,7 @@ fn decode_request_extensions(
                 | "continuation_token"
                 | "store"
         ) {
-            ExtensionCriticality::Critical
+            ExtensionCriticality::Required
         } else {
             ExtensionCriticality::Advisory
         };
@@ -1390,7 +1390,7 @@ fn provider_extension(
         namespace: "gemini_native".to_string(),
         name: name.to_string(),
         value,
-        affinity: if criticality == ExtensionCriticality::Critical && name != "store" {
+        affinity: if criticality == ExtensionCriticality::Required && name != "store" {
             exact_issuer_affinity(context, model)
         } else {
             protocol_affinity(ProtocolKind::GeminiNative)
@@ -1566,8 +1566,8 @@ fn decode_response_extensions(
             value.clone(),
             context,
             model,
-            if name == "continuationToken" {
-                ExtensionCriticality::Critical
+            if matches!(name.as_str(), "continuationToken" | "continuation_token") {
+                ExtensionCriticality::Required
             } else {
                 ExtensionCriticality::Advisory
             },

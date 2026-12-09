@@ -109,7 +109,7 @@ mod tests {
         config.account_device_api_key = "test-copied-device-key".into();
         let client = reqwest::Client::new();
         let transport = Arc::new(crate::platform_transport::PlatformHttpTransport::new(
-            client.clone(), Arc::new(Mutex::new(Default::default())),
+            Arc::new(Mutex::new(Default::default())),
         ));
         transport.start_probe(endpoint.clone());
         assert!(transport.refresh_health_if_due(&endpoint, std::time::Duration::ZERO).await.is_err());

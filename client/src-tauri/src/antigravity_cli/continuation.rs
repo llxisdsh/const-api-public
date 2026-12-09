@@ -1,11 +1,18 @@
 //! Park only finished, caller-scoped ACP sessions. A private workspace has one
 //! owner at a time; a miss, a branch or a concurrent checkout can start cold.
-use super::{Home, prompt::Prompt};
+mod pool;
+use super::{
+    Home, Session,
+    prompt::Prompt,
+    tools::{ToolBridge, ToolCatalog},
+};
+pub(crate) use pool::clear_idle_workspaces;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::VecDeque, io, sync::Mutex, time::Duration};
+use std::io;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
 type Hash = [u8; 32];
 
@@ -13,6 +20,66 @@ pub(crate) struct Snapshot {
     pub(super) home: Home,
     pub(super) session_id: String,
     pub(super) credential: Hash,
+}
+
+pub(crate) struct Running {
+    pub(crate) session: Session,
+    pub(crate) bridge: Option<ToolBridge>,
+}
+
+pub(crate) enum Saved {
+    Running(Box<Running>),
+    Disk(Snapshot),
+}
+
+pub(crate) enum StartError {
+    Tools(anyhow::Error),
+    Session(anyhow::Error),
+}
+
+impl Running {
+    pub(crate) async fn open(
+        channel: &crate::model::ChannelConfig,
+        tools: ToolCatalog,
+        requires_tool: bool,
+        saved: Option<Saved>,
+    ) -> Result<Self, StartError> {
+        // Fallback is safe here because this turn has not submitted a prompt.
+        // Opening a disk snapshot checks its owner again against the channel.
+        let snapshot = match saved {
+            Some(Saved::Running(mut live)) => {
+                if live.session.reactivate(channel).await.unwrap_or(false) {
+                    return Ok(*live);
+                }
+                live.session.close_after_turn(true).await
+            }
+            Some(Saved::Disk(snapshot)) => Some(snapshot),
+            None => None,
+        };
+        let bridge = if tools.advertised().is_empty() {
+            None
+        } else {
+            Some(ToolBridge::listen(tools).await.map_err(StartError::Tools)?)
+        };
+        let session = Session::open_or_resume(channel, bridge.as_ref(), requires_tool, snapshot)
+            .await
+            .map_err(StartError::Session)?;
+        Ok(Self { session, bridge })
+    }
+
+    pub(crate) async fn finish_turn(mut self, keep: bool) -> Option<Saved> {
+        if keep
+            && self.session.resumable
+            && self.session.can_list_sessions
+            && self.session.park_token().await.is_ok()
+        {
+            if let Some(bridge) = &mut self.bridge {
+                bridge.end_turn();
+            }
+            return Some(Saved::Running(Box::new(self)));
+        }
+        self.session.close_after_turn(keep).await.map(Saved::Disk)
+    }
 }
 
 struct HashWriter(Sha256);
@@ -93,22 +160,11 @@ pub(crate) struct Continuation {
 }
 
 struct Idle {
+    since: Instant,
     previous: Continuation,
     reply: AssistantReply,
-    claim: oneshot::Sender<oneshot::Sender<Snapshot>>,
-}
-static IDLE: Mutex<VecDeque<Idle>> = Mutex::new(VecDeque::new());
-const MAX_IDLE: usize = 16;
-const IDLE_TTL: Duration = Duration::from_secs(10 * 60);
-
-pub(crate) async fn clear_idle_workspaces() {
-    let parked = std::mem::take(&mut *IDLE.lock().expect("agy continuation lock"));
-    for idle in parked {
-        let (owner, snapshot) = oneshot::channel();
-        if idle.claim.send(owner).is_ok() {
-            drop(snapshot.await);
-        }
-    }
+    claim: oneshot::Sender<oneshot::Sender<Saved>>,
+    cool: Option<oneshot::Sender<()>>,
 }
 
 impl Continuation {
@@ -150,7 +206,7 @@ impl Continuation {
         })
     }
 
-    pub(crate) async fn checkout(&self, contents: &[Value]) -> Option<(Snapshot, usize)> {
+    pub(crate) async fn checkout(&self, contents: &[Value]) -> Option<(Saved, usize)> {
         let n = contents.iter().rposition(|turn| turn["role"] == "model")?;
         if !contents
             .get(n + 1)
@@ -163,51 +219,61 @@ impl Continuation {
             return None;
         }
         let prefix = fingerprint(&contents[..n]);
-        let idle = {
-            let mut entries = IDLE.lock().expect("agy continuation lock");
-            let mut matches = entries.iter().enumerate().filter(|(_, idle)| {
-                idle.previous.scope == self.scope
-                    && idle.previous.turns == n
-                    && idle.previous.history == prefix
-                    && idle.reply.matches(&reply, self.anthropic)
-                    && !idle.claim.is_closed()
-            });
-            let (position, _) = matches.next()?;
-            // Two independently completed copies of the same public transcript
-            // can carry different private CLI state. Neither owns this branch.
-            if matches.next().is_some() {
-                return None;
-            }
-            entries.remove(position)?
-        };
+        let idle = pool::take_unique(|idle| {
+            idle.previous.scope == self.scope
+                && idle.previous.turns == n
+                && idle.previous.history == prefix
+                && idle.reply.matches(&reply, self.anthropic)
+        })?;
         let (owner, snapshot) = oneshot::channel();
         idle.claim.send(owner).ok()?;
+        let saved = snapshot.await.ok()?;
+        // A closed cooling signal means permanent eviction. Keep the pool's
+        // sender until the old owner has handed off this exact checkout.
+        drop(idle.cool);
         // CONST assigns the API tool-call ID. Echo the call with that ID before
         // its real result so agy can correlate the two after cancellation.
-        Some((
-            snapshot.await.ok()?,
-            if reply.tool.is_some() { n } else { n + 1 },
-        ))
+        Some((saved, if reply.tool.is_some() { n } else { n + 1 }))
     }
 
-    pub(crate) fn park(self, reply: AssistantReply, snapshot: Snapshot) {
-        let (claim, request) = oneshot::channel::<oneshot::Sender<Snapshot>>();
-        // The task owns the TempDir. Timeout, eviction and runtime shutdown
-        // drop it even if the caller never makes another request.
+    pub(crate) fn park(self, reply: AssistantReply, saved: Saved) {
+        let (claim, mut request) = oneshot::channel::<oneshot::Sender<Saved>>();
+        let (cool, cooled) = oneshot::channel();
+        let warm = matches!(saved, Saved::Running(_));
         tokio::spawn(async move {
-            if let Ok(Ok(owner)) = tokio::time::timeout(IDLE_TTL, request).await {
-                let _ = owner.send(snapshot);
+            let disk = match saved {
+                Saved::Disk(snapshot) => snapshot,
+                Saved::Running(mut live) => {
+                    let restore = tokio::select! {
+                        biased;
+                        restore = live.session.monitor_idle() => restore,
+                        // Honor a pending eviction even if checkout raced the park task.
+                        downgrade = cooled => downgrade.is_ok(),
+                        owner = &mut request => {
+                            if let Ok(owner) = owner {
+                                let _ = owner.send(Saved::Running(live));
+                            } else {
+                                live.session.close_after_turn(false).await;
+                            }
+                            return;
+                        }
+                    };
+                    let Some(snapshot) = live.session.close_after_turn(restore).await else {
+                        return;
+                    };
+                    snapshot
+                }
+            };
+            if let Ok(owner) = request.await {
+                let _ = owner.send(Saved::Disk(disk));
             }
         });
-        let mut entries = IDLE.lock().expect("agy continuation lock");
-        entries.retain(|entry| !entry.claim.is_closed());
-        if entries.len() == MAX_IDLE {
-            entries.pop_front();
-        }
-        entries.push_back(Idle {
+        pool::insert(Idle {
+            since: Instant::now(),
             previous: self,
             reply,
             claim,
+            cool: warm.then_some(cool),
         });
     }
 }
@@ -235,11 +301,11 @@ mod tests {
             assert!(reply.observe(turns[1]["parts"].as_array().unwrap()));
             key().park(
                 reply,
-                Snapshot {
+                Saved::Disk(Snapshot {
                     home: Home::new().unwrap(),
                     session_id: "fixture".into(),
                     credential: [0; 32],
-                },
+                }),
             );
         };
         crate::tool_config::with_temp_home_async(|_| async {

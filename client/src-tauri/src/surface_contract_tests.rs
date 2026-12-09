@@ -528,6 +528,10 @@ fn surface_manifest_metadata_matches_machine_contract() {
             .unwrap_or_else(|| panic!("manifest omitted surface {}", surface.id));
         assert_eq!(actual["mount"], surface.mount);
         assert_eq!(
+            actual["api_versions"],
+            serde_json::json!(surface.api_versions)
+        );
+        assert_eq!(
             actual["protocols"],
             serde_json::to_value(surface.protocols).unwrap()
         );

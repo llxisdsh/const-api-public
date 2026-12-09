@@ -1312,7 +1312,13 @@ fn responses_terminal_event_and_json_agree_on_truncation_and_refusal() {
             "max_tokens",
             Some("max_output_tokens"),
         ),
+        (
+            ProtocolKind::AnthropicMessages,
+            "model_context_window_exceeded",
+            Some("max_output_tokens"),
+        ),
         (ProtocolKind::AnthropicMessages, "refusal", None),
+        (ProtocolKind::AnthropicMessages, "stop_sequence", None),
         (
             ProtocolKind::GeminiNative,
             "MAX_TOKENS",
@@ -1331,12 +1337,14 @@ fn responses_terminal_event_and_json_agree_on_truncation_and_refusal() {
             ),
             ProtocolKind::AnthropicMessages => (
                 json!({"id":"msg-1","model":"model","role":"assistant",
-                    "content":[{"type":"text","text":"partial"}],"stop_reason":stop}),
+                    "content":[{"type":"text","text":"partial"}],"stop_reason":stop,
+                    "stop_sequence":(stop == "stop_sequence").then_some("<end>")}),
                 [
                     ("message_start", json!({"type":"message_start","message":{"id":"msg-1","model":"model"}})),
                     ("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"partial"}})),
                     ("content_block_stop", json!({"type":"content_block_stop","index":0})),
-                    ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":stop}})),
+                    ("message_delta", json!({"type":"message_delta","delta":{"stop_reason":stop,
+                        "stop_sequence":(stop == "stop_sequence").then_some("<end>")}})),
                     ("message_stop", json!({"type":"message_stop"})),
                 ].into_iter().map(|(event, data)| format!("event: {event}\ndata: {data}\n\n")).collect::<String>(),
             ),
@@ -1350,6 +1358,61 @@ fn responses_terminal_event_and_json_agree_on_truncation_and_refusal() {
             }
             ProtocolKind::OpenAiResponses => unreachable!(),
         };
+        if stop == "model_context_window_exceeded" {
+            for (target, field, expected) in [
+                (
+                    ProtocolKind::OpenAiChat,
+                    "/choices/0/finish_reason",
+                    "length",
+                ),
+                (
+                    ProtocolKind::GeminiNative,
+                    "/candidates/0/finishReason",
+                    "MAX_TOKENS",
+                ),
+            ] {
+                let converted = crate::protocol::convert_response_non_stream(
+                    source, target, &body, &context, &context,
+                )
+                .unwrap();
+                assert_eq!(
+                    converted
+                        .body
+                        .pointer(field)
+                        .and_then(serde_json::Value::as_str),
+                    Some(expected)
+                );
+                let mut converter = stream_converter(source, target, "model");
+                let mut wire = converter.push(raw.as_bytes()).to_vec();
+                wire.extend(converter.finish());
+                assert!(decode_sse_frames(&wire).unwrap().iter().any(|(_, data)| {
+                    serde_json::from_str::<serde_json::Value>(data)
+                        .ok()
+                        .is_some_and(|v| {
+                            v.pointer(field).and_then(serde_json::Value::as_str) == Some(expected)
+                        })
+                }));
+            }
+        }
+        if source == ProtocolKind::AnthropicMessages {
+            let events = parse_chunks(source, raw.as_bytes(), &[]);
+            let buffered = crate::protocol::decode_response(source, &body, &context).unwrap();
+            let from_stream = final_response(&events);
+            assert_eq!(from_stream.finish, buffered.finish);
+            let mut renderer = StreamRenderer::new(source, "model");
+            let mut wire = Vec::new();
+            for item in &events {
+                wire.extend(renderer.push(item).unwrap());
+            }
+            let frames = decode_sse_frames(&wire).unwrap();
+            let delta = frames
+                .iter()
+                .find(|(name, _)| name.as_deref() == Some("message_delta"))
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_str(&delta.1).unwrap();
+            assert_eq!(value["delta"]["stop_reason"], stop);
+            assert_eq!(value["delta"]["stop_sequence"], body["stop_sequence"]);
+        }
         let converted = crate::protocol::convert_response_non_stream(
             source,
             ProtocolKind::OpenAiResponses,
@@ -1413,6 +1476,11 @@ fn responses_refusal_and_incomplete_reasons_survive_json_and_sse() {
         ),
         (
             Some("steered"),
+            FinishReason::Cancelled,
+            ResponseStatus::Cancelled,
+        ),
+        (
+            Some("max_messages"),
             FinishReason::Length,
             ResponseStatus::Incomplete,
         ),
@@ -1467,6 +1535,153 @@ fn responses_refusal_and_incomplete_reasons_survive_json_and_sse() {
             terminal["response"]["incomplete_details"]["reason"].as_str(),
             detail
         );
+    }
+}
+
+#[test]
+fn chat_refusal_content_and_finish_reason_agree_in_both_directions() {
+    let chat = ProtocolKind::OpenAiChat;
+    let responses = ProtocolKind::OpenAiResponses;
+    let context = AdapterContext::legacy_bridge("model");
+    for (stop, expected) in [
+        ("stop", FinishReason::Refusal),
+        ("length", FinishReason::Length),
+        ("content_filter", FinishReason::ContentFilter),
+    ] {
+        let message = json!({"role":"assistant","refusal":"Declined."});
+        let body = json!({"model":"model","choices":[{"message":message,"finish_reason":stop}]});
+        let raw = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices":[{"delta":message,"finish_reason":stop}]})
+        );
+        let events = parse_chunks(chat, raw.as_bytes(), &every_boundary(raw.len()));
+        assert_eq!(final_response(&events).finish.reason, expected);
+        assert_eq!(
+            crate::protocol::decode_response(chat, &body, &context)
+                .unwrap()
+                .finish
+                .reason,
+            expected
+        );
+
+        let to_responses = crate::protocol::convert_response_non_stream(
+            chat, responses, &body, &context, &context,
+        )
+        .unwrap();
+        let back = crate::protocol::convert_response_non_stream(
+            responses,
+            chat,
+            &to_responses.body,
+            &context,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(back.body["choices"][0]["message"]["refusal"], "Declined.");
+        assert_eq!(back.body["choices"][0]["finish_reason"], stop);
+        let event = format!("response.{}", to_responses.body["status"].as_str().unwrap());
+        let raw = format!(
+            "event: {event}\ndata: {}\n\n",
+            json!({"type":event,"response":to_responses.body})
+        );
+        let mut converter = stream_converter(responses, chat, "model");
+        let mut wire = converter.push(raw.as_bytes()).to_vec();
+        wire.extend(converter.finish());
+        let frames = decode_sse_frames(&wire).unwrap();
+        let chunks: Vec<serde_json::Value> = frames
+            .iter()
+            .filter(|(_, data)| data != "[DONE]")
+            .map(|(_, data)| serde_json::from_str(data).unwrap())
+            .collect();
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk["choices"][0]["delta"]["refusal"] == "Declined.")
+        );
+        assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], stop);
+    }
+}
+
+#[test]
+fn interrupted_responses_do_not_complete_a_partial_tool_on_foreign_protocols() {
+    let source = ProtocolKind::OpenAiResponses;
+    let context = AdapterContext::legacy_bridge("model");
+    let partial = json!({"type":"function_call","id":"fc-1","call_id":"call-1",
+        "name":"partial_lookup","arguments":"{","status":"incomplete"});
+    let complete = json!({"type":"function_call","id":"fc-2","call_id":"call-2",
+        "name":"valid_lookup","arguments":"{}","status":"completed"});
+    let prefix = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_item.added","output_index":0,"item":partial}),
+        json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{"})
+    );
+    for (status, reason) in [
+        ("incomplete", Some("max_output_tokens")),
+        ("incomplete", Some("steered")),
+        ("cancelled", None),
+    ] {
+        let event = format!("response.{status}");
+        let truncated = reason == Some("max_output_tokens");
+        let body = json!({"id":"resp-partial","model":"model","status":status,
+            "incomplete_details":reason.map(|r| json!({"reason":r})),
+            "output": if truncated { json!([partial,complete]) } else { json!([partial]) }});
+        let terminal = format!(
+            "event: {event}\ndata: {}\n\n",
+            json!({"type":event,"response":body})
+        );
+        for target in [
+            ProtocolKind::OpenAiChat,
+            ProtocolKind::AnthropicMessages,
+            ProtocolKind::GeminiNative,
+        ] {
+            let buffered = crate::protocol::convert_response_non_stream(
+                source, target, &body, &context, &context,
+            );
+            if truncated {
+                let json = buffered.unwrap().body.to_string();
+                assert!(
+                    json.contains("valid_lookup") && !json.contains("partial_lookup"),
+                    "{target}: {json}"
+                );
+            } else {
+                assert_eq!(buffered.unwrap_err().code(), "response_interrupted");
+            }
+            for before in ["", &prefix] {
+                let mut converter = stream_converter(source, target, "model");
+                let mut wire = converter.push(before.as_bytes()).to_vec();
+                wire.extend(converter.push(terminal.as_bytes()));
+                wire.extend(converter.finish());
+                assert!(converter.failure().is_none());
+                let text = String::from_utf8(wire).unwrap();
+                if before.is_empty() || target == ProtocolKind::GeminiNative {
+                    assert!(!text.contains("partial_lookup"), "{target}: {text}");
+                }
+                if truncated {
+                    assert!(text.contains("valid_lookup"), "{target}: {text}");
+                } else {
+                    let frames = decode_sse_frames(text.as_bytes()).unwrap();
+                    let last: serde_json::Value =
+                        serde_json::from_str(&frames.last().unwrap().1).unwrap();
+                    assert_eq!(
+                        last["error"]["message"],
+                        "Upstream generation was interrupted before completion"
+                    );
+                    assert!(!text.contains("content_block_stop"), "{text}");
+                    if target == ProtocolKind::GeminiNative {
+                        assert_eq!(last["error"]["status"], "CANCELLED");
+                        assert_eq!(last["error"]["code"], 499);
+                    } else {
+                        assert_eq!(last["error"]["type"], "response_interrupted");
+                    }
+                }
+            }
+        }
+        let mut renderer = StreamRenderer::new(source, "model");
+        let mut wire = Vec::new();
+        for item in parse_chunks(source, terminal.as_bytes(), &[]) {
+            wire.extend(renderer.push(&item).unwrap());
+        }
+        let frames = decode_sse_frames(&wire).unwrap();
+        assert_eq!(frames.last().unwrap().0.as_deref(), Some(event.as_str()));
     }
 }
 

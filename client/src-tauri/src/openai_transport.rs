@@ -65,6 +65,7 @@ impl AccountTransport {
             let builder = Client::builder()
                 .tls_backend_preconfigured(http_tls.clone())
                 .cookie_provider(cookies.clone())
+                .pool_idle_timeout(crate::http_client::MODEL_HTTP_POOL_IDLE_TIMEOUT)
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(crate::MODEL_REQUEST_TIMEOUT)
                 .retry(reqwest::retry::never())

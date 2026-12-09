@@ -138,22 +138,28 @@ impl Session {
         }
         if config_values.contains_key(&target) {
             self.set_option("model", &target).await?;
-        } else if self
-            .info
-            .pointer("/models/currentModelId")
-            .and_then(Value::as_str)
-            != Some(&target)
+        } else if select(&self.info, "model")
+            .and_then(|option| option["currentValue"].as_str())
+            .or_else(|| {
+                self.info
+                    .pointer("/models/currentModelId")
+                    .and_then(Value::as_str)
+            })
+            != Some(target.as_str())
         {
+            // Legacy peers can publish the selected model's menu before an
+            // empty RPC reply. Forget the old menu before sending the request.
+            self.info["configOptions"] = Value::Null;
             let result = self
                 .call(
                     "session/set_model",
                     json!({"sessionId":self.id,"modelId":target}),
                 )
                 .await?;
-            // Legacy set_model may return no menu. Never reuse the previous
-            // model's thought levels for a newly selected model.
-            self.info["configOptions"] =
-                result.get("configOptions").cloned().unwrap_or(Value::Null);
+            if let Some(options) = result.get("configOptions") {
+                self.info["configOptions"] = options.clone();
+            }
+            self.info["models"]["currentModelId"] = target.clone().into();
         }
         if level == Some("disabled") {
             if let Some((wire_value, exact)) = disabled_thought_choice(&self.info) {

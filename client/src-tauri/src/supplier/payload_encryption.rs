@@ -746,9 +746,14 @@ mod payload_encryption_tests {
 
     #[test]
     fn supplier_payload_encryption_handshake_frames_and_tamper_detection() {
-        let identity = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+        // The server signs supplier handshakes with ECDSA P-256 and SHA-256.
+        let identity_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("P-256 identity key");
+        let identity = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .expect("identity certificate parameters")
+            .self_signed(&identity_key)
             .expect("self-signed identity");
-        let identity_der = identity.cert.der().as_ref();
+        let identity_der = identity.der().as_ref();
         let identity_pin: [u8; 32] = Sha256::digest(identity_der).into();
         let codec = SupplierTransportCodec::new(Some(identity_pin));
 
@@ -793,10 +798,7 @@ mod payload_encryption_tests {
             &server_nonce,
             handshake_id,
         );
-        let signature = identity
-            .signing_key
-            .sign(&transcript)
-            .expect("sign handshake");
+        let signature = identity_key.sign(&transcript).expect("sign handshake");
         let peer_public =
             ring::agreement::UnparsedPublicKey::new(&ring::agreement::X25519, client_public);
         let (client_to_server, server_to_client) =

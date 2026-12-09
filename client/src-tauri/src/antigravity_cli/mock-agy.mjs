@@ -80,7 +80,23 @@ if (args[0] === "--version") {
       assert.equal(params.clientInfo.name,"const-api");
       assert.equal(params.clientCapabilities.terminal,false);
       reply({protocolVersion:1,agentInfo:{name:"agy",version:"1.5.19"},
-        agentCapabilities:{promptCapabilities:{image:true},mcpCapabilities:{http:true},sessionCapabilities:{resume:{}}}});
+        agentCapabilities:{promptCapabilities:{image:true},mcpCapabilities:{http:true},sessionCapabilities:{resume:{},
+          ...(fs.existsSync(process.env.CONST_AGY_FIXTURE_TRACE + ".no-list") ? {} : {list:{}})}}});
+    } else if (method === "session/list") {
+      assert.equal(path.resolve(params.cwd),process.cwd());
+      const behaviorFile = process.env.CONST_AGY_FIXTURE_TRACE + ".list-behavior";
+      if (fs.existsSync(behaviorFile)) {
+        const behavior = fs.readFileSync(behaviorFile, "utf8");
+        fs.unlinkSync(behaviorFile);
+        if (behavior === "hang") {
+          process.stdin.once("end", () => trace("hung-graceful-close"));
+          await new Promise(() => setInterval(() => {}, 1000));
+        }
+        if (behavior === "wrong-id") write({id:id + 100, result:{sessions:[{sessionId}]}});
+        else reply({sessions:[], ...(behavior === "paged" ? {nextCursor:"next-page"} : {})});
+        continue;
+      }
+      reply({sessions:fs.existsSync(state) ? [{sessionId,cwd:process.cwd()}] : []});
     } else if (method === "session/new" || method === "session/resume") {
       resumed = method === "session/resume";
       if (resumed) {
@@ -118,6 +134,10 @@ if (args[0] === "--version") {
       assert.equal(params.modelId,"fixture-legacy");
       selected=params.modelId;
       depth="auto";
+      if (fs.existsSync(process.env.CONST_AGY_FIXTURE_TRACE + ".legacy-menu")) {
+        write({method:"session/update",params:{sessionId,update:{
+          sessionUpdate:"config_option_update",configOptions:options(selected)}}});
+      }
       reply({});
     } else if (method === "session/set_config_option") {
       if (params.configId === "model") {
@@ -125,12 +145,13 @@ if (args[0] === "--version") {
         depth = selected === "gemini-4-hydrogen" ? "high" : "low";
       } else {
         assert.equal(params.configId,"depth");
-        assert.notEqual(selected,"fixture-legacy");
+        assert(selected !== "fixture-legacy" || fs.existsSync(process.env.CONST_AGY_FIXTURE_TRACE + ".legacy-menu"));
         assert(depths(selected).includes(params.value));
         depth = params.value;
       }
       reply({configOptions:options(selected)});
     } else if (method === "session/prompt") {
+      assert(fs.existsSync(credential), "an active turn must have its own CLI credential");
       promptId = id;
       const nextError = process.env.CONST_AGY_FIXTURE_TRACE + ".next-error";
       if (fs.existsSync(nextError)) {
@@ -270,7 +291,16 @@ if (args[0] === "--version") {
           update("agent_message_chunk","hello");
           update("agent_message_chunk"," world");
         }
+        if (text.includes("fixture-active-menu")) {
+          selected = "fixture-default";
+          write({method:"session/update", params:{sessionId,
+            update:{sessionUpdate:"config_option_update",configOptions:options(selected)}}});
+        }
         reply({stopReason,usage:{inputTokens:20,cachedReadTokens:3,outputTokens:6,thoughtTokens:2,totalTokens:29}});
+        if (text.includes("fixture-late-message")) update("agent_message_chunk","late text from the previous turn");
+        if (text.includes("fixture-late-malformed")) process.stdout.write("invalid ACP\n");
+        if (text.includes("fixture-forget-session")) break;
+        resumed = true;
       }
     } else if (id === 900 && permission === "builtin") {
       assert.equal(result.outcome.outcome,"cancelled");
@@ -281,13 +311,27 @@ if (args[0] === "--version") {
       void mcp("tools/call", clientCall).catch(() => {});
     } else if (method === "session/cancel") {
       if (promptId) {
-        write({id:promptId,result:{stopReason:"cancelled",...(seeding ?
+        const unconfirmed = fs.existsSync(process.env.CONST_AGY_FIXTURE_TRACE + ".unconfirmed-cancel");
+        write({id:promptId,result:{stopReason:unconfirmed ? "end_turn" : "cancelled",...(seeding ?
           {usage:{inputTokens:1,cachedReadTokens:1,outputTokens:0,totalTokens:2}} : {})}});
         promptId = undefined;
-        if (!seeding) break;
+        if (!seeding) {
+          resumed = true;
+          permission = "";
+          clientCall = undefined;
+        }
         seeding = false;
       }
     }
+  }
+  const barrier = process.env.CONST_AGY_FIXTURE_TRACE + ".shutdown-barrier";
+  if (fs.existsSync(barrier)) {
+    const target = Number(fs.readFileSync(barrier, "utf8"));
+    trace("closing");
+    while (fs.readFileSync(process.env.CONST_AGY_FIXTURE_TRACE, "utf8").split(/\r?\n/).filter(m => m === "closing").length < target) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    trace("graceful-exit");
   }
 }
 process.exit(0);

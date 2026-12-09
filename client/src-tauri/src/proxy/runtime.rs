@@ -207,8 +207,8 @@ impl ProxyShared {
             StdMutex<crate::platform_transport::PlatformTransportSnapshot>,
         >,
     ) -> Self {
-        let platform_transport = Arc::new(crate::platform_transport::PlatformHttpTransport::new(
-            client.clone(),
+        let platform_transport = Arc::new(crate::platform_transport::PlatformHttpTransport::with_tcp_client(
+            client.clone().into(),
             platform_transport_state,
         ));
         Self::with_platform_api_key_and_transport(
@@ -3761,13 +3761,11 @@ fn local_model_for_route(
     route: &crate::surface::ApiRoute,
     models: &[serde_json::Value],
 ) -> Option<serde_json::Value> {
-    let prefix = match route.surface {
-        crate::surface::ApiSurface::Gemini => "/v1beta/models/",
-        _ => "/v1/models/",
-    };
     // The local HTTP path is still escaped; decode the model parameter once,
     // preserving literal plus signs and percent escapes in the model ID.
-    let requested = urlencoding::decode(route.relative_path.strip_prefix(prefix)?).ok()?;
+    let model = route.relative_path.strip_prefix("/v1/models/")
+        .or_else(|| route.relative_path.strip_prefix("/v1beta/models/"))?;
+    let requested = urlencoding::decode(model).ok()?;
     let requested = public_model_name(&requested);
     if requested.is_empty() {
         return None;
@@ -5193,15 +5191,14 @@ async fn forward_local_channel_once_with_query_presence(
         crate::channel_executor::channel_execution_backend(channel, &route)?
     {
         let supplier = supplier_from_channel(channel);
-        let original_body_text = String::from_utf8_lossy(&body).to_string();
-        let routed_body_text = crate::supplier::rewrite_retained_subscription_body_model(
+        let original_body_text = String::from_utf8_lossy(&body);
+        let routed = crate::supplier::rewrite_retained_subscription_model(
             provider, path, &original_body_text, selected_upstream_model,
         );
-        let body_text = routed_body_text.as_deref().unwrap_or(&original_body_text);
-        let routed_path =
-            selected_upstream_model.map(|model| rewrite_local_request_model_path(path, model));
-        let request_path = routed_path.as_deref().unwrap_or(path);
-        let stream_requested = serde_json::from_str::<serde_json::Value>(&body_text)
+        let (request_path, body_text) = routed.as_ref()
+            .map(|(path, body)| (path.as_str(), body.as_str()))
+            .unwrap_or((path, &original_body_text));
+        let stream_requested = serde_json::from_str::<serde_json::Value>(body_text)
             .ok()
             .and_then(|json| json.get("stream").and_then(|v| v.as_bool()))
             .unwrap_or_else(|| request_path.contains(":streamGenerateContent"));
@@ -5394,10 +5391,6 @@ async fn forward_local_channel_once_with_query_presence(
 include!("local_openai_images.rs");
 include!("local_openai_realtime.rs");
 
-fn rewrite_local_request_model_path(path: &str, upstream_model: &str) -> String {
-    crate::supplier::supplier_upstream_path(path, upstream_model)
-}
-
 include!("local_subscription_stream.rs");
 
 pub(crate) fn channel_upstream_model_for_request(
@@ -5449,7 +5442,7 @@ pub(crate) fn protocol_from_path(path: &str) -> String {
         "openai_responses".to_string()
     } else if path.starts_with("/v1/messages") || path == "/messages" {
         "anthropic_messages".to_string()
-    } else if path.starts_with("/v1beta/models/") {
+    } else if path.starts_with("/v1beta/models/") || crate::supplier::gemini_model_from_path(path).is_some() {
         "gemini_native".to_string()
     } else if path.starts_with("/v1/chat/completions") {
         "openai_chat".to_string()

@@ -31,12 +31,12 @@ async fn forward_antigravity_acp(
     outbound: Option<(&SupplierOutbound, &str)>,
 ) -> Result<Option<serde_json::Map<String, serde_json::Value>>> {
     use crate::antigravity_cli::{
-        Frame, RpcError, Session,
-        continuation::{AssistantReply, Continuation},
+        Frame, RpcError, SessionMode,
+        continuation::{AssistantReply, Continuation, Running, StartError},
         history::{Submission, TurnUsage},
         message_text::{MessageText, TerminalNotice},
         prompt::Prompt,
-        tools::{ToolBridge, ToolCatalog, next_call},
+        tools::{ToolCatalog, next_call},
     };
     use crate::surface::resolve_api_route;
     use serde_json::{Value, json};
@@ -47,7 +47,7 @@ async fn forward_antigravity_acp(
     let path_only = path.split_once('?').map_or(path, |(base, _)| base);
     let mounted: std::borrow::Cow<'_, str> = match path_only {
         "/messages" | "/v1/messages" => "/anthropic/v1/messages".into(),
-        gemini if gemini.starts_with("/v1beta/models/") => format!("/gemini{gemini}").into(),
+        gemini if gemini.starts_with("/v1beta/models/") || gemini.starts_with("/v1/models/") => format!("/gemini{gemini}").into(),
         public => public.into(),
     };
     if !resolve_api_route("POST", &mounted, false)
@@ -128,24 +128,17 @@ async fn forward_antigravity_acp(
         Some(key) => key.checkout(contents).await,
         None => None,
     };
-    let (snapshot, skip_turns) = previous.map_or((None, 0), |(saved, n)| (Some(saved), n));
-    let mut bridge = if tools.advertised().is_empty() {
-        None
-    } else {
-        match ToolBridge::listen(tools).await {
-            Ok(bridge) => Some(bridge),
-            Err(error) => {
-                let message = crate::native_i18n::text(
-                    "无法建立 agy 工具连接。请确认 CONST API 可以监听本机回环地址后重试。",
-                    "Could not open the agy tool connection. Check that CONST API can listen on the loopback interface, then retry.",
-                );
-                return Ok(Some(agy_local_failure(502, "agy_tools_unavailable", &format!("{message} ({error})"), false)));
-            }
+    let (saved, skip_turns) = previous.map_or((None, 0), |(saved, n)| (Some(saved), n));
+    let Running { mut session, mut bridge } = match Running::open(&channel, tools, prompt.requires_tool, saved).await {
+        Ok(agent) => agent,
+        Err(StartError::Tools(error)) => {
+            let message = crate::native_i18n::text(
+                "无法建立 agy 工具连接。请确认 CONST API 可以监听本机回环地址后重试。",
+                "Could not open the agy tool connection. Check that CONST API can listen on the loopback interface, then retry.",
+            );
+            return Ok(Some(agy_local_failure(502, "agy_tools_unavailable", &format!("{message} ({error})"), false)));
         }
-    };
-    let mut session = match Session::open_or_resume(&channel, bridge.as_ref(), prompt.requires_tool, snapshot).await {
-        Ok(session) => session,
-        Err(error) => {
+        Err(StartError::Session(error)) => {
             let message = error.to_string();
             let payload = match error.downcast_ref::<RpcError>() {
                 Some(rpc) => subscription_wire_error_response(rpc.status, "agy_session_unavailable", &message),
@@ -154,7 +147,8 @@ async fn forward_antigravity_acp(
             return Ok(Some(payload));
         }
     };
-    let reused_turns = if session.resumed { skip_turns } else { 0 };
+    let session_mode = session.mode;
+    let reused_turns = if session_mode == SessionMode::New { 0 } else { skip_turns };
     if reused_turns > 0 {
         prompt.blocks.drain(..prompt.turn_offsets[reused_turns]);
     }
@@ -228,6 +222,10 @@ async fn forward_antigravity_acp(
     let mut usage = TurnUsage::default();
     let mut confirmed_end = false;
     let mut reply = AssistantReply::default();
+    let mut reusable_reply = true;
+    let mut prepare_ms = None;
+    let mut first_text_ms = None;
+    let mut first_output_ms = None;
     let mut stop = None;
     let turn = async {
         let downstream_closed = || async {
@@ -236,6 +234,9 @@ async fn forward_antigravity_acp(
                 None => std::future::pending().await,
             }
         };
+        if let Some(bridge) = &mut bridge {
+            bridge.start_turn();
+        }
         tokio::select! {
             biased;
             _ = downstream_closed() => anyhow::bail!("Antigravity request cancelled by downstream"),
@@ -250,6 +251,7 @@ async fn forward_antigravity_acp(
                 }),
             )
             .await?;
+        prepare_ms = Some(elapsed_millis_u64(started_at));
         loop {
             let mut part = None;
             let mut receipt = None;
@@ -259,6 +261,7 @@ async fn forward_antigravity_acp(
                 call = next_call(&mut bridge) => {
                     received = true;
                     part = Some(json!({"functionCall":call?}));
+                    first_output_ms.get_or_insert_with(|| elapsed_millis_u64(started_at));
                     stop = Some("STOP");
                     session.cancel().await?;
                     // Some CLI versions include measured usage with the cancelled
@@ -325,8 +328,14 @@ async fn forward_antigravity_acp(
                 }
             }
             event_parts.extend(part);
-            if continuation.is_some() {
-                reply.observe(&event_parts);
+            if !event_parts.is_empty() {
+                first_output_ms.get_or_insert_with(|| elapsed_millis_u64(started_at));
+                if first_text_ms.is_none() && event_parts.iter().any(|p| p["thought"] != true && p["text"].as_str().is_some_and(|s| !s.is_empty())) {
+                    first_text_ms = Some(elapsed_millis_u64(started_at));
+                }
+            }
+            if continuation.is_some() && reusable_reply {
+                reusable_reply = reply.observe(&event_parts);
             }
             produced |= !event_parts.is_empty();
             if let Some(output) = &mut prompt.structured_output {
@@ -416,10 +425,21 @@ async fn forward_antigravity_acp(
     if processing.is_err() && stop.is_none() && session.prompt_dispatched {
         let _ = session.cancel().await;
     }
-    // End the process before releasing its pending MCP request.
     let prompt_dispatched = session.prompt_dispatched;
-    let snapshot = session.close_after_turn(processing.is_ok() && confirmed_end && continuation.is_some()).await;
-    drop(bridge);
+    let saved = Running { session, bridge }.finish_turn(
+        processing.is_ok() && confirmed_end && reusable_reply && continuation.is_some()
+    ).await;
+    let record_session = |payload: &mut serde_json::Map<String, Value>| {
+        payload.insert("upstream_transport".into(), "agy_acp".into());
+        payload.insert("agy_reused_turns".into(), reused_turns.into());
+        payload.insert("agy_session_mode".into(), session_mode.as_str().into());
+        if let Some(ms) = prepare_ms { payload.insert("agy_prepare_ms".into(), ms.into()); }
+        if let Some(ms) = first_text_ms { payload.insert("agy_first_text_ms".into(), ms.into()); }
+        if let Some(ms) = first_output_ms {
+            payload.insert("first_meaningful_event_ms".into(), ms.into());
+            payload.insert("routing_latency_ms".into(), ms.into());
+        }
+    };
     let mut measured = upstream_usage_from_value("gemini_native", &json!({"usageMetadata":usage.metadata}));
     if let Some(measured) = &mut measured {
         measured.cache_write_tokens = usage.cache_write;
@@ -435,6 +455,7 @@ async fn forward_antigravity_acp(
         ) {
             let mut payload = agy_local_failure(503, "probe_budget_exhausted", &error.to_string(), prompt_dispatched);
             attach_upstream_usage(&mut payload, measured.as_ref());
+            record_session(&mut payload);
             return Ok(Some(payload));
         }
         let notice = error.downcast_ref::<TerminalNotice>().copied();
@@ -498,8 +519,7 @@ async fn forward_antigravity_acp(
             supplier_execution_error_payload(&failure)
         };
         attach_upstream_usage(&mut payload, measured.as_ref());
-        payload.insert("upstream_transport".into(), "agy_acp".into());
-        payload.insert("agy_reused_turns".into(), reused_turns.into());
+        record_session(&mut payload);
         if notice.is_some() || !rejected || produced {
             payload.insert("safe_to_retry_other_channel".into(), false.into());
         }
@@ -567,8 +587,7 @@ async fn forward_antigravity_acp(
         subscription_wire_response_payload(200, "application/json", response.body)
     };
     payload.insert("upstream_model".into(), upstream_model.into());
-    payload.insert("upstream_transport".into(), "agy_acp".into());
-    payload.insert("agy_reused_turns".into(), reused_turns.into());
+    record_session(&mut payload);
     payload.insert("response_body_bytes".into(), returned_bytes.into());
     attach_upstream_usage(&mut payload, measured.as_ref());
     attach_improvement_faults(&mut payload, &faults);
@@ -576,8 +595,8 @@ async fn forward_antigravity_acp(
         "Antigravity request cancelled by downstream");
     // An API client can submit its tool result as soon as it sees the last
     // SSE event. Make its continuation available before releasing that event.
-    if let (Some(key), Some(snapshot)) = (continuation, snapshot) {
-        key.park(reply, snapshot);
+    if let (Some(key), Some(saved)) = (continuation, saved) {
+        key.park(reply, saved);
     }
     if let Some((sender, id)) = outbound {
         for bytes in terminal_bytes {

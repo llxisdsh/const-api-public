@@ -2038,7 +2038,6 @@ mod tests {
             ("gemini-3.1-pro-preview", "advanced"),
             ("gpt-5.3-codex", "advanced"),
             ("gpt-5.2", "capable"),
-            ("gpt-5.2-codex", "capable"),
             ("gemini-3.6-flash", "capable"),
             ("gpt-5.4-mini", "capable"),
             ("gemini-3-flash-preview", "standard"),
@@ -2072,6 +2071,7 @@ mod tests {
             ("gemini-4-argon", "frontier"),
             ("gemini-3.7-flash", "advanced"),
             ("gemini-3.5-flash", "capable"),
+            ("gpt-5.2-codex", "capable"),
             ("gemini-2.5-pro", "basic"),
             ("gemini-2.5-flash", "basic"),
         ] {
@@ -2118,7 +2118,7 @@ mod tests {
                 "gemini-3.8-flash",
             ),
             ("gemini-3.7-flash", "gemini-3.8-flash"),
-            ("gpt-5.2", "gpt-5.2-codex"),
+            ("gpt-5.2", "gemini-3.6-flash"),
             ("gpt-5.2-codex", "gpt-5.2"),
             ("gpt-5.4-mini", "gpt-5.2"),
             ("gemini-3.6-flash", "gpt-5.2"),
@@ -2144,6 +2144,7 @@ mod tests {
             );
             assert!(candidates.iter().any(|id| id == "gpt-6-astra"), "{model}");
             assert!(!candidates.iter().any(|id| id == "codex-auto-review"));
+            assert!(!candidates.iter().any(|id| id == "gpt-5.2-codex"));
             config.allow_model_equivalence = false;
             assert!(model_compatibility_candidates(&config, model).is_empty());
             config.allow_model_equivalence = true;

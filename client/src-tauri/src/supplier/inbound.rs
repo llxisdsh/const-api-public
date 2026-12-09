@@ -200,18 +200,19 @@ impl SupplierRequestTasks {
                     recovered.message,
                 ),
             };
+            let evidence = execution_evidence_for_error(&error);
             log::warn!(
-                "[const-api][supplier] duplex session failed request_id={} channel_id={} source_driver={:?} error={error:#}",
+                "[const-api][supplier] duplex session failed request_id={} channel_id={} source_driver={:?} diagnostics={}",
                 panic_request_id,
                 supplier.channel_id,
                 supplier.source_driver,
+                serde_json::json!(evidence.diagnostics),
             );
             let mut payload = supplier_execution_error_payload(&error);
             if *overflow.borrow() {
                 payload.insert("failure_scope".into(), "request".into());
             }
             if !payload.contains_key("failure_scope") {
-                let evidence = execution_evidence_for_error(&error);
                 let scope = if matches!(
                     evidence.fault_domain_hint.as_str(),
                     "supplier_config" | "upstream_provider" | "transport"
@@ -1061,7 +1062,7 @@ mod request_task_tests {
                     ApiOperation::GenerateContent
                 };
                 (
-                    format!("/v1beta/models/{model}:{action}"),
+                    format!("/v1beta/models/retired-image-alias:{action}"),
                     ApiSurface::Gemini,
                     operation,
                     Some("gemini_native".into()),
@@ -1189,6 +1190,7 @@ mod request_task_tests {
                 assert!(sent.starts_with(expected_path));
                 assert_eq!(payload, body);
             } else {
+                assert_eq!(payload["model"], model);
                 assert_eq!(
                     payload["request"]["generationConfig"]["imageConfig"],
                     body["generationConfig"]["imageConfig"]

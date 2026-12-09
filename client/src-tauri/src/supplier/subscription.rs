@@ -1255,7 +1255,7 @@ fn surface_wire_serialization_error_payload(
     payload
 }
 
-fn openai_responses_completed_body_from_sse(raw: &str) -> Result<String> {
+fn openai_responses_terminal_body_from_sse(raw: &str) -> Result<String> {
     let mut completed = None;
     let mut completed_items = std::collections::BTreeMap::<u64, serde_json::Value>::new();
     let mut text_parts =
@@ -1314,6 +1314,25 @@ fn openai_responses_completed_body_from_sse(raw: &str) -> Result<String> {
             }
             "response.completed" => {
                 completed = value.get("response").cloned();
+            }
+            "response.incomplete" | "response.cancelled" => {
+                if let Some(mut response) = value.get("response").filter(|r| r.is_object()).cloned() {
+                    // Some providers send output only in preceding deltas. Reconstruct that
+                    // field without discarding native status, extensions or partial arguments.
+                    if response["output"].as_array().is_none_or(Vec::is_empty) {
+                        let rebuilt = sse_body_from_target_as_inbound_with_report(
+                            raw,
+                            "openai_responses",
+                            "openai_responses",
+                            response["model"].as_str().unwrap_or_default(),
+                        )?;
+                        let mut rebuilt: serde_json::Value = serde_json::from_str(&rebuilt.body)?;
+                        if rebuilt["output"].as_array().is_some_and(|items| !items.is_empty()) {
+                            response["output"] = rebuilt["output"].take();
+                        }
+                    }
+                    return Ok(response.to_string());
+                }
             }
             _ => {}
         }
@@ -2259,6 +2278,7 @@ mod buffered_response_tests {
         assert!(!request.headers().contains_key("session-id"));
         assert!(!request.headers().contains_key("thread-id"));
         assert!(!request.headers().contains_key("x-client-request-id"));
+        assert!(!request.headers().contains_key("x-codex-exclude-stream-fields"));
         assert_eq!(request.headers()["content-encoding"], "zstd");
         assert_eq!(decoded_request_body(&request), body.as_bytes());
     }
@@ -2267,6 +2287,8 @@ mod buffered_response_tests {
     fn codex_response_request_uses_adapter_identity_and_preserves_turn_state() {
         let mut inbound = reqwest::header::HeaderMap::new();
         inbound.insert("x-codex-exclude", "tools,usage,usage.attribution".parse().unwrap());
+        inbound.append("x-codex-exclude-stream-fields", "reasoning.added.encrypted_content,usage".parse().unwrap());
+        inbound.append("x-codex-exclude-stream-fields", "reasoning.done.encrypted_content, delta.sequence_number".parse().unwrap());
         inbound.insert("originator", "codex_vscode".parse().unwrap());
         inbound.insert("user-agent", "codex_vscode/1.2.3".parse().unwrap());
         inbound.insert("x-codex-turn-state", "turn-state-1".parse().unwrap());
@@ -2291,6 +2313,7 @@ mod buffered_response_tests {
         assert_eq!(request.headers()["version"], identity.version);
         assert_eq!(request.headers()["x-codex-turn-state"], "turn-state-1");
         assert_eq!(request.headers()["x-codex-exclude"], "tools,usage.attribution");
+        assert_eq!(request.headers()["x-codex-exclude-stream-fields"], "delta.sequence_number,reasoning.added.encrypted_content");
         assert!(!request.headers().contains_key("x-oai-attestation"));
         assert!(!request.headers().contains_key("x-not-codex"));
     }
@@ -3505,7 +3528,7 @@ mod buffered_response_tests {
         );
         assert_eq!(
             request.headers().get("x-grok-client-mode").unwrap(),
-            "interactive"
+            "headless"
         );
         assert_eq!(
             request.headers().get("x-grok-client-identifier").unwrap(),
@@ -3520,8 +3543,8 @@ mod buffered_response_tests {
             "grok-4.5"
         );
         assert_eq!(
-            request.headers().get("user-agent").unwrap(),
-            GROK_CLI_USER_AGENT
+            request.headers()["user-agent"].to_str().unwrap(),
+            format!("grok-shell/{GROK_CLI_VERSION} ({}; {})", std::env::consts::OS, std::env::consts::ARCH)
         );
     }
 
@@ -3649,7 +3672,7 @@ header"}"#,
             "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"x_future\":{\"keep\":true}}}\n\n"
         );
 
-        let body = openai_responses_completed_body_from_sse(raw).expect("completed response");
+        let body = openai_responses_terminal_body_from_sse(raw).expect("completed response");
         let value: serde_json::Value = serde_json::from_str(&body).expect("response json");
         assert_eq!(value["id"], "resp_1");
         assert_eq!(value["x_future"]["keep"], true);
@@ -3668,7 +3691,7 @@ header"}"#,
             "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\",\"output\":[],\"x_future\":{\"keep\":true}}}\n\n"
         );
 
-        let body = openai_responses_completed_body_from_sse(raw).expect("completed response");
+        let body = openai_responses_terminal_body_from_sse(raw).expect("completed response");
         let value: serde_json::Value = serde_json::from_str(&body).expect("response json");
         assert_eq!(value["x_future"]["keep"], true);
         assert_eq!(value["output"][0]["type"], "reasoning");
@@ -3687,7 +3710,7 @@ header"}"#,
             "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_3\",\"status\":\"completed\",\"output\":[{\"id\":null,\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"terminal-weather\",\"arguments\":\"{}\"},{\"id\":\"fc_terminal_existing\",\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"terminal-other\",\"arguments\":\"{}\"}]}}\n\n"
         );
 
-        let body = openai_responses_completed_body_from_sse(raw).expect("completed response");
+        let body = openai_responses_terminal_body_from_sse(raw).expect("completed response");
         let value: serde_json::Value = serde_json::from_str(&body).expect("response json");
         assert_eq!(value["output"][0]["id"], "fc_from_stream");
         assert_eq!(value["output"][0]["name"], "terminal-weather");
@@ -3697,7 +3720,7 @@ header"}"#,
 
     #[test]
     fn native_openai_responses_sse_requires_a_completed_response_body() {
-        let error = openai_responses_completed_body_from_sse(
+        let error = openai_responses_terminal_body_from_sse(
             "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n",
         )
         .expect_err("missing response payload");

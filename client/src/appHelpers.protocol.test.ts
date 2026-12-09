@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   channelPrimaryProtocolOptions,
+  defaultSurfaceOperationUrl,
   protocolDebugOutcome,
   routePlanRequestBody,
   subscriptionSupportedProtocols,
@@ -45,6 +46,13 @@ function debugResult(overrides: Partial<ProtocolDebugResult> = {}): ProtocolDebu
     ...overrides,
   };
 }
+
+it("uses the stable Gemini endpoint and respects an explicit native beta root", () => {
+  for (const [base, version] of [["/gateway", "v1"], ["/gateway/v1", "v1"], ["/gateway/v1beta", "v1beta"], ["/gateway/v1beta/openai", "v1"]]) {
+    expect(defaultSurfaceOperationUrl("https://example.test" + base, "gemini", "generate_content"))
+      .toBe(`https://example.test/gateway/${version}/models/{model}:generateContent`);
+  }
+});
 
 describe("channelPrimaryProtocolOptions", () => {
   it("limits compatible presets to protocols declared by the source driver", () => {

@@ -890,6 +890,16 @@ pub(crate) async fn execute_channel_request(
 
     let mut headers = request.headers;
     strip_http_request_headers_for_channel(&mut headers, channel);
+    if route
+        .protocol
+        .is_some_and(|source| source != target.protocol)
+    {
+        headers.remove("anthropic-version");
+        headers.remove("anthropic-beta");
+    }
+    if target.protocol == crate::protocol::kind::ProtocolKind::OpenAiResponses && !opaque {
+        crate::codex_identity::apply_response_exclusions(&mut headers, None);
+    }
     crate::coding_gateway::prepare_headers(
         channel,
         route.operation,
@@ -1345,7 +1355,20 @@ pub(crate) fn resolve_target_url(
     upstream_model: &str,
 ) -> Result<String> {
     if route.operation == ApiOperation::Opaque {
-        return join_opaque_target_url(&target.base_url, upstream_path);
+        parse_http_surface_base(&target.base_url)?;
+        validate_opaque_provider_relative_path(upstream_path)?;
+        if target.surface == crate::surface::ApiSurface::Gemini
+            && (upstream_path.starts_with("/v1/")
+                || upstream_path.starts_with("/v1beta/")
+                || upstream_path.starts_with("/upload/"))
+        {
+            return crate::coding_gateway::gemini_url(
+                channel.source_driver(),
+                &target.base_url,
+                upstream_path,
+            );
+        }
+        return Ok(join_upstream_url(&target.base_url, upstream_path));
     }
     // URL parsers may normalize encoded dot segments while joining. Apply the
     // same origin-form path safety gate before that happens, while retaining
@@ -1388,12 +1411,6 @@ pub(crate) fn resolve_target_url(
     } else {
         Ok(join_upstream_url(&base_url, upstream_path))
     }
-}
-
-fn join_opaque_target_url(base_url: &str, provider_relative_path: &str) -> Result<String> {
-    parse_http_surface_base(base_url)?;
-    validate_opaque_provider_relative_path(provider_relative_path)?;
-    Ok(join_upstream_url(base_url, provider_relative_path))
 }
 
 fn validate_typed_provider_relative_target(target: &str) -> Result<()> {
@@ -1518,11 +1535,6 @@ pub(crate) fn apply_upstream_auth(
         channel.source_driver() != crate::source_driver::SourceDriverId::CopilotSubscription,
         "Copilot requires the subscription token exchange; raw GitHub credentials cannot authenticate this operation"
     );
-    let key = channel.upstream_api_key.trim();
-    if key.is_empty() || target.auth_scheme == "none" || target.auth_scheme == "subscription" {
-        return Ok(());
-    }
-    let value = reqwest::header::HeaderValue::from_str(key)?;
     if add_protocol_defaults
         && target.protocol == crate::protocol::kind::ProtocolKind::AnthropicMessages
     {
@@ -1530,6 +1542,11 @@ pub(crate) fn apply_upstream_auth(
             .entry("anthropic-version")
             .or_insert(reqwest::header::HeaderValue::from_static("2023-06-01"));
     }
+    let key = channel.upstream_api_key.trim();
+    if key.is_empty() || target.auth_scheme == "none" || target.auth_scheme == "subscription" {
+        return Ok(());
+    }
+    let value = reqwest::header::HeaderValue::from_str(key)?;
     match target.auth_scheme.as_str() {
         "api_key" => {
             headers.insert("api-key", value);
@@ -2064,6 +2081,14 @@ mod tests {
             req.cache_identity = Some("api-path-review-session".into());
             req.headers
                 .insert("authorization", "Bearer downstream-secret".parse().unwrap());
+            if protocol == ProtocolKind::OpenAiResponses {
+                req.headers
+                    .insert("x-codex-exclude", "tools, usage".parse().unwrap());
+                req.headers.insert(
+                    "x-codex-exclude-stream-fields",
+                    "reasoning.done.encrypted_content".parse().unwrap(),
+                );
+            }
             let client = Client::builder()
                 .no_proxy()
                 .timeout(std::time::Duration::from_secs(5))
@@ -2077,6 +2102,13 @@ mod tests {
             let captured = captured.await.unwrap();
             assert_eq!(captured.target, expected, "{driver:?} {protocol:?}");
             assert_eq!(captured.body, body.as_bytes());
+            if protocol == ProtocolKind::OpenAiResponses {
+                assert_eq!(captured_header(&captured, "x-codex-exclude"), Some("tools"));
+                assert_eq!(
+                    captured_header(&captured, "x-codex-exclude-stream-fields"),
+                    None
+                );
+            }
             let auth = if driver == SourceDriverId::OpenDesignApi {
                 ("authorization", "Bearer test-key")
             } else {
@@ -2688,6 +2720,11 @@ mod tests {
             (Method::POST, "/gemini/v1beta/models/alias:streamGenerateContent", "", generation, "/v1beta/models/selected-target-model:streamGenerateContent"),
             (Method::POST, "/gemini/v1beta/models/alias:streamGenerateContent", "alt=json", generation, "/v1beta/models/selected-target-model:streamGenerateContent?alt=json"),
             (Method::POST, "/gemini/v1beta/models/alias:streamGenerateContent", "alt=sse", generation, "/v1beta/models/selected-target-model:streamGenerateContent?alt=sse"),
+            (Method::POST, "/gemini/v1/models/alias:generateContent", "key1=a&key1=b", generation, "/v1/models/selected-target-model:generateContent?key1=a&key1=b"),
+            (Method::POST, "/gemini/v1/models/alias:streamGenerateContent", "key1=a&key1=b", generation, "/v1/models/selected-target-model:streamGenerateContent?key1=a&key1=b"),
+            (Method::POST, "/gemini/v1/models/alias:countTokens", "key1=a&key1=b", generation, "/v1/models/selected-target-model:countTokens?key1=a&key1=b"),
+            (Method::POST, "/gemini/v1/models/alias:embedContent", "key1=a&key1=b", br#"{"content":{"parts":[{"text":"embed"}]}}"#.as_slice(), "/v1/models/selected-target-model:embedContent?key1=a&key1=b"),
+            (Method::POST, "/gemini/v1/models/alias:batchEmbedContents", "", br#"{"requests":[{"model":"models/alias","content":{"parts":[{"text":"embed"}]}}]}"#.as_slice(), "/v1/models/alias:batchEmbedContents"),
             (
                 Method::POST,
                 "/gemini/v1beta/interactions",
@@ -2742,7 +2779,11 @@ mod tests {
             server.await.expect("capture server");
 
             assert!(execution.native_passthrough);
-            assert!(!execution.opaque);
+            assert_eq!(
+                execution.opaque,
+                path.ends_with(":batchEmbedContents"),
+                "{path}"
+            );
             assert_eq!(captured.method, method.as_str());
             assert_eq!(captured.target, expected_target);
             if path == "/gemini/v1beta/cachedContents" && method == Method::POST {
@@ -3823,6 +3864,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn keyless_anthropic_uses_caller_version_only_for_native_messages() {
+        for (path, native) in [
+            ("/anthropic/v1/messages", true),
+            ("/v1/chat/completions", false),
+        ] {
+            let (base, receiver, server) = capture_server().await;
+            let channel = channel_for_surface(&base, ApiSurface::Anthropic, "verified");
+            let body = serde_json::json!({"model":"model-a","max_tokens":64,"messages":[{"role":"user","content":"test"}]});
+            let mut req = request(Method::POST, path, "", Bytes::from(body.to_string()));
+            req.headers
+                .insert("anthropic-version", "2026-10-21".parse().unwrap());
+            req.headers
+                .insert("anthropic-beta", "native-feature".parse().unwrap());
+            execute_channel_request(&Client::new(), &channel, req)
+                .await
+                .unwrap();
+            let sent = receiver.await.unwrap();
+            assert_eq!(
+                captured_header(&sent, "anthropic-version"),
+                Some(if native { "2026-10-21" } else { "2023-06-01" })
+            );
+            assert_eq!(
+                captured_header(&sent, "anthropic-beta"),
+                native.then_some("native-feature")
+            );
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn opaque_request_does_not_add_anthropic_version_header() {
         let (base_url, receiver, server) = capture_server().await;
         let mut channel = channel_for_surface(&base_url, ApiSurface::Anthropic, "verified");
@@ -4595,33 +4666,111 @@ mod tests {
 
     #[test]
     fn foreign_resource_references_are_blocked_before_a_cross_protocol_send() {
-        for (source, path, body) in [
+        use serde_json::json;
+        let moderation =
+            json!({"model":"omni-moderation-latest","policy":{"input":{"mode":"block"}}});
+        for (source, key, value) in [
             (
                 "gemini_native",
-                "/gemini/v1beta/models/m:generateContent",
-                r#"{"cached_content":"cachedContents/private","contents":[{"role":"user","parts":[{"text":"go"}]}]}"#,
+                "cached_content",
+                json!("cachedContents/private"),
             ),
             (
                 "openai_responses",
-                "/v1/responses",
-                r#"{"model":"m","previous_response_id":"resp_private","input":"go"}"#,
+                "previous_response_id",
+                json!("resp_private"),
             ),
+            ("openai_responses", "conversation", json!("conv_owned")),
+            (
+                "openai_responses",
+                "conversation",
+                json!({"id":"conv_owned"}),
+            ),
+            (
+                "openai_responses",
+                "prompt",
+                json!({"id":"pmpt_owned","version":"2"}),
+            ),
+            ("openai_responses", "background", json!(true)),
+            (
+                "openai_responses",
+                "background_options",
+                json!({"continuation_id":"job_1"}),
+            ),
+            (
+                "openai_responses",
+                "storage_routing",
+                json!({"routing_key":"tenant-a"}),
+            ),
+            ("openai_responses", "moderation", moderation.clone()),
+            ("openai_chat", "moderation", moderation),
+            ("anthropic_messages", "container", json!("container-owned")),
+            (
+                "anthropic_messages",
+                "container",
+                json!({"id":"container-owned"}),
+            ),
+            ("anthropic_messages", "inference_geo", json!("us")),
         ] {
-            let error = crate::proxy::upstream_request_for_api_format_with_profiles_report(
+            let (path, mut body) = match source {
+                "gemini_native" => (
+                    "/gemini/v1/models/m:generateContent",
+                    json!({"contents":[{"role":"user","parts":[{"text":"go"}]}]}),
+                ),
+                "anthropic_messages" => (
+                    "/anthropic/v1/messages",
+                    json!({"model":"m","max_tokens":32,"messages":[{"role":"user","content":"go"}]}),
+                ),
+                "openai_chat" => (
+                    "/v1/chat/completions",
+                    json!({"model":"m","messages":[{"role":"user","content":"go"}]}),
+                ),
+                _ => ("/v1/responses", json!({"model":"m","input":"go"})),
+            };
+            body[key] = value.clone();
+            let body = body.to_string();
+            for target in [
                 "openai_chat",
-                path,
+                "openai_responses",
+                "anthropic_messages",
+                "gemini_native",
+            ] {
+                let result = crate::proxy::upstream_request_for_api_format_with_profiles_report(
+                    target,
+                    path,
+                    &body,
+                    "m",
+                    &[],
+                );
+                if source == target {
+                    let forwarded: serde_json::Value =
+                        serde_json::from_str(&result.unwrap().body).unwrap();
+                    assert_eq!(forwarded[key], value);
+                } else {
+                    let error = result.err().expect("required upstream state must survive");
+                    let payload: serde_json::Value =
+                        serde_json::from_str(&error.to_string()).unwrap();
+                    assert_eq!(payload["protocol"], source);
+                    assert!(
+                        matches!(
+                            payload["error_kind"].as_str(),
+                            Some("capability_mismatch" | "conversation_state_incompatible")
+                        ),
+                        "{source} -> {target}, {key}: {payload}"
+                    );
+                }
+            }
+        }
+        for target in ["openai_chat", "anthropic_messages", "gemini_native"] {
+            let body = r#"{"model":"m","conversation":null,"previous_response_id":null,"background":false,"input":"go"}"#;
+            crate::proxy::upstream_request_for_api_format_with_profiles_report(
+                target,
+                "/v1/responses",
                 body,
                 "m",
                 &[],
             )
-            .err()
-            .expect("resource context must survive");
-            let payload: serde_json::Value = serde_json::from_str(&error.to_string()).unwrap();
-            assert_eq!(payload["protocol"], source);
-            assert!(matches!(
-                payload["error_kind"].as_str(),
-                Some("capability_mismatch" | "conversation_state_incompatible")
-            ));
+            .expect("a fresh foreground request needs no stored state");
         }
     }
 

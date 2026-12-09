@@ -41,7 +41,7 @@ pub(super) async fn run(
             ProtocolKind::GeminiNative => gemini_native_request(
                 client,
                 channel,
-                &format!("/v1beta/models/{model}:generateContent"),
+                &format!("/v1/models/{model}:generateContent"),
                 &body,
             )?,
         };

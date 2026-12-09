@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "source_revision": "8a9378c2b6d927d3133fcdc716939b4ee6cddd07",
-  "compatibility_version_id": "compat-v34-2026-12-05",
+  "source_revision": "8054a3cd277ab6e1ae2a9ffa8fe4071a19a8ff65",
+  "compatibility_version_id": "compat-v35-2026-12-10",
   "compatibility_groups": [
     {
       "id": "apex",
@@ -165,18 +165,18 @@
       ],
       "models": [
         "gpt-5.2",
-        "gpt-5.2-codex",
         "gemini-3.6-flash",
         "gpt-5.4-mini"
       ],
       "match_models": [
         "gpt-5.2-2025-12-11",
         "openai/gpt-5.2",
-        "openai/gpt-5.2-codex",
         "google/gemini-3.6-flash",
         "openai/gpt-5.4-mini",
         "gemini-3.5-flash",
-        "google/gemini-3.5-flash"
+        "google/gemini-3.5-flash",
+        "gpt-5.2-codex",
+        "openai/gpt-5.2-codex"
       ]
     },
     {
@@ -1201,6 +1201,11 @@
     {
       "id": "gemini-nano-banana-2.1",
       "display_name": "gemini-nano-banana-2.1",
+      "vendor": "google"
+    },
+    {
+      "id": "gemini-nano-banana-3",
+      "display_name": "gemini-nano-banana-3",
       "vendor": "google"
     },
     {
@@ -2429,6 +2434,11 @@
       "vendor": "tencent"
     },
     {
+      "id": "hy4-flash",
+      "display_name": "hy4-flash",
+      "vendor": "tencent"
+    },
+    {
       "id": "hy4-preview",
       "display_name": "hy4-preview",
       "vendor": "tencent"
@@ -2702,6 +2712,11 @@
       "id": "longcat-2.0",
       "display_name": "longcat-2.0",
       "vendor": "meituan"
+    },
+    {
+      "id": "lyria-3.5",
+      "display_name": "lyria-3.5",
+      "vendor": "google"
     },
     {
       "id": "magistral-medium-latest",
@@ -3701,6 +3716,11 @@
     {
       "id": "qwen3.5-flash-02-23",
       "display_name": "qwen3.5-flash-02-23",
+      "vendor": "qwen"
+    },
+    {
+      "id": "qwen3.5-flash-2026-02-23",
+      "display_name": "qwen3.5-flash-2026-02-23",
       "vendor": "qwen"
     },
     {
@@ -7477,6 +7497,30 @@
         "high"
       ],
       "source_key": "gemini-nano-banana-2.1"
+    },
+    "gemini-nano-banana-3": {
+      "display_name": "gemini-nano-banana-3",
+      "context_tokens": 131072,
+      "input_tokens": 131072,
+      "output_tokens": 65536,
+      "input_modalities": [
+        "image",
+        "pdf",
+        "text",
+        "video"
+      ],
+      "output_modalities": [
+        "image",
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "none",
+        "minimal",
+        "medium",
+        "high"
+      ],
+      "source_key": "gemini-nano-banana-3"
     },
     "gemini-omni-1.1-flash": {
       "display_name": "gemini-omni-1.1-flash",
@@ -11537,6 +11581,7 @@
       "display_name": "Tencent Hy3",
       "family": "hunyuan",
       "context_tokens": 262144,
+      "input_tokens": 192000,
       "output_tokens": 128000,
       "input_modalities": [
         "text"
@@ -11546,7 +11591,7 @@
       ],
       "reasoning": true,
       "tool_call": true,
-      "source_key": "openrouter/tencent/hy3"
+      "source_key": "tencent/hy3"
     },
     "hy3-preview": {
       "display_name": "hy3-preview",
@@ -11577,6 +11622,22 @@
       "reasoning": true,
       "tool_call": true,
       "source_key": "tencent/hy4"
+    },
+    "hy4-flash": {
+      "display_name": "hy4-flash",
+      "context_tokens": 960000,
+      "input_tokens": 960000,
+      "output_tokens": 64000,
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "tool_call": true,
+      "source_key": "tencent/hy4-flash"
     },
     "hy4-preview": {
       "display_name": "hy4-preview",
@@ -12362,6 +12423,19 @@
       "reasoning": true,
       "tool_call": true,
       "source_key": "openrouter/meituan/longcat-2.0"
+    },
+    "lyria-3.5": {
+      "display_name": "lyria-3.5",
+      "context_tokens": 131072,
+      "input_tokens": 131072,
+      "output_tokens": 65536,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "audio"
+      ],
+      "source_key": "gemini/lyria-3.5"
     },
     "magistral-medium-latest": {
       "display_name": "magistral-medium-latest",
@@ -15100,6 +15174,23 @@
       "tool_call": true,
       "source_key": "openrouter/qwen/qwen3.5-flash-02-23"
     },
+    "qwen3.5-flash-2026-02-23": {
+      "display_name": "qwen3.5-flash-2026-02-23",
+      "context_tokens": 991808,
+      "input_tokens": 991808,
+      "output_tokens": 65536,
+      "input_modalities": [
+        "image",
+        "text",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "tool_call": true,
+      "source_key": "dashscope/qwen3.5-flash-2026-02-23"
+    },
     "qwen3.5-plus-02-15": {
       "display_name": "qwen3.5-plus-02-15",
       "context_tokens": 1000000,
@@ -17202,6 +17293,7 @@
     "dashscope/qwen-turbo-latest": "qwen-turbo-latest",
     "dashscope/qwen3-tts-flash": "qwen3-tts-flash",
     "dashscope/qwen3-vl-32b-thinking": "qwen3-vl-32b-thinking",
+    "dashscope/qwen3.5-flash-2026-02-23": "qwen3.5-flash-2026-02-23",
     "dashscope/qwen3.8-omni-flash": "qwen3.8-omni-flash",
     "dashscope/qwen4-35b-a3b": "qwen4-35b-a3b",
     "dashscope/qwen4-max": "qwen4-max",
@@ -17316,11 +17408,13 @@
     "gemini/gemini-gemma-2-9b-it": "gemini-gemma-2-9b-it",
     "gemini/gemini-live-2.5-flash-preview-native-audio-09-2025": "gemini-live-2.5-flash-preview-native-audio-09-2025",
     "gemini/gemini-nano-banana-2.1": "gemini-nano-banana-2.1",
+    "gemini/gemini-nano-banana-3": "gemini-nano-banana-3",
     "gemini/gemini-omni-1.1-flash": "gemini-omni-1.1-flash",
     "gemini/gemini-omni-1.2-flash": "gemini-omni-1.2-flash",
     "gemini/genie-4": "genie-4",
     "gemini/imagen-3.0-fast-generate-001": "imagen-3.0-fast-generate-001",
     "gemini/imagen-3.0-generate-001": "imagen-3.0-generate-001",
+    "gemini/lyria-3.5": "lyria-3.5",
     "gemini/nano-banana-pro-preview": "nano-banana-pro-preview",
     "gemini/veo-3.1-fast-generate-001": "veo-3.1-fast-generate-001",
     "gemini/veo-3.1-generate-001": "veo-3.1-generate-001",
@@ -17721,6 +17815,7 @@
     "tencent/hy3": "hy3",
     "tencent/hy3-preview": "hy3-preview",
     "tencent/hy4": "hy4",
+    "tencent/hy4-flash": "hy4-flash",
     "tencent/hy4-preview": "hy4-preview",
     "text-completion-inception/mercury-edit-2": "mercury-edit-2",
     "thedrummer/cydonia-24b-v4.1": "cydonia-24b-v4.1",

@@ -1749,7 +1749,7 @@ fn responses_ws_pool_shared_headers(
         }
         shared
     };
-    crate::codex_identity::copy_response_exclusions(headers, &mut shared);
+    crate::codex_identity::apply_response_exclusions(&mut shared, Some(headers));
     shared
 }
 
@@ -2281,6 +2281,16 @@ mod responses_ws_pool_tests {
         assert_eq!(omit_tools["x-codex-exclude"], "tools");
         assert_ne!(baseline, responses_ws_pool_header_fingerprint(&omit_tools));
         input.remove("x-codex-exclude");
+        let stream_fields = "x-codex-exclude-stream-fields";
+        input.insert(stream_fields, "delta.sequence_number".parse().unwrap());
+        let omit_sequence = responses_ws_pool_shared_headers(&route, &input);
+        assert_eq!(omit_sequence[stream_fields], "delta.sequence_number");
+        assert_ne!(baseline, responses_ws_pool_header_fingerprint(&omit_sequence));
+        input.insert(stream_fields, "usage,delta.sequence_number,delta.sequence_number".parse().unwrap());
+        assert_eq!(omit_sequence, responses_ws_pool_shared_headers(&route, &input));
+        input.insert(stream_fields, "reasoning.done.encrypted_content".parse().unwrap());
+        assert_eq!(shared, responses_ws_pool_shared_headers(&route, &input));
+        input.remove(stream_fields);
         input.insert("user-agent", "codex_vscode/9.9.9".parse().unwrap());
         input.insert("version", "9.9.9".parse().unwrap());
         assert_eq!(baseline, responses_ws_pool_header_fingerprint(&responses_ws_pool_shared_headers(&route, &input)));
@@ -2364,6 +2374,11 @@ mod responses_ws_pool_tests {
         assert_eq!(shared["openai-project"], "project-a");
         assert!(!shared.contains_key("session-id"));
         assert!(!shared.contains_key("thread-id"));
+
+        input.insert("x-codex-exclude-stream-fields", "delta.sequence_number".parse().unwrap());
+        let reduced = responses_ws_pool_shared_headers(&route, &input);
+        assert_eq!(reduced["x-codex-exclude-stream-fields"], "delta.sequence_number");
+        assert_ne!(responses_ws_pool_header_fingerprint(&shared), responses_ws_pool_header_fingerprint(&reduced));
     }
 
     #[tokio::test]

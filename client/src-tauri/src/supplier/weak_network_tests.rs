@@ -859,7 +859,7 @@ mod weak_network_tests {
             parent = response["id"].clone();
         }
         let trace = methods();
-        for (method, expected) in [("session/new",1), ("session/resume",1), ("session/prompt",2)] {
+        for (method, expected) in [("initialize",1), ("session/new",1), ("session/resume",0), ("session/prompt",2)] {
             assert_eq!(trace.lines().filter(|line| *line == method).count(), expected, "{trace}");
         }
         let records = tokio::time::timeout(Duration::from_secs(5), async {
@@ -1026,6 +1026,38 @@ mod weak_network_tests {
             }
             println!("PASS buffered and streaming Claude Desktop Sonnet mapping through the consumer proxy, real Go platform and Neon ACP supplier");
         }
+        // Sol is in the same fixture compatibility group. With its channel offline,
+        // the Gemini URL still names Sol while the platform dispatches Neon.
+        drop(_sol_agent);
+        wait_for_registration(client, base, 1).await;
+        for (version, action) in [
+            ("v1", "generateContent"),
+            ("v1beta", "streamGenerateContent?alt=sse"),
+        ] {
+            let url = format!("{}/gemini/{version}/models/{MODEL}:{action}", endpoint.base_url);
+            let reply = client.post(url)
+                .bearer_auth("weak-consumer")
+                .header("x-const-api-allow-model-substitution", "1")
+                .json(&json!({
+                    "contents": [{"role":"user", "parts":[{"text":format!("verify-depth={NEON}:low")}]}],
+                    "generationConfig": {"thinkingConfig":{"thinkingLevel":"LOW"}}
+                }))
+                .send().await.unwrap();
+            let status = reply.status();
+            let body = reply.text().await.unwrap();
+            assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+            let events: Vec<Value> = if action == "generateContent" {
+                vec![serde_json::from_str(&body).unwrap()]
+            } else {
+                body.lines().filter_map(|line| line.strip_prefix("data:"))
+                    .map(|data| serde_json::from_str(data.trim()).unwrap()).collect()
+            };
+            assert!(events.iter().any(|e| e["modelVersion"] == NEON), "{body}");
+            assert!(events.iter().any(|e| e["candidates"][0]["finishReason"] == "STOP"), "{body}");
+        }
+        println!("PASS Gemini JSON and SSE with an unavailable URL model through platform substitution and Neon ACP");
+        let _sol_agent = agent(&urls["supply"], "websocket", native_supplier(sol.address));
+        wait_for_registration(client, base, 2).await;
         let before_failure = methods().lines().filter(|line| *line == "session/prompt").count();
         let failed = adapter_turn(&mut sender, &mut receiver, json!({"type":"response.create","model":NEON,
             "reasoning":{"effort":"low"},"input":format!("fixture-terminal-429 fixture-after-output verify-depth={NEON}:low")})).await;

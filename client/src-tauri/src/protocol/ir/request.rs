@@ -86,6 +86,8 @@ pub(crate) struct PromptCacheConfig {
 pub(crate) enum ExtensionCriticality {
     Advisory,
     Critical,
+    /// Dropping this value would change the requested execution, policy, or history.
+    Required,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -377,9 +377,24 @@ pub(super) fn record_health_observation(
     channel: &ChannelConfig,
     observation: super::health_recovery::HealthObservation,
 ) {
+    let identity = fingerprint(channel);
     let mut state = store()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A scheduled quota read may finish while a user check is waiting to be
+    // registered. Keep that check's model and connectivity proof for this fault.
+    if !observation.reachable
+        && observation.models.is_empty()
+        && let Some((previous_identity, previous)) = state.health_observations.get_mut(&channel.id)
+        && previous_identity == &identity
+        && previous.token == observation.token
+    {
+        super::merge_official_quota_windows(
+            &mut previous.quota_windows,
+            &observation.quota_windows,
+        );
+        return;
+    }
     // Same bound as the existing per-channel observation cache; nothing is persisted.
     if state.health_observations.len() >= 256
         && !state.health_observations.contains_key(&channel.id)
@@ -388,7 +403,7 @@ pub(super) fn record_health_observation(
     }
     state
         .health_observations
-        .insert(channel.id.clone(), (fingerprint(channel), observation));
+        .insert(channel.id.clone(), (identity, observation));
 }
 
 pub(super) fn health_observation(

@@ -269,6 +269,7 @@ import {
   toolHasManagedConfig,
   toolPrimaryAction,
   toolProtocolId,
+  toolRemovalCopy,
   toolSyncsModelsOnLaunch,
   type CodexModelSource,
   type ToolProtocolId
@@ -320,13 +321,6 @@ type ToolBatchProgress = {
   current: number;
   total: number;
   currentTool: string;
-};
-
-const toolCleanupNotes: Partial<Record<string, string>> = {
-  codex: "toolOperations.cleanup.codex",
-  claude: "toolOperations.cleanup.claude",
-  "claude-desktop": "toolOperations.cleanup.claudeDesktop",
-  gemini: "toolOperations.cleanup.gemini",
 };
 
 export const DEFAULT_TOAST_DURATION_MS = 4_200;
@@ -683,8 +677,8 @@ export function toolConfigOperationResultNotice(
   return null;
 }
 
-export function toolConfigSuccessNotice(message: string) {
-  return `${message} ${tr("toolOperations.restoreHint")}`;
+export function toolConfigSuccessNotice(message: string, tool: string) {
+  return `${message} ${tr("toolOperations.restoreHint", { action: tr(toolRemovalCopy(tool).action) })}`;
 }
 
 export function toolFirstConfigurationNotice({
@@ -698,7 +692,7 @@ export function toolFirstConfigurationNotice({
   title: string;
   restartAfterConfig: boolean;
   wasConfiguredBefore: boolean;
-  result: Pick<ToolApplyResult, "details">;
+  result: Pick<ToolApplyResult, "details"> & { tool?: string };
   refreshedStatus: Pick<ToolApplyResult, "details">;
   statusRefreshVerified: boolean;
 }): ConfirmDialogState | null {
@@ -732,9 +726,10 @@ export function toolFirstConfigurationNotice({
       : externalLaunchWarning
         ? "toolOperations.dialogs.firstConfigurationExternalWarningMessage"
         : "toolOperations.dialogs.firstConfigurationMessage";
+  const messageValues = { tool: title, action: tr(toolRemovalCopy(result.tool).action) };
   return {
     title: tr("toolOperations.dialogs.firstConfigurationTitle", { tool: title }),
-    message: `${tr(messageKey, { tool: title })}\n\n${tr("toolOperations.dialogs.configurationRecoveryMessage", { tool: title })}`,
+    message: `${tr(messageKey, messageValues)}\n\n${tr("toolOperations.dialogs.configurationRecoveryMessage", messageValues)}`,
     hint: tr("toolOperations.dialogs.runtimeReminder"),
     confirmText: tr("toolOperations.actions.acknowledge"),
     mode: "notice",
@@ -935,7 +930,6 @@ export function useAppController({
   const [platformSupplierNodes, setPlatformSupplierNodes] = useState<PlatformSupplierNode[]>([]);
 
   const [toolConfigStatuses, setToolConfigStatuses] = useState<Record<string, ToolApplyResult | null>>({});
-  const toolConfigStatusesRef = useRef<Record<string, ToolApplyResult | null>>({});
 
   const [hiddenToolIds, setHiddenToolIds] = useState<Set<ToolCatalogId>>(readHiddenToolIds);
 
@@ -4212,10 +4206,6 @@ export function useAppController({
           }
         }));
         const currentEntries = entries.filter(([tool]) => epochs[tool] === toolConfigStatusEpochRef.current[tool]);
-        toolConfigStatusesRef.current = {
-          ...toolConfigStatusesRef.current,
-          ...Object.fromEntries(currentEntries),
-        };
         setToolConfigStatuses((current) => {
           const next = { ...current };
           for (const [tool, status] of currentEntries) {
@@ -4239,6 +4229,8 @@ export function useAppController({
           return next;
         });
         if (!background && codexStatus) void refreshCodexSessionScan();
+        // A newer UI scan supersedes the display, but the batch still needs every result it requested.
+        return Object.fromEntries(entries);
       } finally {
         for (const { tool } of cards) {
           if (--toolConfigChecksRunningRef.current[tool] === 0) {
@@ -4249,10 +4241,10 @@ export function useAppController({
       }
     }
 
-  function refreshVsCodeExtensionConfigStatuses() {
+  async function refreshVsCodeExtensionConfigStatuses() {
       // The detail panel needs these shared configs even when their own cards
       // are hidden. Do not scan the whole picker or duplicate an active check.
-      return refreshToolConfigStatuses(true, toolCards.filter(({ tool }) => (
+      await refreshToolConfigStatuses(true, toolCards.filter(({ tool }) => (
         (tool === "codex" || tool === "claude")
         && hiddenToolIds.has(tool)
         && !toolConfigChecksRunningRef.current[tool]
@@ -4295,10 +4287,6 @@ export function useAppController({
         throw error;
       }
       if (epoch === toolConfigStatusEpochRef.current[tool]) {
-        toolConfigStatusesRef.current = {
-          ...toolConfigStatusesRef.current,
-          [tool]: status,
-        };
         setToolConfigStatuses((current) => ({ ...current, [tool]: status }));
         if (syncSelections && tool === "codex") {
           codexModelSourceTouchedRef.current = false;
@@ -4505,7 +4493,7 @@ export function useAppController({
           ? tr("toolOperations.actions.configureAndRestart")
           : action === "configure"
             ? tr("toolOperations.actions.configureOnly")
-            : tr("toolOperations.actions.removeConfiguration");
+            : tr(toolRemovalCopy(tool).action);
         const processCloseAlreadyConfirmed =
           (action === "remove" && closeRunningProcessConfirmed)
           || (action === "configure" && closeRunningProcessConfirmed);
@@ -4514,10 +4502,10 @@ export function useAppController({
           : await askConfirm({
               title: response.running
                 ? tr("toolOperations.dialogs.runningTitle", { tool: title })
-                : tr("toolOperations.dialogs.removeTitle", { tool: title }),
+                : tr(toolRemovalCopy(tool).title, { tool: title }),
               message: response.running
                 ? tr("toolOperations.dialogs.runningMessage", { action: actionText })
-                : tr(toolCleanupNotes[tool] ?? "toolOperations.cleanup.managed"),
+                : tr(toolRemovalCopy(tool).note ?? "toolOperations.cleanup.managed"),
               confirmText: actionText,
             });
         if (!confirmed) return null;
@@ -4555,7 +4543,7 @@ export function useAppController({
           ? tr("toolOperations.actions.configureAndLaunch")
           : action === "configure"
             ? tr("toolOperations.actions.configureOnly")
-            : tr("toolOperations.actions.removeConfiguration");
+            : tr(toolRemovalCopy(tool).action);
         const confirmed = await askConfirm({
           title: tr("toolOperations.dialogs.unableToConfirmClosedTitle", { tool: title }),
           message: tr("toolOperations.dialogs.closeManuallyMessage", {
@@ -4656,7 +4644,7 @@ export function useAppController({
           tone: Toast["tone"] = "success",
           duration = 6200,
           restoreHint = true,
-        ) => showToast(restoreHint ? toolConfigSuccessNotice(message) : message, tone, duration);
+        ) => showToast(restoreHint ? toolConfigSuccessNotice(message, tool) : message, tone, duration);
         const firstConfigurationNotice = toolFirstConfigurationNotice({
           title,
           restartAfterConfig,
@@ -4892,11 +4880,12 @@ export function useAppController({
   }
 
   async function removeToolConfig(tool: string, title: string) {
+      const copy = toolRemovalCopy(tool);
       const confirmed = await askConfirm({
-        title: tr("toolOperations.dialogs.removeTitle", { tool: title }),
-        message: tr(toolCleanupNotes[tool] ?? "toolOperations.cleanup.managed"),
+        title: tr(copy.title, { tool: title }),
+        message: tr(copy.note ?? "toolOperations.cleanup.managed"),
         hint: tr("toolOperations.cleanup.closeWarning", { tool: title }),
-        confirmText: tr("toolOperations.actions.removeConfiguration"),
+        confirmText: tr(copy.action),
       });
       if (!confirmed) return;
       if (!beginToolOperation(tool)) return;
@@ -4921,16 +4910,20 @@ export function useAppController({
           const checked = await refreshSingleToolConfigStatus(tool, resetClaudeSettings);
           const attentionReason = toolRemovalAttentionReason(title, result, checked);
           const needsAttention = Boolean(attentionReason);
+          const externalVariables = copy.note && checked.details?.defined_environment_variables;
           await askConfirm({
             title: needsAttention
               ? tr("toolOperations.dialogs.removeResultAttentionTitle", { tool: title })
-              : tr("toolOperations.dialogs.removeResultSuccessTitle", { tool: title }),
+              : tr(copy.note ? "toolOperations.removedNativeRoute" : "toolOperations.dialogs.removeResultSuccessTitle", { tool: title }),
             message: needsAttention
               ? tr("toolOperations.dialogs.removeResultAttentionMessage", {
                   tool: title,
                   reason: attentionReason,
                 })
-              : tr("toolOperations.dialogs.removeResultSuccessMessage", { tool: title }),
+              : tr(copy.note ? "toolOperations.dialogs.nativeResetSuccessMessage" : "toolOperations.dialogs.removeResultSuccessMessage", { tool: title }),
+            hint: externalVariables
+              ? tr("toolOperations.dialogs.nativeResetEnvironmentHint", { names: externalVariables.split(",").join(", ") })
+              : undefined,
             confirmText: tr("toolOperations.actions.acknowledge"),
             tone: needsAttention ? "danger" : "default",
             mode: "notice",
@@ -4953,8 +4946,8 @@ export function useAppController({
       } catch (error) {
         await refreshSingleToolConfigStatus(tool, undefined, false).catch(() => {});
         await askConfirm({
-          title: tr("toolOperations.dialogs.removeResultFailedTitle", { tool: title }),
-          message: tr("toolOperations.dialogs.removeResultFailureMessage", {
+          title: tr(copy.note ? "toolOperations.dialogs.nativeResetFailedTitle" : "toolOperations.dialogs.removeResultFailedTitle", { tool: title }),
+          message: copy.note ? localizedError(error) : tr("toolOperations.dialogs.removeResultFailureMessage", {
             tool: title,
             error: localizedError(error),
           }),
@@ -4979,8 +4972,7 @@ export function useAppController({
       toolBatchRunningRef.current = true;
       setToolBatchRunning(true);
       try {
-        await refreshToolConfigStatuses(false, toolCards);
-        const statuses = { ...toolConfigStatusesRef.current };
+        const statuses = await refreshToolConfigStatuses(false, toolCards) ?? {};
         const locatedCards = toolCards.filter((card) => (
           // Keep the active Codex session untouched while testing the dev build.
           !(DEVELOPMENT_PROFILE && card.tool === "codex")
@@ -5015,7 +5007,7 @@ export function useAppController({
             }),
           hint: action === "remove"
             ? targets.flatMap(({ tool }) => {
-                const note = toolCleanupNotes[tool];
+                const note = toolRemovalCopy(tool).note;
                 return note ? [tr(note)] : [];
               }).join("\n") || undefined
             : undefined,

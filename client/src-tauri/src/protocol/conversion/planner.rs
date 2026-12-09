@@ -807,21 +807,9 @@ fn evaluate_provider_extensions(
             });
             continue;
         }
-        // Production may approximate optional provider behavior, but cannot
-        // omit referenced context or override an explicit storage policy.
-        let requires_exact_semantics = matches!(
-            (extension.namespace.as_str(), extension.name.as_str()),
-            (
-                "gemini_native",
-                "cachedContent"
-                    | "cached_content"
-                    | "continuationToken"
-                    | "continuation_token"
-                    | "store"
-            ) | ("openai_responses", "previous_response_id")
-        );
-        if extension.criticality == ExtensionCriticality::Critical
-            && (policy == ConversionPolicy::Diagnostic || requires_exact_semantics)
+        if extension.criticality == ExtensionCriticality::Required
+            || (extension.criticality == ExtensionCriticality::Critical
+                && policy == ConversionPolicy::Diagnostic)
         {
             *blocked = true;
             feature_actions.push(FeatureAction {

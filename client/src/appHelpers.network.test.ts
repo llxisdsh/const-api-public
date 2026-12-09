@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   applySupplierUpstreamObservation,
+  channelFromSupplier,
+  channelStateTone,
+  channelStatusLabel,
+  emptyConfig,
   endpointNetworkState,
   localListenAddressForLanAccess,
   localLoopbackApiRoot,
@@ -15,7 +19,7 @@ import {
   supplierLatencyTitle,
   preserveSupplierChannelMetrics,
 } from "./appHelpers";
-import type { SupplierStatus } from "./appTypes";
+import type { SupplierChannelHealth, SupplierStatus } from "./appTypes";
 
 const supplierOffline: SupplierStatus = {
   running: false,
@@ -26,6 +30,38 @@ const supplierOffline: SupplierStatus = {
   connected_transport: "",
   active_transport: "",
 };
+
+describe("channel list status", () => {
+  const channel = channelFromSupplier("channel", {
+    ...emptyConfig.supplier, source_driver: "openai_subscription", upstream_base_url: "", enabled: true, models: ["model"],
+  });
+  const healthy: SupplierChannelHealth = {
+    channel_id: channel.id, name: channel.name, status: "available", model: "model", model_count: 1,
+    latency_ms: 10, credential_status: "valid", quota_status: "", message: "", checked_at_unix: 1,
+  };
+  const registered = { ...supplierOffline, running: true, channel_transports: [{
+    channel_id: channel.id, supplier_unit_id: "unit", connected_transport: "quic",
+    active_transport: "quic", last_transport_error: "", platform_registered: true,
+  }] };
+
+  it("shows a saved disable even with stale registration or a pending health check", () => {
+    const disabled = { ...channel, enabled: false };
+    expect(channelStatusLabel(disabled, healthy, registered, null, [channel.id])).toBe("已停用");
+    expect(channelStateTone(disabled, healthy, registered, null, [channel.id])).toBe("muted");
+    expect(channelStatusLabel(disabled, healthy, registered, channel.id)).toBe("启用中");
+    expect(channelStateTone(disabled, healthy, registered, channel.id)).toBe("pending");
+  });
+
+  it("stays local even with a stale platform registration", () => {
+    const shared = { ...channel, share_enabled: true };
+    expect(channelStatusLabel(shared, healthy, registered)).toBe("本机可用");
+    expect(channelStatusLabel({ ...shared, share_enabled: false }, healthy, registered)).toBe("本机可用");
+    const failed = { ...healthy, status: "unavailable" };
+    expect(channelStatusLabel(shared, failed, supplierOffline)).toBe("离线");
+    expect(channelStateTone(shared, failed, supplierOffline)).toBe("bad");
+    expect(channelStatusLabel(shared, { ...failed, safety_state: "auth_error" }, supplierOffline)).toBe("需重新授权");
+  });
+});
 
 describe("endpointNetworkState", () => {
   it("reports the platform request transport without depending on supplier state", () => {

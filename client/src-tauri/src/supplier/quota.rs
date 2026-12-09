@@ -22,6 +22,7 @@ impl OfficialQuotaSignal {
             checked_at_unix: self.checked_at_unix,
             model: None,
             token_type: None,
+            ..Default::default()
         }
     }
 }
@@ -484,6 +485,14 @@ pub(crate) fn merge_official_quota_windows(
     current: &mut Vec<QuotaWindow>,
     observed: &[QuotaWindow],
 ) {
+    // Grok reports a single included balance whose period can change with the plan.
+    // Older clients stored this balance as grok_billing/weekly, even for monthly plans.
+    fn period_key(window: &QuotaWindow) -> Option<&str> {
+        match (window.source.as_str(), window.window.as_str()) {
+            ("grok_credits", _) | ("grok_billing", "weekly") => None,
+            (_, period) => Some(period),
+        }
+    }
     for window in observed.iter().filter(|window| {
         !window.source.is_empty()
             && !window.window.is_empty()
@@ -511,26 +520,57 @@ pub(crate) fn merge_official_quota_windows(
             });
         }
         // Codex headers predate token_type; its default bucket is also "codex".
-        let bucket = |window: &QuotaWindow| {
+        fn bucket(window: &QuotaWindow) -> &str {
             window
                 .token_type
                 .as_deref()
                 .filter(|value| !value.is_empty() && *value != "codex")
                 .unwrap_or("")
-                .to_string()
+        }
+        let same_meter = |previous: &QuotaWindow| {
+            previous.model == window.model && bucket(previous) == bucket(window)
+                && if is_codex_meter(previous) && is_codex_meter(window) {
+                    same_codex_quota_period(previous, window)
+                } else {
+                    period_key(previous) == period_key(window)
+                }
         };
-        if let Some(previous) = current.iter_mut().find(|previous| {
-            previous.window == window.window
-                && previous.model == window.model
-                && bucket(previous) == bucket(window)
-        }) {
-            if window.checked_at_unix >= previous.checked_at_unix {
-                *previous = window.clone();
-            }
-        } else {
+        let Some(first) = current.iter().position(same_meter) else {
             current.push(window.clone());
+            continue;
+        };
+        if current[first..].iter().any(|old| same_meter(old) && old.checked_at_unix > window.checked_at_unix) {
+            continue;
+        }
+        // Old persisted snapshots may contain two spellings of the same period.
+        for index in (first + 1..current.len()).rev() {
+            if same_meter(&current[index]) {
+                current.remove(index);
+            }
+        }
+        current[first] = window.clone();
+    }
+}
+
+fn is_codex_meter(window: &QuotaWindow) -> bool {
+    matches!(window.source.as_str(), "codex_header" | "openai_wham_usage" | "codex_rate_limits")
+}
+
+fn same_codex_quota_period(a: &QuotaWindow, b: &QuotaWindow) -> bool {
+    fn slot(window: &QuotaWindow) -> Option<&str> {
+        match window.codex_slot.as_deref().unwrap_or(&window.window) {
+            name @ ("primary" | "secondary") => Some(name),
+            _ => None,
         }
     }
+    if let (Some(a), Some(b)) = (slot(a), slot(b)) {
+        return a == b;
+    }
+    if a.window == b.window {
+        return true;
+    }
+    a.window.rsplit_once(':').map(|(bucket, _)| bucket) == b.window.rsplit_once(':').map(|(bucket, _)| bucket)
+        && quota_window_period_seconds(&a.window).is_some_and(|seconds| Some(seconds) == quota_window_period_seconds(&b.window))
 }
 
 pub(crate) fn insert_official_quota_windows(
@@ -614,10 +654,13 @@ pub(crate) fn parse_codex_quota_windows(headers: &[(&str, &str)]) -> Vec<QuotaWi
     }
     groups
         .into_values()
-        .filter_map(codex_quota_signal_from_group)
-        .map(|signal| QuotaWindow {
-            source: "codex_header".to_string(),
-            ..signal.to_quota_window()
+        .filter_map(|group| {
+            let slot = matches!(group.label.as_str(), "primary" | "secondary").then(|| group.label.clone());
+            Some(QuotaWindow {
+                source: "codex_header".to_string(),
+                codex_slot: slot,
+                ..codex_quota_signal_from_group(group)?.to_quota_window()
+            })
         })
         .collect()
 }
@@ -673,6 +716,7 @@ pub(crate) fn parse_claude_quota_windows(headers: &[(&str, &str)]) -> Vec<QuotaW
                 checked_at_unix,
                 model: None,
                 token_type: None,
+                ..Default::default()
             })
         })
         .collect()
@@ -711,6 +755,7 @@ pub(crate) fn parse_grok_quota_windows(headers: &[(&str, &str)]) -> Vec<QuotaWin
                 checked_at_unix,
                 model: None,
                 token_type: Some(dimension.to_string()),
+                ..Default::default()
             })
         })
         .collect()
@@ -751,6 +796,7 @@ pub(crate) fn summary_quota_source(source: &str) -> String {
         | "anthropic_header"
         | "anthropic_oauth_usage"
         | "grok_header"
+        | "grok_credits"
         | "grok_billing"
         | "kiro_billing"
         | "cursor_billing"
@@ -809,7 +855,7 @@ pub(crate) fn quota_window_limits_supply(window: &QuotaWindow) -> bool {
         "" | "codex" | "default" | "global" | "all");
     let model_scoped = window.model.as_deref().is_some_and(|model| !model.trim().is_empty());
     let account_source = matches!(window.source.as_str(), "anthropic_oauth_usage" | "anthropic_header"
-        | "openai_wham_usage" | "codex_header" | "codex_rate_limits" | "grok_billing" | "grok_header");
+        | "openai_wham_usage" | "codex_header" | "codex_rate_limits" | "grok_billing" | "grok_credits" | "grok_header");
     if (model_scoped && account_source) || !standard_bucket(window.token_type.as_deref().unwrap_or_default()) {
         return false;
     }
@@ -915,17 +961,14 @@ pub(crate) fn scoped_quota_summary<'a>(
     })
 }
 
+fn account_quota_window(window: &QuotaWindow) -> bool {
+    quota_window_limits_supply(window)
+        && window.model.as_deref().is_none_or(|model| model.trim().is_empty())
+}
+
 // A partial set of model windows cannot establish the account balance.
 pub(crate) fn channel_quota_summary(windows: &[QuotaWindow]) -> Option<ScopedQuotaSummary> {
-    let global: Vec<_> = windows
-        .iter()
-        .filter(|window| {
-            quota_window_limits_supply(window) && window
-                .model
-                .as_deref()
-                .is_none_or(|model| model.trim().is_empty())
-        })
-        .collect();
+    let global: Vec<_> = windows.iter().filter(|window| account_quota_window(window)).collect();
     if !global.is_empty() {
         return scoped_quota_summary(global);
     }
@@ -1274,6 +1317,32 @@ mod tests {
             assert_eq!(super::channel_quota_summary(&windows).unwrap().status, "exhausted");
         }
         assert!(parse_claude_quota_windows(&[("anthropic-ratelimit-unified-5h-utilization", "1e308")]).is_empty());
+    }
+
+    #[test]
+    fn codex_usage_reconciles_legacy_periods_and_only_the_reported_slot() {
+        let mut windows = super::parse_codex_quota_windows(&[
+            ("x-codex-primary-used-percent", "100"), ("x-codex-secondary-used-percent", "100"),
+        ]);
+        let now = super::now_unix();
+        for window in &mut windows {
+            window.codex_slot = None; // Receipts persisted before slot metadata.
+        }
+        // A previous release could persist both names alongside the slot label.
+        for period in ["1440m", "86400s"] {
+            windows.push(crate::model::QuotaWindow {
+                source: "codex_header".into(), window: period.into(), used_percent: 100.0,
+                checked_at_unix: now - 1, ..Default::default()
+            });
+        }
+        let usage = crate::detection::openai_quota_windows_from_usage(&serde_json::json!({
+            "rate_limit": {"allowed": true, "primary_window": {"limit_window_seconds": 86400, "used_percent": 100}}
+        }));
+        super::merge_official_quota_windows(&mut windows, &usage);
+        assert_eq!(windows.len(), 2);
+        assert!(windows.contains(&usage[0]));
+        assert!(windows.iter().any(|w| w.window == "secondary" && w.used_percent == 100.0));
+        assert_eq!(usage[0].account_access, Some(crate::model::QuotaAccountAccess::Allowed));
     }
 
     #[test]

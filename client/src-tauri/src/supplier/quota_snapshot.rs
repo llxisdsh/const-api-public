@@ -144,6 +144,7 @@ fn official_quota_snapshot_from_state(
             checked_at_unix: state.quota_checked_at_unix,
             model: None,
             token_type: None,
+            ..Default::default()
         }]
     } else {
         state
@@ -326,6 +327,7 @@ pub(crate) fn quota_reserve_decision_for_state(
             checked_at_unix: state.quota_checked_at_unix,
             model: None,
             token_type: None,
+            ..Default::default()
         }],
         reserve_percent,
         now,

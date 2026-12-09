@@ -195,7 +195,7 @@ impl CanonicalAccumulator {
                     self.builders.remove(index);
                     self.completed.insert(*index, block.clone());
                 } else if let Some(builder) = self.builders.remove(index) {
-                    if let Some(block) = finish_builder(builder)? {
+                    if let Some(block) = finish_builder(builder, self.status)? {
                         self.completed.insert(*index, block);
                     }
                 }
@@ -218,7 +218,7 @@ impl CanonicalAccumulator {
     pub(crate) fn finish(mut self) -> Result<CanonicalResponseV2, StreamError> {
         let pending = std::mem::take(&mut self.builders);
         for (index, builder) in pending {
-            if let Some(block) = finish_builder(builder)? {
+            if let Some(block) = finish_builder(builder, self.status)? {
                 self.completed.insert(index, block);
             }
         }
@@ -280,7 +280,10 @@ fn reasoning_builder() -> BlockBuilder {
     }
 }
 
-fn finish_builder(builder: BlockBuilder) -> Result<Option<ContentBlock>, StreamError> {
+fn finish_builder(
+    builder: BlockBuilder,
+    status: ResponseStatus,
+) -> Result<Option<ContentBlock>, StreamError> {
     Ok(match builder {
         BlockBuilder::Text(text) => Some(ContentBlock::Text(TextBlock::new(text))),
         BlockBuilder::Refusal(text) => Some(ContentBlock::Refusal(RefusalBlock::new(text))),
@@ -300,26 +303,32 @@ fn finish_builder(builder: BlockBuilder) -> Result<Option<ContentBlock>, StreamE
             arguments,
             artifacts,
         } => {
-            let parsed = if header.tool_kind == Some(ToolKind::Custom) {
-                serde_json::Value::Null
+            let parsed = if status.is_interrupted() {
+                serde_json::from_str(&arguments).ok()
+            } else if header.tool_kind == Some(ToolKind::Custom) {
+                Some(serde_json::Value::Null)
             } else if arguments.trim().is_empty() {
-                serde_json::json!({})
+                Some(serde_json::json!({}))
             } else {
-                serde_json::from_str(&arguments).map_err(|error| {
+                Some(serde_json::from_str(&arguments).map_err(|error| {
                     StreamError::new(
                         "stream_tool_arguments_invalid",
                         format!("tool arguments are incomplete: {error}"),
                     )
-                })?
+                })?)
             };
             Some(ContentBlock::ToolCall(ToolCall {
                 id: header.call_id.unwrap_or_else(|| "call_stream".to_string()),
                 source_item_id: header.source_item_id,
                 kind: header.tool_kind.unwrap_or(ToolKind::Function),
                 name: header.name.unwrap_or_else(|| "tool".to_string()),
-                arguments: Some(parsed),
+                arguments: parsed,
                 raw_arguments: Some(arguments),
-                status: ItemStatus::Completed,
+                status: if status.is_interrupted() {
+                    ItemStatus::Incomplete
+                } else {
+                    ItemStatus::Completed
+                },
                 artifacts,
                 metadata: BlockMetadata {
                     tool_namespace: header.tool_namespace,

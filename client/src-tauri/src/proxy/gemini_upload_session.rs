@@ -112,7 +112,8 @@ fn validate_gemini_upload_session_url(channel: &ChannelConfig, value: &str) -> R
         true,
     )
     .ok_or_else(|| anyhow!("channel has no verified native Gemini surface"))?;
-    let base = reqwest::Url::parse(target.base_url.trim())?;
+    let upload_root = crate::detection::join_gemini_native_url(&target.base_url, "/upload/")?;
+    let base = reqwest::Url::parse(&upload_root)?;
     let upload = reqwest::Url::parse(value)?;
     if !matches!(upload.scheme(), "http" | "https")
         || upload.username() != ""
@@ -121,7 +122,7 @@ fn validate_gemini_upload_session_url(channel: &ChannelConfig, value: &str) -> R
         || upload.scheme() != base.scheme()
         || upload.host_str() != base.host_str()
         || upload.port_or_known_default() != base.port_or_known_default()
-        || !upload.path().starts_with("/upload/")
+        || !upload.path().starts_with(base.path())
     {
         return Err(anyhow!(
             "Gemini upload session URL is outside the verified upstream origin"
@@ -400,7 +401,7 @@ where
                 }
             };
             let Some(route) =
-                crate::surface::resolve_api_route("POST", "/gemini/upload/v1beta/files", false)
+                crate::surface::resolve_api_route("POST", "/gemini/upload/v1/files", false)
             else {
                 return Ok(error_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -411,7 +412,7 @@ where
                 shared.local_resource_owners.clone(),
                 route,
                 "POST",
-                "/gemini/upload/v1beta/files",
+                "/gemini/upload/v1/files",
                 &channel.id,
                 "",
                 response,

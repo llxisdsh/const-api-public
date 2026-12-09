@@ -2189,7 +2189,7 @@
 
     #[test]
     fn claude_desktop_native_remove_without_manifest_cleans_only_the_scoped_mapping() {
-        with_temp_home(|_| {
+        with_temp_home(|home| {
             let path = claude_desktop_paths().profile_path;
             for mixed in [true, false] {
                 let cfg = crate::default_config();
@@ -2199,8 +2199,18 @@
                 if mixed { profile["inferenceCustomHeaders"]["x-tenant"] = "keep".into(); }
                 else { profile["inferenceCustomHeaders"].as_object_mut().unwrap().remove("x-tenant"); }
                 fs::write(&path, serde_json::to_vec(&profile).unwrap()).unwrap();
-                fs::remove_file(tool_config_manifest_path()).unwrap();
+                if mixed {
+                    move_test_receipt_to_dev(home);
+                } else {
+                    fs::remove_file(tool_config_manifest_path()).unwrap();
+                }
                 remove_claude_desktop_config_with_mode(TOOL_CONFIG_ROOT_URL, "new", ToolConfigRemoveMode::NativeRoute).unwrap();
+                let paths = claude_desktop_paths();
+                for path in [paths.normal_config_path, paths.threep_config_path] {
+                    assert_eq!(read_json_or_default(&path, serde_json::Value::Null).unwrap()["deploymentMode"], "1p");
+                }
+                let meta = read_json_or_default(&paths.meta_path, serde_json::Value::Null).unwrap();
+                assert_ne!(meta["appliedId"], CLAUDE_DESKTOP_PROFILE_ID);
                 assert_eq!(path.exists(), mixed);
                 if mixed {
                     let retained = read_json_or_default(&path, serde_json::json!({})).unwrap();
@@ -3919,6 +3929,7 @@
             ("http://127.0.0.1:38787/gemini", 38787),
             ("http://127.0.0.1:38787/anthropic/v1", 38787),
             ("http://127.0.0.1:38787/gemini/v1beta", 38787),
+            ("http://127.0.0.1:38787/gemini/v1", 38787),
             ("http://0.0.0.0:52109", 52109),
             ("http://localhost:43127", 43127),
             ("http://127.0.0.1:19432", 19432),
@@ -4356,10 +4367,16 @@
                 &config_path,
                 concat!(
                     "model_provider = \"third_party\"\n",
+                    "openai_base_url = 'https://other.example/v1'\n",
+                    "chatgpt_base_url = 'https://other.example/chatgpt'\n",
+                    "profile = 'previous'\n",
+                    "review_model = 'previous-review'\n",
+                    "experimental_realtime_ws_model = 'previous-voice'\n",
                     "experimental_realtime_ws_base_url = \"https://voice.example/v1\"\n",
                     "experimental_realtime_webrtc_call_base_url = \"https://calls.example/v1\"\n",
                     "model = \"user-model\"\n",
                     "approval_policy = \"on-request\"\n\n",
+                    "[model_providers.openai]\nmodel_catalog_url = 'https://other.example/models'\n",
                     "[model_providers.third_party]\n",
                     "name = \"User provider\"\n",
                     "base_url = \"https://provider.example/v1\"\n",
@@ -4370,6 +4387,7 @@
                 &auth_path,
                 serde_json::to_vec_pretty(&serde_json::json!({
                     "tokens": {"access_token": "official-token"},
+                    "auth_mode": "apikey",
                     "OPENAI_API_KEY": "sk-previous-provider",
                     "keep": "yes"
                 }))
@@ -4394,7 +4412,11 @@
             assert!(doc.get("model_provider").is_none());
             assert!(doc.get("experimental_realtime_ws_base_url").is_none());
             assert!(doc.get("experimental_realtime_webrtc_call_base_url").is_none());
-            assert_eq!(doc.get("model").and_then(Item::as_str), Some("user-model"));
+            for key in ["model", "review_model", "profile", "openai_base_url", "chatgpt_base_url",
+                "experimental_realtime_ws_model"] {
+                assert!(doc.get(key).is_none(), "{key}");
+            }
+            assert!(doc["model_providers"].get("openai").is_none());
             assert_eq!(
                 doc.get("approval_policy").and_then(Item::as_str),
                 Some("on-request")
@@ -4413,6 +4435,7 @@
             assert_eq!(auth["tokens"]["access_token"], "official-token");
             assert_eq!(auth["keep"], "yes");
             assert!(auth.get("OPENAI_API_KEY").is_none());
+            assert!(auth.get("auth_mode").is_none());
             assert_eq!(
                 result.details.get("remove_mode").map(String::as_str),
                 Some("native_route")
@@ -4424,6 +4447,55 @@
                     .map(String::as_str),
                 Some("openai")
             );
+        });
+    }
+
+    #[test]
+    fn native_codex_remove_keeps_an_independent_openai_key_and_detaches_a_gateway_key() {
+        for (config, keep) in [
+            ("openai_base_url = 'https://api.openai.com/v1'", true),
+            ("openai_base_url = 'https://gateway.example/v1'", false),
+            (
+                "model_provider = 'custom'\n[model_providers.custom]\nbase_url = 'https://gateway.example/v1'\nrequires_openai_auth = true",
+                false,
+            ),
+            (
+                "model_provider = 'custom'\n[model_providers.custom]\nbase_url = 'https://gateway.example/v1'\nenv_key = 'MY_PROVIDER_KEY'",
+                true,
+            ),
+        ] {
+            with_temp_home(|_| {
+                let dir = codex_home();
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("config.toml"), config).unwrap();
+                let path = dir.join("auth.json");
+                let key_only = r#"{"auth_mode":"apikey","OPENAI_API_KEY":"fixture","keep":true}"#;
+                fs::write(&path, key_only).unwrap();
+                remove_tool_config_by_name(
+                    "codex",
+                    TOOL_CONFIG_OPENAI_BASE_URL,
+                    TOOL_CONFIG_ROOT_URL,
+                    "current-key",
+                )
+                .unwrap();
+                let auth = read_json_or_default(&path, serde_json::Value::Null).unwrap();
+                assert_eq!(auth.get("OPENAI_API_KEY").is_some(), keep);
+                assert_eq!(auth.get("auth_mode").is_some(), keep);
+                assert_eq!(auth["keep"], true);
+            });
+        }
+        with_temp_home(|_| {
+            let dir = codex_home();
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("auth.json");
+            let tokens = serde_json::json!({"access_token":"official-fixture"});
+            for expected in [serde_json::json!({"tokens":tokens}), serde_json::json!({"OPENAI_API_KEY":null,"tokens":tokens})] {
+                let mut stale = expected.clone();
+                stale["auth_mode"] = serde_json::json!("apikey");
+                fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
+                remove_tool_config_by_name("codex", TOOL_CONFIG_OPENAI_BASE_URL, TOOL_CONFIG_ROOT_URL, "test").unwrap();
+                assert_eq!(read_json_or_default(&path, serde_json::Value::Null).unwrap(), expected);
+            }
         });
     }
 
@@ -4457,18 +4529,29 @@
         });
     }
 
+    // Keep the tool home shared and give the second installation an empty manifest.
+    fn move_test_receipt_to_dev(home: &Path) -> PathBuf {
+        let dev = home.join(".const-api-dev").join(TOOL_CONFIG_MANIFEST);
+        fs::create_dir_all(dev.parent().unwrap()).unwrap();
+        fs::rename(tool_config_manifest_path(), &dev).unwrap();
+        dev
+    }
+
     #[test]
     fn native_codex_remove_clears_voice_only_residue_without_claiming_other_profile() {
         with_temp_home(|home| {
             let dir = home.join(".codex");
             fs::create_dir_all(&dir).unwrap();
             let path = dir.join("config.toml");
-            let original = concat!(
+            let mut original = concat!(
                 "model = 'user-model'\n",
                 "experimental_realtime_ws_base_url = 'http://127.0.0.1:38788/v1'\n",
                 "experimental_realtime_webrtc_call_base_url = 'https://calls.example/v1'\n",
-            );
-            fs::write(&path, original).unwrap();
+            ).parse::<DocumentMut>().unwrap();
+            original["model_catalog_json"] = toml_value(codex_managed_catalog_path().to_str().unwrap());
+            original["web_search"] = toml_value("disabled");
+            let original = original.to_string();
+            fs::write(&path, &original).unwrap();
             let peer_path = home.join(".const-api-dev/tool-config-manifest.json");
             fs::create_dir_all(peer_path.parent().unwrap()).unwrap();
             fs::write(&peer_path, "peer-owned record").unwrap();
@@ -4480,9 +4563,168 @@
                 ToolConfigRemoveMode::NativeRoute, &mut progress).unwrap();
             let restored = fs::read_to_string(&path).unwrap();
             assert!(!restored.contains("experimental_realtime"));
-            assert!(restored.contains("user-model"));
+            assert!(!restored.contains("model_catalog_json"));
+            assert_eq!(restored.parse::<DocumentMut>().unwrap()["web_search"].as_str(), Some("disabled"));
+            assert!(restored.parse::<DocumentMut>().unwrap().get("model").is_none());
             assert_eq!(fs::read_to_string(&peer_path).unwrap(), "peer-owned record");
             assert!(!tool_config_manifest_path().exists());
+        });
+    }
+
+    #[test]
+    fn native_codex_remove_detaches_any_catalog_and_cleans_proven_peer_writes() {
+        for (original_catalog, edited_search, edited_catalog) in [
+            (None, None, None),
+            (Some("user-models.json"), None, None),
+            (Some("user-models.json"), Some("live"), None),
+            (None, None, Some("elsewhere/const-api.models.json")),
+        ] {
+            with_temp_home(|home| {
+                let config = codex_home().join("config.toml");
+                fs::create_dir_all(config.parent().unwrap()).unwrap();
+                let mut original = DocumentMut::new();
+                if let Some(catalog) = original_catalog {
+                    original["model_catalog_json"] = toml_value(catalog);
+                    original["web_search"] = toml_value("cached");
+                }
+                fs::write(&config, original.to_string()).unwrap();
+                let catalog = build_codex_model_catalog(
+                    &[catalog_test_model("custom")],
+                    &serde_json::Value::Null,
+                )
+                .unwrap();
+                apply_test_codex_catalog(CodexModelSource::Const, Some(&catalog)).unwrap();
+                let dev = move_test_receipt_to_dev(home);
+                let receipt_before = fs::read(&dev).unwrap();
+                let mut doc = fs::read_to_string(&config)
+                    .unwrap()
+                    .parse::<DocumentMut>()
+                    .unwrap();
+                if original_catalog.is_none() {
+                    // The user already switched back to OpenAI outside CONST.
+                    doc.as_table_mut().remove("model_provider");
+                }
+                if let Some(search) = edited_search {
+                    doc["web_search"] = toml_value(search);
+                }
+                if let Some(catalog) = edited_catalog {
+                    doc["model_catalog_json"] = toml_value(catalog);
+                    fs::write(codex_managed_catalog_path(), "personally edited catalog").unwrap();
+                }
+                fs::write(&config, doc.to_string()).unwrap();
+                remove_codex_config_with_progress_and_mode(
+                    TOOL_CONFIG_OPENAI_BASE_URL,
+                    "other-key",
+                    ToolConfigRemoveMode::NativeRoute,
+                    &mut |_, _, _, _| {},
+                )
+                .unwrap();
+                let doc = fs::read_to_string(&config)
+                    .unwrap()
+                    .parse::<DocumentMut>()
+                    .unwrap();
+                // The Local edition shares the tool home but has no private peer.
+                let private = crate::client_data_root() == home.join(".const-api");
+                let baseline = private && edited_catalog.is_none();
+                let expected_search = if baseline {
+                    original_catalog.map(|_| "cached")
+                } else {
+                    Some("disabled")
+                };
+                assert!(doc.get("model_catalog_json").is_none());
+                assert_eq!(
+                    doc.get("web_search").and_then(Item::as_str),
+                    edited_search.or(expected_search)
+                );
+                assert!(doc.get("model_provider").is_none());
+                if edited_catalog.is_some() {
+                    assert_eq!(
+                        fs::read_to_string(codex_managed_catalog_path()).unwrap(),
+                        "personally edited catalog"
+                    );
+                } else {
+                    assert_eq!(codex_managed_catalog_path().exists(), !private);
+                }
+                let auth = read_json_or_default(&codex_home().join("auth.json"), serde_json::json!({}))
+                    .unwrap();
+                assert_eq!(
+                    auth.get("OPENAI_API_KEY").is_none(),
+                    private || original_catalog.is_some()
+                );
+                assert_eq!(fs::read(&dev).unwrap(), receipt_before);
+                if private && original_catalog.is_none() && edited_catalog.is_none() && edited_search.is_none() {
+                    // Return to the old profile after a personal edit in official mode.
+                    fs::rename(dev, tool_config_manifest_path()).unwrap();
+                    let mut personal = doc;
+                    personal["web_search"] = toml_value("disabled");
+                    fs::write(&config, personal.to_string()).unwrap();
+                    assert!(!tool_has_owned_config_files("codex").unwrap());
+                    apply_test_codex_catalog(CodexModelSource::Codex, None).unwrap();
+                    remove_codex_config(TOOL_CONFIG_OPENAI_BASE_URL, "test").unwrap();
+                    let after = fs::read_to_string(&config).unwrap().parse::<DocumentMut>().unwrap();
+                    assert_eq!(after["web_search"].as_str(), Some("disabled"));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn native_codex_remove_detaches_a_locally_edited_catalog_without_rewriting_it() {
+        with_temp_home(|_| {
+            let catalog = build_codex_model_catalog(&[catalog_test_model("custom")], &serde_json::Value::Null).unwrap();
+            apply_test_codex_catalog(CodexModelSource::Const, Some(&catalog)).unwrap();
+            let path = codex_managed_catalog_path();
+            let personal = b"unfinished catalog edit";
+            fs::write(&path, personal).unwrap();
+            remove_tool_config_by_name("codex", TOOL_CONFIG_OPENAI_BASE_URL, TOOL_CONFIG_ROOT_URL, "test").unwrap();
+            assert_eq!(fs::read(path).unwrap(), personal);
+            assert_eq!(current_codex_model_source().unwrap(), CodexModelSource::Codex);
+        });
+    }
+
+    #[test]
+    fn native_claude_remove_releases_model_overrides_even_when_the_other_profile_wrote_them() {
+        with_temp_home(|home| {
+            let path = home.join(".claude/settings.json");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let original = serde_json::json!({
+                "env":{"ANTHROPIC_MODEL":"opus","KEEP_ENV":"yes"},
+                "modelPicker":{"options":[{"model":"my-model"}]},
+                "modelSettings":{"opus":{"autoCompactWindow":200000}}
+            });
+            fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+            let models = [catalog_test_model("gemini-4-neon")];
+            let choices = ClaudeModelSettings {
+                main: "gemini-4-neon".into(),
+                opus: "gemini-4-neon".into(),
+                sonnet: "gemini-4-carbon".into(),
+                ..Default::default()
+            };
+            apply_claude_config_with_model_info(
+                "http://127.0.0.1:38788",
+                "dev-test",
+                &choices,
+                &models,
+                &crate::default_config(),
+            )
+            .unwrap();
+            let dev = move_test_receipt_to_dev(home);
+            let before = fs::read(&dev).unwrap();
+            let mut user = read_json_or_default(&path, serde_json::json!({})).unwrap();
+            user["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"] = "user-changed".into();
+            user["modelPicker"]["options"] = serde_json::json!([{"model":"user-changed"}]);
+            fs::write(&path, serde_json::to_vec(&user).unwrap()).unwrap();
+            remove_claude_config_with_mode(
+                TOOL_CONFIG_ROOT_URL,
+                "release-test",
+                ToolConfigRemoveMode::NativeRoute,
+            )
+            .unwrap();
+            let restored = read_json_or_default(&path, serde_json::json!({})).unwrap();
+            assert_eq!(restored["env"], serde_json::json!({"KEEP_ENV":"yes"}));
+            assert!(restored.get("modelPicker").is_none());
+            assert_eq!(restored["modelSettings"], original["modelSettings"]);
+            assert_eq!(fs::read(dev).unwrap(), before);
         });
     }
 
@@ -4505,12 +4747,13 @@
                 if mode == ToolConfigRemoveMode::RestorePreConst {
                     assert_eq!(settings["env"]["ANTHROPIC_BASE_URL"], "https://user-edited.example");
                     assert_eq!(settings["env"]["ANTHROPIC_AUTH_TOKEN"], "previous");
+                    assert_eq!(settings["model"], "user-model");
                 } else {
                     assert!(settings["env"].get("ANTHROPIC_BASE_URL").is_none());
                     assert!(settings["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+                    assert!(settings.get("model").is_none());
                 }
                 assert_eq!(settings["env"]["KEEP"], "yes");
-                assert_eq!(settings["model"], "user-model");
                 assert_eq!(settings["permissions"]["allow"][0], "Read");
                 assert_eq!(fs::read_to_string(&login).unwrap(), "official-login-fixture");
             });
@@ -4559,7 +4802,7 @@
                 .parse::<DocumentMut>()
                 .expect("parse native Codex config");
             assert!(doc.get("model_provider").is_none());
-            assert_eq!(doc.get("model").and_then(Item::as_str), Some("user-model"));
+            assert!(doc.get("model").is_none());
             assert!(result
                 .details
                 .get("session_migrated_sqlite_error")
@@ -4582,7 +4825,7 @@
     }
 
     #[test]
-    fn native_claude_remove_clears_route_auth_but_preserves_models_and_settings() {
+    fn native_claude_remove_clears_user_route_auth_and_models_but_preserves_permissions() {
         with_temp_home(|home| {
             let settings_path = home.join(".claude/settings.json");
             fs::create_dir_all(settings_path.parent().expect("Claude parent"))
@@ -4599,12 +4842,23 @@
                         "CLAUDE_CODE_USE_VERTEX": "true",
                         "CLAUDE_CODE_USE_MANTLE": "true",
                         "ANTHROPIC_MODEL": "user-model",
+                        "ANTHROPIC_DEFAULT_MODEL": "previous-startup-model",
+                        "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME": "My gateway model",
+                        "ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION": "Previous gateway",
+                        "ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTS": "effort",
+                        "CLAUDE_CODE_SUBAGENT_MODEL": "delegated-model",
+                        "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL": "previous-workflow-model",
+                        "CLAUDE_CODE_AUTO_MODE_MODEL": "previous-classifier",
+                        "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
+                        "ANTHROPIC_CUSTOM_MODEL_OPTION": "picker-model",
                         "KEEP_ENV": "yes"
                     },
                     "apiKeyHelper": "third-party-key-helper",
                     "awsAuthRefresh": "third-party-aws-login",
                     "awsCredentialExport": "third-party-aws-export",
                     "model": "user-default-model",
+                    "modelOverrides": {"opus":"custom-opus"},
+                    "availableModels": ["custom-opus"],
                     "permissions": {"allow": ["Read"]}
                 }))
                 .expect("encode Claude settings"),
@@ -4625,12 +4879,10 @@
             for name in CLAUDE_CODE_EXTERNAL_ENVIRONMENT_NAMES {
                 assert!(env.get(*name).is_none(), "{name} should be removed");
             }
-            assert_eq!(env.get("ANTHROPIC_MODEL").and_then(serde_json::Value::as_str), Some("user-model"));
-            assert_eq!(env.get("KEEP_ENV").and_then(serde_json::Value::as_str), Some("yes"));
+            assert_eq!(env, serde_json::json!({"KEEP_ENV":"yes"}).as_object().unwrap());
             for setting in CLAUDE_CODE_NATIVE_ROUTE_SETTING_NAMES {
                 assert!(settings.get(*setting).is_none(), "{setting} should be removed");
             }
-            assert_eq!(settings["model"], "user-default-model");
             assert_eq!(settings["permissions"]["allow"][0], "Read");
             assert_eq!(
                 result.details.get("native_route_kind").map(String::as_str),
@@ -4677,6 +4929,7 @@
                 &paths.meta_path,
                 serde_json::to_vec_pretty(&serde_json::json!({
                     "appliedId": "other-profile",
+                    "appliedProfileId": "other-profile",
                     "entries": [
                         {"id": "other-profile", "name": "Other"},
                         {"id": CLAUDE_DESKTOP_LEGACY_PROFILE_ID, "name": "CC Switch"}
@@ -4706,7 +4959,8 @@
             assert!(paths.legacy_profile_path.exists());
             let meta = read_json_or_default(&paths.meta_path, serde_json::json!({}))
                 .expect("read native Claude Desktop meta");
-            assert_eq!(meta["appliedId"], "other-profile");
+            assert!(meta.get("appliedId").is_none());
+            assert!(meta.get("appliedProfileId").is_none());
             assert_eq!(meta["entries"][0]["id"], "other-profile");
             assert_eq!(meta["entries"][1]["name"], "CC Switch");
             assert_eq!(meta["keep"], "yes");
@@ -4718,7 +4972,7 @@
     }
 
     #[test]
-    fn native_gemini_remove_selects_personal_oauth_and_preserves_model() {
+    fn native_gemini_remove_selects_personal_oauth_and_auto_model() {
         with_temp_home(|home| {
             let gemini_dir = home.join(".gemini");
             fs::create_dir_all(&gemini_dir).expect("mkdir Gemini");
@@ -4733,6 +4987,9 @@
                     "GOOGLE_API_KEY=google-key\n",
                     "GOOGLE_GENAI_USE_VERTEXAI=true\n",
                     "GOOGLE_VERTEX_BASE_URL=https://vertex-proxy.example\n",
+                    "CODE_ASSIST_ENDPOINT=https://personal-login-proxy.example\n",
+                    "CODE_ASSIST_API_VERSION=custom\n",
+                    "GOOGLE_CLOUD_ACCESS_TOKEN=fixture\n",
                     "GEMINI_MODEL=user-model\n",
                     "KEEP_ME=yes\n",
                 ),
@@ -4741,14 +4998,16 @@
             fs::write(
                 &settings_path,
                 serde_json::to_vec_pretty(&serde_json::json!({
-                    "security": {"auth": {"selectedType": "vertex-ai"}},
+                    "security": {"auth": {"selectedType": "vertex-ai", "useExternal":true}},
+                    "model": {"name": "pinned-model", "requestTimeoutMs": 60000},
                     "keep": "yes"
                 }))
                 .expect("encode Gemini settings"),
             )
             .expect("seed Gemini settings");
 
-            apply_gemini_config(TOOL_CONFIG_ROOT_URL, "sk-test").expect("apply Gemini");
+            apply_gemini_config("http://127.0.0.1:38788", "dev-test").expect("apply Gemini");
+            move_test_receipt_to_dev(home);
             let result = remove_gemini_config_with_mode(
                 TOOL_CONFIG_ROOT_URL,
                 "sk-test",
@@ -4761,14 +5020,7 @@
             for name in GEMINI_CLI_EXTERNAL_ENVIRONMENT_NAMES {
                 assert!(env.get(*name).is_none(), "{name} should be removed");
             }
-            assert_eq!(
-                env.get("GEMINI_MODEL").and_then(serde_json::Value::as_str),
-                Some("user-model")
-            );
-            assert_eq!(
-                env.get("KEEP_ME").and_then(serde_json::Value::as_str),
-                Some("yes")
-            );
+            assert_eq!(env, serde_json::json!({"KEEP_ME":"yes"}));
             let settings = read_json_or_default(&settings_path, serde_json::json!({}))
                 .expect("read native Gemini settings");
             assert_eq!(
@@ -4776,10 +5028,191 @@
                 "oauth-personal"
             );
             assert_eq!(settings["keep"], "yes");
+            assert_eq!(settings["model"], serde_json::json!({"requestTimeoutMs":60000}));
+            assert!(settings["security"]["auth"].get("useExternal").is_none());
             assert_eq!(
                 result.details.get("native_route_kind").map(String::as_str),
                 Some("google_personal_oauth")
             );
+        });
+    }
+
+    #[test]
+    fn native_remove_without_a_receipt_restores_official_defaults_and_is_idempotent() {
+        with_temp_home(|home| {
+            let codex = codex_home().join("config.toml");
+            let claude = home.join(".claude/settings.json");
+            let gemini = home.join(".gemini/.env");
+            for path in [&codex, &claude, &gemini] {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+            }
+            fs::write(&codex, "model = 'code-cheap'\n").unwrap();
+            fs::write(
+                &claude,
+                r#"{"env":{"ANTHROPIC_MODEL":"code-cheap","ANTHROPIC_DEFAULT_OPUS_MODEL":"opus"}}"#,
+            )
+            .unwrap();
+            fs::write(&gemini, "export GEMINI_MODEL=\"code-cheap\"\nKEEP=yes\n").unwrap();
+            let settings = home.join(".gemini/settings.json");
+            fs::write(&settings, r#"{"model":{"name":"other/model"},"security":{"auth":{"selectedType":"oauth-personal","useExternal":true}}}"#).unwrap();
+            let desktop = claude_desktop_paths();
+            fs::create_dir_all(desktop.normal_config_path.parent().unwrap()).unwrap();
+            fs::write(
+                &desktop.normal_config_path,
+                r#"{"deploymentMode":"3p","keep":true}"#,
+            )
+            .unwrap();
+            for tool in ["codex", "claude", "claude-desktop", "gemini"] {
+                let remove = || {
+                    remove_tool_config_by_name(
+                        tool,
+                        TOOL_CONFIG_OPENAI_BASE_URL,
+                        TOOL_CONFIG_ROOT_URL,
+                        "test",
+                    )
+                    .unwrap()
+                };
+                assert_eq!(remove().details["remove_mode"], "native_route");
+                let repeated = remove();
+                assert!(
+                    repeated.files.is_empty() && repeated.backups.is_empty(),
+                    "{tool}"
+                );
+            }
+            assert!(
+                read_text_or_empty(&codex)
+                    .unwrap()
+                    .parse::<DocumentMut>()
+                    .unwrap()
+                    .get("model")
+                    .is_none()
+            );
+            assert_eq!(
+                read_json_or_default(&claude, serde_json::Value::Null).unwrap()["env"],
+                serde_json::json!({})
+            );
+            assert_eq!(fs::read_to_string(gemini).unwrap(), "KEEP=yes\n");
+            let gemini = read_json_or_default(&settings, serde_json::Value::Null).unwrap();
+            assert!(gemini.pointer("/model/name").is_none());
+            assert_eq!(
+                gemini["security"]["auth"],
+                serde_json::json!({"selectedType":"oauth-personal"})
+            );
+            assert_eq!(
+                read_json_or_default(&desktop.normal_config_path, serde_json::Value::Null).unwrap(),
+                serde_json::json!({"deploymentMode":"1p","keep":true})
+            );
+
+            let enforced =
+                r#"{"security":{"auth":{"enforcedType":"vertex-ai","selectedType":"vertex-ai"}}}"#;
+            fs::write(&settings, enforced).unwrap();
+            let env = home.join(".gemini/.env");
+            fs::write(&env, "GOOGLE_GENAI_USE_VERTEXAI=true\n").unwrap();
+            let error = remove_tool_config_by_name(
+                "gemini",
+                TOOL_CONFIG_OPENAI_BASE_URL,
+                TOOL_CONFIG_ROOT_URL,
+                "test",
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("GEMINI_AUTH_TYPE_ENFORCED"));
+            assert_eq!(fs::read_to_string(settings).unwrap(), enforced);
+            assert_eq!(
+                fs::read_to_string(env).unwrap(),
+                "GOOGLE_GENAI_USE_VERTEXAI=true\n"
+            );
+        });
+    }
+
+    #[test]
+    fn removing_a_provider_releases_only_model_defaults_that_depend_on_it() {
+        with_temp_home(|_| {
+            for (tool, path, id) in [
+                (
+                    "opencode",
+                    opencode_config_path().unwrap(),
+                    CODEX_CONST_API_PROVIDER_ID,
+                ),
+                (
+                    "openclaw",
+                    openclaw_config_path().unwrap(),
+                    CODEX_CONST_API_PROVIDER_ID,
+                ),
+                (
+                    "mimocode",
+                    mimocode_config_path().unwrap(),
+                    ADDITIONAL_CONST_API_PROVIDER_ID,
+                ),
+                (
+                    "openscience",
+                    openscience_config_path().unwrap(),
+                    ADDITIONAL_CONST_API_PROVIDER_ID,
+                ),
+            ] {
+                let other = serde_json::json!({"name":"My provider"});
+                let providers = if tool == "openclaw" {
+                    "/models/providers"
+                } else {
+                    "/provider"
+                };
+                let seed = if tool == "openclaw" {
+                    serde_json::json!({"models":{"providers":{"other":other}}})
+                } else {
+                    serde_json::json!({"provider":{"other":other}})
+                };
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, serde_json::to_vec(&seed).unwrap()).unwrap();
+                if matches!(tool, "mimocode" | "openscience") {
+                    apply_additional_tool_config_with_model_info_for_protocol(
+                        tool,
+                        TOOL_CONFIG_ROOT_URL,
+                        "test",
+                        &[catalog_test_model("first"), catalog_test_model("second")],
+                        ToolProtocol::OpenAiChat,
+                    )
+                    .unwrap();
+                } else {
+                    apply_tool_config_by_name(
+                        tool,
+                        TOOL_CONFIG_OPENAI_BASE_URL,
+                        TOOL_CONFIG_ROOT_URL,
+                        "test",
+                    )
+                    .unwrap();
+                }
+                let mut live = read_json_or_default(&path, serde_json::Value::Null).unwrap();
+                assert!(live.pointer(providers).unwrap().get(id).is_some(), "{tool}");
+                let selected = format!("{id}/second");
+                if tool == "openclaw" {
+                    live["agents"]["defaults"]["model"] = serde_json::json!({
+                        "primary": selected, "fallbacks": [selected, "other/keep"]
+                    });
+                } else {
+                    live["model"] = serde_json::json!(selected);
+                    live["small_model"] = serde_json::json!("other/keep");
+                }
+                fs::write(&path, serde_json::to_vec(&live).unwrap()).unwrap();
+                remove_tool_config_by_name(
+                    tool,
+                    TOOL_CONFIG_OPENAI_BASE_URL,
+                    TOOL_CONFIG_ROOT_URL,
+                    "test",
+                )
+                .unwrap();
+                let restored = read_json_or_default(&path, serde_json::Value::Null).unwrap();
+                let providers = restored.pointer(providers).unwrap();
+                assert!(providers.get(id).is_none(), "{tool}");
+                assert_eq!(providers["other"], other, "{tool}");
+                if tool == "openclaw" {
+                    assert_eq!(
+                        restored["agents"]["defaults"]["model"],
+                        serde_json::json!({"fallbacks":["other/keep"]})
+                    );
+                } else {
+                    assert!(restored.get("model").is_none(), "{tool}");
+                    assert_eq!(restored["small_model"], "other/keep", "{tool}");
+                }
+            }
         });
     }
 

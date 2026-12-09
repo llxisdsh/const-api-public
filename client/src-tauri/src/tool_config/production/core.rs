@@ -327,8 +327,15 @@ const CLAUDE_CODE_ROUTE_AUTH_ENV_NAMES: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
 ];
 const CLAUDE_CODE_CONFLICTING_ENV_NAMES: &[&str] = CLAUDE_CODE_ROUTE_AUTH_ENV_NAMES;
-const CLAUDE_CODE_NATIVE_ROUTE_SETTING_NAMES: &[&str] =
-    &["apiKeyHelper", "awsAuthRefresh", "awsCredentialExport"];
+const CLAUDE_CODE_NATIVE_ROUTE_SETTING_NAMES: &[&str] = &[
+    "apiKeyHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "model",
+    "modelPicker",
+    "modelOverrides",
+    "availableModels",
+];
 
 const CLAUDE_SCIENCE_CONFLICTING_ENV_NAMES: &[&str] = &["ANTHROPIC_API_KEY"];
 const CLAUDE_SCIENCE_EXTERNAL_ENVIRONMENT_NAMES: &[&str] = &[
@@ -349,6 +356,19 @@ const GEMINI_CLI_CONFLICTING_ENV_NAMES: &[&str] = &[
 
 const CLAUDE_CODE_EXTERNAL_ENVIRONMENT_NAMES: &[&str] = CLAUDE_CODE_ROUTE_AUTH_ENV_NAMES;
 
+const CLAUDE_CODE_MODEL_OPTION_ENV_NAMES: &[&str] = &[
+    "ANTHROPIC_DEFAULT_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION",
+    "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_SUBAGENT_MODEL_FORCE",
+    "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL",
+    "CLAUDE_CODE_AUTO_MODE_MODEL",
+    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
+];
+
 const GEMINI_CLI_EXTERNAL_ENVIRONMENT_NAMES: &[&str] = &[
     "GOOGLE_GEMINI_BASE_URL",
     "GEMINI_API_KEY",
@@ -359,6 +379,10 @@ const GEMINI_CLI_EXTERNAL_ENVIRONMENT_NAMES: &[&str] = &[
     "GOOGLE_VERTEX_BASE_URL",
     "GEMINI_CLI_USE_COMPUTE_ADC",
     "GEMINI_CLI_HOME",
+    "GEMINI_MODEL",
+    "CODE_ASSIST_ENDPOINT",
+    "CODE_ASSIST_API_VERSION",
+    "GOOGLE_CLOUD_ACCESS_TOKEN",
 ];
 
 fn tool_external_environment_names(tool: &str) -> &'static [&'static str] {
@@ -371,16 +395,25 @@ fn defined_tool_environment_variables_with(
     tool: &str,
     mut is_defined: impl FnMut(&str) -> bool,
 ) -> Vec<&'static str> {
-    tool_external_environment_names(tool)
+    let mut defined: Vec<_> = tool_external_environment_names(tool)
         .iter()
         .copied()
         .filter(|name| is_defined(name))
-        .collect()
+        .collect();
+    if tool == "claude" {
+        let models = CLAUDE_MODEL_CONFIG_PATHS.into_iter().map(|path| path[1]);
+        defined.extend(
+            models
+                .chain(CLAUDE_CODE_MODEL_OPTION_ENV_NAMES.iter().copied())
+                .filter(|name| is_defined(name)),
+        );
+    }
+    defined
 }
 
 fn external_launch_environment_warning(defined: &[&str]) -> String {
     format!(
-        "CONST API inherited these environment variables: {}. Launching the tool from CONST API overrides required values and removes known conflicts. Launching elsewhere may inherit external values and bypass CONST API or fail authentication. Only variable names are shown.",
+        "CONST API inherited these environment variables: {}. Launching the tool from CONST API overrides required values and removes known conflicts. Inherited external values can affect the selected model, provider or authentication. Only variable names are shown.",
         defined.join(", ")
     )
 }
@@ -1225,6 +1258,7 @@ where
     reset_subscription_safety_runtime_for_tests();
     let previous = set_test_home_override(Some(dir.path().to_path_buf()));
     let result = std::panic::AssertUnwindSafe(f(dir.path().to_path_buf())).catch_unwind().await;
+    crate::antigravity_cli::continuation::clear_idle_workspaces().await;
     set_test_home_override(previous);
     reset_subscription_safety_runtime_for_tests();
     match result {

@@ -51,7 +51,7 @@ impl ProtocolKind {
                 } else {
                     "generateContent"
                 };
-                format!("/v1beta/models/{model}:{action}")
+                format!("/v1/models/{model}:{action}")
             }
         }
     }
@@ -163,15 +163,15 @@ mod tests {
         );
         assert_eq!(
             ProtocolKind::GeminiNative.path("models/gemini-3", false),
-            "/v1beta/models/gemini-3:generateContent"
+            "/v1/models/gemini-3:generateContent"
         );
         assert_eq!(
             ProtocolKind::GeminiNative.path("gemini-3", true),
-            "/v1beta/models/gemini-3:streamGenerateContent?alt=sse"
+            "/v1/models/gemini-3:streamGenerateContent?alt=sse"
         );
         assert_eq!(
             ProtocolKind::GeminiNative.path("", false),
-            "/v1beta/models/:generateContent"
+            "/v1/models/:generateContent"
         );
     }
 

@@ -9,6 +9,22 @@ import {
 export type ToolConfigTone = "ready" | "pending" | "error" | "missing" | "unknown";
 export type CodexModelSource = "codex" | "const";
 
+const nativeResetNotes: Partial<Record<string, string>> = {
+  codex: "toolOperations.cleanup.codex",
+  claude: "toolOperations.cleanup.claude",
+  "claude-desktop": "toolOperations.cleanup.claudeDesktop",
+  gemini: "toolOperations.cleanup.gemini",
+};
+
+export function toolRemovalCopy(tool?: string) {
+  const note = tool ? nativeResetNotes[tool] : undefined;
+  return {
+    note,
+    action: note ? "toolOperations.actions.restoreDefaults" : "toolOperations.actions.removeConfiguration",
+    title: note ? "toolOperations.dialogs.restoreDefaultsTitle" : "toolOperations.dialogs.removeTitle",
+  };
+}
+
 export function codexModelSourceFromStatus(status: ToolConfigStatusLike | null | undefined): CodexModelSource {
   return status?.details?.codex_model_source === "const" ? "const" : "codex";
 }

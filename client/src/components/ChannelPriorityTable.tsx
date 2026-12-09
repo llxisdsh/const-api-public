@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { MAX_LOCAL_PRIORITY, prioritiesForChannelDrop, type PriorityDropTarget } from "../channelOrdering";
 
-type PriorityChannel = { id: string; local_priority: number };
+type PriorityChannel = { id: string; local_priority: number; enabled: boolean };
 type Gesture = {
   id: string; pointerId: number;
   x: number; y: number; moved: boolean; target: PriorityDropTarget | null;
@@ -271,7 +271,7 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
       {orderedChannels.map((channel, index) => {
         const first = index === 0 || priorityNumber(orderedChannels[index - 1]) !== priorityNumber(channel);
         const sameAsPrevious = index > 0 && !first;
-        return <div key={channel.id} data-priority-channel={channel.id}
+        return <div key={channel.id} data-priority-channel={channel.id} data-channel-enabled={channel.enabled}
           className={`supplier-channel-row${channel.id === selectedId ? " active" : ""}${sameAsPrevious ? " priority-same-group" : ""}${join && priorityNumber(join) === priorityNumber(channel) ? " priority-drop-join" : ""}${channel.id === drag?.id ? " priority-drag-source" : ""}`}
           onClick={() => { if (!suppressClick.current && !gesture.current?.moved) onOpen(channel.id); }}>
           {children(channel, <button type="button" className={priorityClass(channel)} disabled={disabled}
@@ -291,7 +291,7 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
     {drag && dragged && createPortal(<div className="supplier-channel-table supplier-priority-drag-preview" aria-hidden="true" inert
       style={{ width: drag.width, left: Math.max(0, Math.min(drag.x - drag.offsetX, window.innerWidth - drag.width)),
         top: previewTop, transform: `translateY(${-previewLift}px)` }}>
-      <div className="supplier-channel-row" style={{ minHeight: drag.height }}>
+      <div className="supplier-channel-row" data-channel-enabled={dragged.enabled} style={{ minHeight: drag.height }}>
         {children(dragged, <span className={priorityClass(dragged)}>
           <span>{priorityNumber(dragged)}</span>
         </span>)}

@@ -556,6 +556,10 @@ fn with_tool_config_presence_files<T>(
             let legacy_whole_file = entry.fields.is_empty();
             let mut fields = Vec::new();
             for mut field in refine_tool_config_owned_fields(entry.fields) {
+                // A personal search preference alone does not identify a CONST route.
+                if entry.tool == "codex" && codex_catalog_search_field(&field) {
+                    continue;
+                }
                 let ToolConfigFieldValue::Value(value) = &field.applied else {
                     // Removing an old conflict is not a remaining configuration.
                     continue;
@@ -1581,6 +1585,7 @@ fn ownership_applied_bytes(ownership: &ToolConfigOwnership) -> Result<Option<Vec
 }
 
 fn normalize_tool_config_ownership_fields(
+    path: &Path,
     ownership: &mut ToolConfigOwnership,
     fallback_applied: Option<&[u8]>,
 ) -> Result<()> {
@@ -1605,6 +1610,18 @@ fn normalize_tool_config_ownership_fields(
     } else {
         ownership.fields =
             refine_tool_config_owned_fields(std::mem::take(&mut ownership.fields));
+    }
+    // Dev and Release share Codex's config. Once its managed catalog is detached,
+    // this profile's old receipt cannot claim later edits to the search preference.
+    if ownership.tool == "codex" && ownership.format == ToolConfigFormat::Toml
+        && ownership.fields.iter().any(codex_catalog_search_field)
+    {
+        let doc = read_text_or_empty(path)?.parse::<DocumentMut>()
+            .with_context(|| format!("parse {} for Codex catalog ownership", path.display()))?;
+        if !uses_codex_managed_catalog(&doc, &path.with_file_name(CODEX_MANAGED_CATALOG_FILE)) {
+            ownership.fields.retain(|field| !codex_catalog_search_field(field));
+            ownership.whole_file_restore_safe = false;
+        }
     }
     // Older manifests recorded new provider objects leaf by leaf. Coalesce only
     // when those records prove ownership of the entire applied entry; never
@@ -1669,7 +1686,7 @@ fn restore_managed_json_fields_for_reapply(
     if ownership.tool != tool || ownership.format != ToolConfigFormat::Json {
         return Ok(());
     }
-    normalize_tool_config_ownership_fields(&mut ownership, None)?;
+    normalize_tool_config_ownership_fields(path, &mut ownership, None)?;
     for field_path in field_paths {
         let field_path = field_path
             .iter()
@@ -1701,7 +1718,7 @@ fn restore_managed_toml_fields_for_reapply(
     if ownership.tool != tool || ownership.format != ToolConfigFormat::Toml {
         return Ok(raw.to_string());
     }
-    normalize_tool_config_ownership_fields(&mut ownership, None)?;
+    normalize_tool_config_ownership_fields(path, &mut ownership, None)?;
     let mut document = if raw.trim().is_empty() {
         DocumentMut::new()
     } else {
@@ -1750,7 +1767,7 @@ fn release_managed_fields_after_reapply(
         if ownership.tool != tool || ownership.format != tool_config_format(path) {
             return Ok(());
         }
-        normalize_tool_config_ownership_fields(ownership, None)?;
+        normalize_tool_config_ownership_fields(path, ownership, None)?;
         let current_document = parse_tool_config_document(ownership.format, current.as_deref())?;
         let retired_paths = field_paths
             .iter()
@@ -1808,7 +1825,7 @@ fn remember_tool_config_write(tool: &str, path: &Path, content: &[u8]) -> Result
         // edits are useful input to the merge, not a reason to reject the
         // operation. Writers build `content` from the current document and
         // change only their own fields, so unrelated tool/user data survives.
-        normalize_tool_config_ownership_fields(ownership, Some(content))?;
+        normalize_tool_config_ownership_fields(path, ownership, Some(content))?;
         normalize_deepseek_harness_credential_ownership(ownership, current.as_deref())?;
         let current_document = parse_tool_config_document_at(path, format, current.as_deref())?;
         let applied_document = parse_tool_config_document_at(path, format, Some(content))?;
@@ -2054,6 +2071,89 @@ fn restore_tool_config_from_manifest(tool: &str) -> Result<ToolApplyResult> {
     restore_tool_config_from_manifest_matching(tool, |_| true)
 }
 
+#[derive(Default)]
+struct CodexPeerReceipt {
+    web_search: Option<ToolConfigOwnedField>,
+    api_key_hash: Option<String>,
+    created_catalog_hash: Option<String>,
+}
+
+// Only an explicit native reset consults the other standard profile. Its
+// receipts identify shared files and settings without transferring ownership.
+fn other_profile_codex_receipt(dir: &Path) -> Option<CodexPeerReceipt> {
+    let home = home_dir();
+    let active = crate::client_data_root();
+    let peer = if active == home.join(".const-api") {
+        home.join(".const-api-dev")
+    } else if active == home.join(".const-api-dev") {
+        home.join(".const-api")
+    } else {
+        return None;
+    };
+    #[derive(Deserialize)]
+    struct Index<'a> {
+        #[serde(borrow)]
+        files: HashMap<String, &'a serde_json::value::RawValue>,
+    }
+    #[derive(Deserialize)]
+    struct Fields {
+        tool: String,
+        format: ToolConfigFormat,
+        fields: Vec<ToolConfigOwnedField>,
+    }
+    #[derive(Deserialize)]
+    struct FileStamp {
+        tool: String,
+        original_exists: bool,
+        applied_sha256: String,
+    }
+    let bytes = fs::read(peer.join(TOOL_CONFIG_MANIFEST)).ok()?;
+    let index: Index<'_> = serde_json::from_slice(&bytes).ok()?;
+    let entry = |path: &Path| {
+        index
+            .files
+            .get(&manifest_file_key(path))
+            .map(|raw| raw.get())
+    };
+    let field = |file: &str, key: &str| {
+        let path = dir.join(file);
+        let record: Fields = serde_json::from_str(entry(&path)?).ok()?;
+        if record.tool != "codex" || record.format != tool_config_format(&path) {
+            return None;
+        }
+        record
+            .fields
+            .into_iter()
+            .find(|f| matches!(f.path.as_slice(), [ToolConfigFieldPath::Key(name)] if name == key))
+    };
+    let web_search = field("config.toml", "web_search").filter(|field| {
+        let ToolConfigFieldValue::Value(applied) = &field.applied else {
+            return false;
+        };
+        toml_item_from_owned_value(applied).is_ok_and(|item| item.as_str() == Some("disabled"))
+            && match &field.original {
+                ToolConfigFieldValue::Missing => true,
+                ToolConfigFieldValue::Value(v) => {
+                    toml_item_from_owned_value(v).is_ok_and(|item| item.as_str().is_some())
+                }
+            }
+    });
+    let api_key_hash = field("auth.json", "OPENAI_API_KEY").and_then(|field| {
+        owned_field_json_value(&field.applied)?
+            .as_str()
+            .map(|key| sha256_hex(key.as_bytes()))
+    });
+    let created_catalog_hash = entry(&codex_managed_catalog_path())
+        .and_then(|raw| serde_json::from_str::<FileStamp>(raw).ok())
+        .filter(|stamp| stamp.tool == "codex" && !stamp.original_exists)
+        .map(|stamp| stamp.applied_sha256);
+    Some(CodexPeerReceipt {
+        web_search,
+        api_key_hash,
+        created_catalog_hash,
+    })
+}
+
 fn restore_tool_config_from_manifest_matching(
     tool: &str,
     matches_path: impl Fn(&Path) -> bool,
@@ -2182,8 +2282,8 @@ fn restore_tool_config_files(
         .filter(|(path, ownership)| ownership.tool == tool && matches_path(Path::new(path)))
         .map(|(key, ownership)| (key.clone(), PathBuf::from(key), ownership.clone()))
         .collect::<Vec<_>>();
-    for (_, _, ownership) in &mut owned {
-        normalize_tool_config_ownership_fields(ownership, None)?;
+    for (_, path, ownership) in &mut owned {
+        normalize_tool_config_ownership_fields(path, ownership, None)?;
     }
     let owned_count = owned.len();
     let mut current_files = Vec::with_capacity(owned.len());
@@ -2394,56 +2494,106 @@ fn cleanup_codex_provider_aliases(
     record_post_restore_cleanup(result, &path, before, Some(content), "codex")
 }
 
-fn cleanup_opencode_provider_aliases(
-    result: &mut ToolApplyResult,
-    base_url: &str,
-    api_key: &str,
-) -> Result<()> {
-    let path = opencode_config_path()?;
-    if !path.exists() {
-        return Ok(());
-    }
-    let before = fs::read(&path)?;
-    let mut root = json5::from_str::<serde_json::Value>(&String::from_utf8_lossy(&before))?;
-    let original = root.clone();
-    remove_opencode_const_api_provider_aliases(&mut root, base_url, api_key);
-    if root
-        .get("provider")
-        .and_then(serde_json::Value::as_object)
-        .map(serde_json::Map::is_empty)
-        .unwrap_or(false)
-    {
-        if let Some(root) = root.as_object_mut() {
-            root.remove("provider");
+// Models can be selected from inside the tool after configuration. Release those
+// defaults only when the provider they actually referenced has just been removed.
+fn remove_provider_tool_config(
+    tool: &str,
+    path: &Path,
+    cleanup: impl Fn(&mut serde_json::Value, Option<&serde_json::Value>) -> Result<bool>,
+) -> Result<ToolApplyResult> {
+    let (providers, ids): (_, &[&str]) = match tool {
+        "opencode" => (
+            "/provider",
+            &[CODEX_CONST_API_PROVIDER_ID, LEGACY_CONST_API_PROVIDER_ID],
+        ),
+        "openclaw" => (
+            "/models/providers",
+            &[CODEX_CONST_API_PROVIDER_ID, LEGACY_CONST_API_PROVIDER_ID],
+        ),
+        "mimocode" | "openscience" => ("/provider", &[ADDITIONAL_CONST_API_PROVIDER_ID]),
+        "pi" => return remove_tool_config_with_json_cleanup(tool, path, None, cleanup),
+        _ => return Err(anyhow!("unknown provider configuration: {tool}")),
+    };
+    remove_tool_config_with_json_cleanup(tool, path, None, |root, live| {
+        let has = |doc: &serde_json::Value, id: &str| {
+            doc.pointer(providers)
+                .and_then(|entries| entries.get(id))
+                .is_some()
+        };
+        let previous: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|id| has(root, id) || live.is_some_and(|doc| has(doc, id)))
+            .collect();
+        let mut changed = cleanup(root, live)?;
+        for id in previous {
+            if !has(root, id) {
+                changed |= clear_removed_provider_model_defaults(root, tool, id);
+            }
         }
-    }
-    if root == original {
-        return Ok(());
-    }
-    let mut after = serde_json::to_vec_pretty(&root)?;
-    after.push(b'\n');
-    record_post_restore_cleanup(result, &path, before, Some(after), "opencode")
+        Ok(changed)
+    })
 }
 
-fn cleanup_openclaw_provider_aliases(
-    result: &mut ToolApplyResult,
-    root_url: &str,
-    api_key: &str,
-) -> Result<()> {
-    let path = openclaw_config_path()?;
-    if !path.exists() {
-        return Ok(());
+fn clear_removed_provider_model_defaults(
+    root: &mut serde_json::Value,
+    tool: &str,
+    id: &str,
+) -> bool {
+    let uses_provider = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .and_then(|model| model.split_once('/'))
+            .is_some_and(|(provider, _)| provider == id)
+    };
+    if tool != "openclaw" {
+        let Some(settings) = root.as_object_mut() else {
+            return false;
+        };
+        let previous_len = settings.len();
+        settings.retain(|key, value| {
+            !matches!(key.as_str(), "model" | "small_model") || !uses_provider(value)
+        });
+        return settings.len() != previous_len;
     }
-    let before = fs::read(&path)?;
-    let mut root = json5::from_str::<serde_json::Value>(&String::from_utf8_lossy(&before))?;
-    let original = root.clone();
-    remove_openclaw_const_api_providers(&mut root, root_url, api_key);
-    if root == original {
-        return Ok(());
+    let Some(defaults) = root
+        .pointer_mut("/agents/defaults")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return false;
+    };
+    if defaults.get("model").is_some_and(uses_provider) {
+        defaults.remove("model");
+        return true;
     }
-    let mut after = serde_json::to_vec_pretty(&root)?;
-    after.push(b'\n');
-    record_post_restore_cleanup(result, &path, before, Some(after), "openclaw")
+    let Some(model) = defaults
+        .get_mut("model")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return false;
+    };
+    let mut changed = false;
+    if model.get("primary").is_some_and(uses_provider) {
+        model.remove("primary");
+        changed = true;
+    }
+    if let Some(fallbacks) = model
+        .get_mut("fallbacks")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        let count = fallbacks.len();
+        fallbacks.retain(|item| !uses_provider(item));
+        if count != fallbacks.len() {
+            if fallbacks.is_empty() {
+                model.remove("fallbacks");
+            }
+            changed = true;
+        }
+    }
+    if changed && model.is_empty() {
+        defaults.remove("model");
+    }
+    changed
 }
 
 fn cleanup_hermes_provider_aliases(

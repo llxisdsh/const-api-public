@@ -152,7 +152,6 @@ pub(crate) fn create_runtime_state(config_path: PathBuf, initial_config: ClientC
         platform_transport::PlatformTransportSnapshot::default(),
     ));
     let platform_transport = Arc::new(platform_transport::PlatformHttpTransport::new(
-        crate::long_http_client_source(),
         platform_transport_state.clone(),
     ));
     AppState {

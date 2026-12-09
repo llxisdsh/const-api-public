@@ -2,6 +2,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
+use crate::protocol::adapters::{
+    decode_anthropic_stop, decode_chat_finish, responses_incomplete_reason,
+};
 use crate::protocol::ir::{
     ArtifactAffinity, ArtifactCriticality, ArtifactKind, BlockHeader, CanonicalError,
     CanonicalStreamEvent, ContentBlockKind, FinishDetail, FinishReason, OpaqueArtifact,
@@ -38,6 +41,8 @@ pub(crate) struct StreamParser {
     pending_finish: Option<(FinishReason, String)>,
     responses_reasoning_text: HashSet<u32>,
     responses_summary_parts: HashSet<(u32, u32)>,
+    responses_tool_delta_bytes: HashMap<u32, usize>,
+    retain_partial_tools: bool,
     anthropic_input_tokens: Option<u64>,
     anthropic_hosted_blocks: HashSet<u64>,
     next_index: u32,
@@ -52,6 +57,11 @@ pub(crate) struct StreamParser {
 }
 
 impl StreamParser {
+    pub(crate) fn retaining_partial_tools(mut self) -> Self {
+        self.retain_partial_tools = true;
+        self
+    }
+
     pub(crate) fn new(protocol: ProtocolKind, model: impl Into<String>) -> Self {
         Self {
             protocol,
@@ -62,6 +72,8 @@ impl StreamParser {
             pending_finish: None,
             responses_reasoning_text: HashSet::new(),
             responses_summary_parts: HashSet::new(),
+            responses_tool_delta_bytes: HashMap::new(),
+            retain_partial_tools: false,
             anthropic_input_tokens: None,
             anthropic_hosted_blocks: HashSet::new(),
             next_index: 0,
@@ -309,6 +321,11 @@ impl StreamParser {
         )));
         let open = self.open_blocks.keys().copied().collect::<Vec<_>>();
         for index in open {
+            if matches!(reason, FinishReason::Cancelled | FinishReason::Error)
+                && self.open_blocks.get(&index) == Some(&ContentBlockKind::ToolCall)
+            {
+                continue;
+            }
             self.close_block(index, events);
         }
         if usage != Usage::default() {
@@ -502,7 +519,10 @@ impl StreamParser {
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
-            self.pending_finish = Some((finish_from_chat(reason), reason.to_string()));
+            self.pending_finish = Some((
+                decode_chat_finish(Some(reason), self.has_refusal),
+                reason.to_string(),
+            ));
         }
         Ok(())
     }
@@ -628,15 +648,16 @@ impl StreamParser {
                 }
             }
             "response.output_item.done" => {
-                if let Some(item) = value
-                    .get("item")
-                    .filter(|item| item.get("type").and_then(Value::as_str) == Some("reasoning"))
-                {
-                    let wire_index = value
-                        .get("output_index")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0);
-                    self.parse_responses_reasoning_snapshot(wire_index, item, events);
+                let item = &value["item"];
+                let index = value["output_index"].as_u64().unwrap_or(0);
+                match item["type"].as_str() {
+                    Some("reasoning") => {
+                        self.parse_responses_reasoning_snapshot(index, item, events)
+                    }
+                    Some("function_call" | "custom_tool_call") if item["status"] == "completed" => {
+                        self.parse_responses_tool_snapshot(index, item, true, events);
+                    }
+                    _ => {}
                 }
             }
             "response.output_item.added" => {
@@ -678,6 +699,7 @@ impl StreamParser {
                     events,
                 );
                 if let Some(data) = value.get("delta").and_then(Value::as_str) {
+                    *self.responses_tool_delta_bytes.entry(index).or_default() += data.len();
                     events.push(CanonicalStreamEvent::ToolArgumentsDelta {
                         index,
                         data: data.to_string(),
@@ -686,14 +708,18 @@ impl StreamParser {
             }
             "response.completed" | "response.incomplete" | "response.cancelled" => {
                 let response = value.get("response").unwrap_or(&Value::Null);
-                self.parse_responses_completed_output(response, events);
                 let status = response
                     .get("status")
                     .and_then(Value::as_str)
                     .unwrap_or(kind.strip_prefix("response.").unwrap_or("completed"));
+                self.parse_responses_completed_output(response, status, events);
                 let incomplete_details = response.get("incomplete_details").cloned();
                 let reason = match status {
-                    "incomplete" => finish_from_responses_incomplete(incomplete_details.as_ref()),
+                    "incomplete" => responses_incomplete_reason(
+                        response
+                            .pointer("/incomplete_details/reason")
+                            .and_then(Value::as_str),
+                    ),
                     "cancelled" => FinishReason::Cancelled,
                     "failed" => FinishReason::Error,
                     _ if !self.tool_headers.is_empty() => FinishReason::ToolCalls,
@@ -773,6 +799,7 @@ impl StreamParser {
     fn parse_responses_completed_output(
         &mut self,
         response: &Value,
+        status: &str,
         events: &mut Vec<CanonicalStreamEvent>,
     ) {
         for (wire_index, item) in response
@@ -818,27 +845,57 @@ impl StreamParser {
                     self.parse_responses_reasoning_snapshot(wire_index as u64, item, events)
                 }
                 Some("function_call" | "custom_tool_call") => {
-                    let key = format!("responses:tool:{wire_index}");
-                    if self.blocks.contains_key(&key) {
-                        continue;
-                    }
-                    let index = self.ensure_block(key, responses_tool_header(item), events);
-                    let arguments =
-                        item.get("arguments")
-                            .or_else(|| item.get("input"))
-                            .map(|value| match value {
-                                Value::String(text) => text.clone(),
-                                value => serde_json::to_string(value)
-                                    .unwrap_or_else(|_| "{}".to_string()),
-                            })
-                            .unwrap_or_else(|| "{}".to_string());
-                    events.push(CanonicalStreamEvent::ToolArgumentsDelta {
-                        index,
-                        data: arguments,
-                    });
+                    let stopped = matches!(status, "incomplete" | "cancelled" | "failed");
+                    self.parse_responses_tool_snapshot(wire_index as u64, item, stopped, events);
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn parse_responses_tool_snapshot(
+        &mut self,
+        wire_index: u64,
+        item: &Value,
+        require_completed: bool,
+        events: &mut Vec<CanonicalStreamEvent>,
+    ) {
+        let key = format!("responses:tool:{wire_index}");
+        if self
+            .blocks
+            .get(&key)
+            .is_some_and(|index| !self.open_blocks.contains_key(index))
+        {
+            return;
+        }
+        let custom = item["type"] == "custom_tool_call";
+        let field = &item[if custom { "input" } else { "arguments" }];
+        let raw = match field {
+            Value::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
+            Value::Object(_) => std::borrow::Cow::Owned(field.to_string()),
+            _ if require_completed => return,
+            _ => std::borrow::Cow::Borrowed("{}"),
+        };
+        let valid_arguments = || {
+            custom
+                || (raw.trim_start().starts_with('{')
+                    && serde_json::from_str::<serde::de::IgnoredAny>(&raw).is_ok())
+        };
+        let partial = require_completed && (item["status"] != "completed" || !valid_arguments());
+        if partial && !self.retain_partial_tools {
+            return;
+        }
+        let index = self.ensure_block(key, responses_tool_header(item), events);
+        // A final item can carry arguments even when the provider sent only its header.
+        let sent = self.responses_tool_delta_bytes.remove(&index).unwrap_or(0);
+        if let Some(rest) = raw.get(sent..).filter(|rest| !rest.is_empty()) {
+            events.push(CanonicalStreamEvent::ToolArgumentsDelta {
+                index,
+                data: rest.to_owned(),
+            });
+        }
+        if !partial {
+            self.close_block(index, events);
         }
     }
 
@@ -1033,9 +1090,14 @@ impl StreamParser {
                 let original = value.pointer("/delta/stop_reason").and_then(Value::as_str);
                 let usage = usage_from_anthropic(value.get("usage"), self.anthropic_input_tokens);
                 if let Some(reason) = original {
-                    self.finish_events(
-                        finish_from_anthropic(original),
+                    let details = value
+                        .pointer("/delta/stop_sequence")
+                        .and_then(Value::as_str)
+                        .map(|sequence| serde_json::json!({"stop_sequence": sequence}));
+                    self.finish_events_with_details(
+                        decode_anthropic_stop(original),
                         Some(reason.to_owned()),
+                        details,
                         usage,
                         events,
                     );
@@ -1616,38 +1678,6 @@ fn usage_from_anthropic(value: Option<&Value>, initial_input: Option<u64>) -> Us
     }
 }
 
-fn finish_from_chat(reason: &str) -> FinishReason {
-    match reason {
-        "tool_calls" | "function_call" => FinishReason::ToolCalls,
-        "length" => FinishReason::Length,
-        "content_filter" => FinishReason::ContentFilter,
-        _ => FinishReason::Stop,
-    }
-}
-
-fn finish_from_responses_incomplete(details: Option<&Value>) -> FinishReason {
-    match details
-        .and_then(|details| details.get("reason"))
-        .and_then(Value::as_str)
-    {
-        Some("content_filter") => FinishReason::ContentFilter,
-        Some("interrupted") => FinishReason::Cancelled,
-        // Keep the historical fallback for newer or provider-specific
-        // incomplete reasons that still mean the output was truncated.
-        _ => FinishReason::Length,
-    }
-}
-
-fn finish_from_anthropic(reason: Option<&str>) -> FinishReason {
-    match reason {
-        Some("tool_use") => FinishReason::ToolCalls,
-        Some("max_tokens") => FinishReason::Length,
-        Some("refusal") => FinishReason::Refusal,
-        Some("pause_turn") => FinishReason::PauseTurn,
-        _ => FinishReason::Stop,
-    }
-}
-
 fn status_from_finish(reason: FinishReason) -> ResponseStatus {
     match reason {
         FinishReason::Stop | FinishReason::ToolCalls => ResponseStatus::Completed,
@@ -1748,15 +1778,11 @@ mod usage_tests {
             Some("content_filter")
         );
         assert_eq!(
-            finish_from_responses_incomplete(Some(&serde_json::json!({
-                "reason": "interrupted"
-            }))),
+            responses_incomplete_reason(Some("interrupted")),
             FinishReason::Cancelled
         );
         assert_eq!(
-            finish_from_responses_incomplete(Some(&serde_json::json!({
-                "reason": "future_provider_reason"
-            }))),
+            responses_incomplete_reason(Some("future_provider_reason")),
             FinishReason::Length
         );
     }

@@ -86,13 +86,11 @@ import {
   MAX_PRICE_RATIO,
   aboutServerLabel,
   aboutUpdateHint,
-  channelIsPooled,
   channelKindLabel,
-  channelOnlineLabel,
+  channelStatusLabel,
   channelIsPlatformPooled,
   channelIsPlatformShareable,
   channelStateTone,
-  channelSwitchLabel,
   credentialStatusLabel,
   debugEmptyTargetText,
   debugProtocolOptions,
@@ -1794,9 +1792,8 @@ function ProductApp({
                   onSave={saveLocalChannelPriorities}
                   empty={t("supplier.noChannels")}
                   header={<>
-                    <span>{t("supplier.channel")}</span>
                     <span className="priority">{t("supplier.localPriority")}</span>
-                    <span>{t("supplier.switch")}</span>
+                    <span>{t("supplier.channel")}</span>
                     <span>{t("supplier.status")}</span>
                     <span>{t("supplier.model")}</span>
                     <span className="latency">{t("supplier.latency")}</span>
@@ -1809,15 +1806,15 @@ function ProductApp({
                     const routeStatus = channelIsPlatformPooled(channel) ? supplierRouteStatusForChannel(supplierStatus, channel.id) : undefined;
                     const routeDetail = supplierRouteStatusDetail(routeStatus);
                     const stateTone = channelStateTone(channel, health, supplierStatus, supplierStartingChannelId, pendingSupplierChannelIds);
-                    const runningLabel = channelOnlineLabel(channel, health, supplierStatus, pendingSupplierChannelIds);
+                    const statusLabel = channelStatusLabel(channel, health, supplierStatus, supplierStartingChannelId, pendingSupplierChannelIds);
                     const channelIssue = supplierChannelDiagnostic(channel, supplierStatus, pendingSupplierChannelIds);
-                    const statusTooltip = [runningLabel, channelIssue?.message, routeDetail]
+                    const statusTooltip = [statusLabel, channelIssue?.message, routeDetail]
                       .filter(Boolean).join(t("supplierRoute.detailSeparator"));
                     const routeAcceptedModelCount = routeStatus?.accepted_models?.length ?? 0;
                     const totalModelCount = supplierChannelModelCount(channel, health, routeStatus);
                     const onlineModelCount = routeStatus?.accepted_models
                       ? routeAcceptedModelCount
-                      : runningLabel === t("labels.channel.platformOnline")
+                      : statusLabel === t("labels.channel.platformOnline")
                         ? totalModelCount
                         : 0;
                     const modelCountLabel = totalModelCount > 0 ? `${onlineModelCount}/${totalModelCount}` : "-";
@@ -1826,6 +1823,7 @@ function ProductApp({
                     const displayName = sourceDriverDisplayName(driver, channel.name, channel.id);
                     return (
                       <>
+                        {priorityHandle}
                         <div className="channel-identity">
                           <BrandBadge {...sourceDriverCardPresentation(driver)} />
                           <div className="channel-main">
@@ -1833,15 +1831,10 @@ function ProductApp({
                             <small>{channelKindLabel(channel.kind)} · {modelDisplayName(channel.upstream_model || channel.public_model) || t("supplier.notSelected")}</small>
                           </div>
                         </div>
-                        {priorityHandle}
-                        <div className="channel-stat pool">
-                          <small>{t("supplier.switch")}</small>
-                          <span className={`channel-value-chip ${channelIsPooled(channel) ? "enabled" : "muted"}`}>{channelSwitchLabel(channel)}</span>
-                        </div>
                         <div className="channel-stat online">
                           <small>{t("supplier.status")}</small>
                           <span className={`channel-value-chip ${stateTone}`} title={statusTooltip}>
-                            <i className="channel-state" aria-hidden="true" />{runningLabel}
+                            <i className="channel-state" aria-hidden="true" />{statusLabel}
                           </span>
                         </div>
                         <div className="channel-stat models">

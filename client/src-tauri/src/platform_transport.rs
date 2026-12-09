@@ -48,7 +48,6 @@ enum HTTP3State {
 
 pub(crate) struct PlatformHttpTransport {
     tcp_client: crate::http_client::HttpClient,
-    tcp_stream_client: crate::http_client::HttpClient,
     http3_clients: StdMutex<HashMap<String, Client>>,
     http3_states: StdMutex<HashMap<String, HTTP3State>>,
     tcp_probes: StdMutex<HashSet<String>>,
@@ -57,14 +56,10 @@ pub(crate) struct PlatformHttpTransport {
 }
 
 impl PlatformHttpTransport {
-    pub(crate) fn new(
-        tcp_client: impl Into<crate::http_client::HttpClient>,
-        state: Arc<StdMutex<PlatformTransportSnapshot>>,
-    ) -> Self {
-        // Streaming requests deliberately have no total-duration timeout. They
-        // are still bounded by connect/read-inactivity timeouts, downstream
-        // cancellation, and the supplier protocol's inactivity watchdog.
-        let tcp_stream_client = crate::http_client::HttpClient::new(
+    pub(crate) fn new(state: Arc<StdMutex<PlatformTransportSnapshot>>) -> Self {
+        // Health, buffered requests and SSE share one pool. Apply total deadlines
+        // to individual buffered requests; an active stream may outlive one.
+        let tcp_client = crate::http_client::HttpClient::new(
             crate::http_client::PLATFORM_USE_SYSTEM_PROXY,
             || {
                 crate::http_client::proxy_policy(
@@ -77,10 +72,16 @@ impl PlatformHttpTransport {
                 )
             },
         )
-        .expect("platform streaming HTTP client");
+        .expect("platform HTTP client");
+        Self::with_tcp_client(tcp_client, state)
+    }
+
+    pub(crate) fn with_tcp_client(
+        tcp_client: crate::http_client::HttpClient,
+        state: Arc<StdMutex<PlatformTransportSnapshot>>,
+    ) -> Self {
         Self {
-            tcp_client: tcp_client.into(),
-            tcp_stream_client,
+            tcp_client,
             http3_clients: StdMutex::new(HashMap::new()),
             http3_states: StdMutex::new(HashMap::new()),
             tcp_probes: StdMutex::new(HashSet::new()),
@@ -114,12 +115,8 @@ impl PlatformHttpTransport {
         true
     }
 
-    pub(crate) fn tcp_client(&self, stream_requested: bool) -> &crate::http_client::HttpClient {
-        if stream_requested {
-            &self.tcp_stream_client
-        } else {
-            &self.tcp_client
-        }
+    pub(crate) fn tcp_client(&self) -> &crate::http_client::HttpClient {
+        &self.tcp_client
     }
 
     /// Send an idempotent platform control-plane GET through the same

@@ -244,13 +244,18 @@ describe("shared tool program selection", () => {
   });
 
   it("reports session-index warnings and continues batch removal after a tool fails", async () => {
-    setVisibleTools([]);
+    setVisibleTools(["gemini"]);
+    let geminiUnavailable = false;
     const removed = new Set<string>();
     const configured = new Set(["codex", "claude", "cline", "mimocode"]);
     const base = vi.mocked(invoke).getMockImplementation()!;
     vi.mocked(invoke).mockImplementation(async (command, args) => {
       if (command === "check_tool_config") {
         const tool = (args as { tool: string }).tool;
+        if (tool === "gemini") {
+          if (geminiUnavailable) throw new Error("current status unavailable");
+          return configStatus(tool, true, { program_located: "true" });
+        }
         return configStatus(tool, false, {
           program_located: String(configured.has(tool)),
           has_managed_config: String(configured.has(tool) && !removed.has(tool)),
@@ -267,7 +272,8 @@ describe("shared tool program selection", () => {
       return base(command, args);
     });
     const { result } = renderHook(() => useAppController());
-    await waitFor(() => expect(result.current.selectedChannel.id).toBe("program-fixture"));
+    await waitFor(() => expect(result.current.toolConfigStatuses.gemini?.already_configured).toBe(true));
+    geminiUnavailable = true;
     vi.mocked(invoke).mockClear();
 
     let batchPromise!: Promise<void>;
@@ -798,8 +804,9 @@ describe("shared tool program selection", () => {
       const { result } = renderHook(() => useAppController());
       let removal!: Promise<void>;
       act(() => { removal = result.current.removeToolConfig(tool, tool); });
+      expect(result.current.confirmDialog?.confirmText).toBe(tool === "workbuddy" ? "取消配置" : "恢复官方默认");
       expect(result.current.confirmDialog?.message).toContain({
-        codex: "ChatGPT", claude: "鉴权", "claude-desktop": "档案", gemini: "Google", workbuddy: "其他模型",
+        codex: "OpenAI", claude: "角色映射", "claude-desktop": "档案", gemini: "Google", workbuddy: "其他模型",
       }[tool]);
       expect(result.current.confirmDialog?.hint).toContain("自动关闭相关进程");
       expect(result.current.confirmDialog?.tone).not.toBe("danger");
@@ -838,5 +845,27 @@ describe("shared tool program selection", () => {
         await removal;
       });
     }
+  });
+
+  it("identifies inherited overrides after restoring an official connection", async () => {
+    setVisibleTools(["claude"]);
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "execute_tool_config_operation") return { result: configStatus("claude", false) };
+      if (command === "check_tool_config") return configStatus("claude", false, {
+        defined_environment_variables: "ANTHROPIC_BASE_URL,ANTHROPIC_AUTH_TOKEN",
+      });
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    let removal!: Promise<void>;
+    act(() => { removal = result.current.removeToolConfig("claude", "Claude Code"); });
+    await act(async () => result.current.resolveConfirmDialog(true));
+    await waitFor(() => expect(result.current.confirmDialog?.mode).toBe("notice"));
+    expect(result.current.confirmDialog?.hint).toContain("ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN");
+    await act(async () => {
+      result.current.resolveConfirmDialog(true);
+      await removal;
+    });
   });
 });

@@ -19,6 +19,15 @@ pub(crate) enum ResponseStatus {
     Refused,
 }
 
+impl ResponseStatus {
+    pub(crate) fn is_interrupted(self) -> bool {
+        matches!(
+            self,
+            Self::Incomplete | Self::Cancelled | Self::Refused | Self::Failed
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FinishReason {
@@ -75,6 +84,16 @@ pub(crate) struct CanonicalResponseV2 {
 }
 
 impl CanonicalResponseV2 {
+    /// Foreign protocols cannot mark an individual tool call as unfinished.
+    pub(crate) fn omit_unfinished_responses_tools(&mut self) {
+        if self.status.is_interrupted() {
+            self.blocks.retain(|block| match block {
+                ContentBlock::ToolCall(call) => call.has_complete_arguments(),
+                _ => true,
+            });
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), IrError> {
         validate_blocks(&self.blocks, "response")
     }

@@ -1329,6 +1329,7 @@
                     "model": "platform-model",
                     "store": false,
                     "stream": true,
+                    "stream_id": "tool-lane",
                     "input": [{"role": "user", "content": CANARY}]
                 })
                 .to_string()
@@ -1358,6 +1359,15 @@
             }
         }
         assert!(custom_call_seen, "the platform response must preserve the tool call");
+
+        // A public control must not allocate a private turn or consume the saved tool result.
+        let steer = serde_json::json!({"type":"response.steer","previous_response_id":"resp-platform-tool","input":"use the saved result"});
+        client.send(WsMessage::Text(steer.to_string().into())).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), client.next()).await.unwrap().unwrap().unwrap();
+        let reply: serde_json::Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+        assert_eq!(reply["type"], "response.steer.failed");
+        assert_eq!(reply["steer"]["previous_response_id"], "resp-platform-tool");
+        assert_eq!(reply["stream_id"], "tool-lane");
 
         client
             .send(WsMessage::Text(
@@ -2329,7 +2339,7 @@
             let (mut start, _) = listener.accept().await.expect("accept upload start");
             let start_request = read_raw_http_request(&mut start).await;
             assert_eq!(start_request.method, "POST");
-            assert_eq!(start_request.target, "/upload/v1beta/files");
+            assert_eq!(start_request.target, "/gateway/upload/v1beta/files");
             assert!(start_request
                 .headers
                 .to_ascii_lowercase()
@@ -2339,7 +2349,7 @@
                 .to_ascii_lowercase()
                 .contains("x-goog-upload-command: start\r\n"));
             let upstream_upload_url =
-                format!("http://{upstream_address}/upload/v1beta/files?upload_id=private-session");
+                format!("http://{upstream_address}/gateway/upload/v1beta/files?upload_id=private-session");
             start
                 .write_all(
                     format!(
@@ -2355,7 +2365,7 @@
             assert_eq!(upload_request.method, "POST");
             assert_eq!(
                 upload_request.target,
-                "/upload/v1beta/files?upload_id=private-session"
+                "/gateway/upload/v1beta/files?upload_id=private-session"
             );
             assert_eq!(upload_request.body, b"media-bytes");
             let lower_headers = upload_request.headers.to_ascii_lowercase();
@@ -2383,7 +2393,7 @@
             assert_eq!(metadata_request.method, "GET");
             assert_eq!(
                 metadata_request.target,
-                "/v1beta/files/gemini_owned?view=FULL"
+                "/gateway/v1beta/files/gemini_owned?view=FULL"
             );
             assert!(metadata_request
                 .headers
@@ -2424,8 +2434,11 @@
         let mut channel = gemini_api_channel(
             "gemini-file-channel",
             "gemini-test",
-            &format!("http://{upstream_address}"),
+            &format!("http://{upstream_address}/gateway/v1beta"),
         );
+        for wrong_mount in ["/upload/session", "/gateway2/upload/session", "/gateway/upload/../private"] {
+            assert!(validate_gemini_upload_session_url(&channel, &format!("http://{upstream_address}{wrong_mount}")).is_err());
+        }
         channel.upstream_api_key = "gemini-upstream-key".to_string();
         config.channels = vec![channel];
         let shared = Arc::new(ProxyShared::from_config(

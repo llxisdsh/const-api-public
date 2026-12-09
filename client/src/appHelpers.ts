@@ -983,7 +983,7 @@ export function utf8ByteLength(value: string) {
 export function accessTestRequestPath(protocol: string, model: string) {
   if (protocol === "openai_chat") return "/v1/chat/completions";
   if (protocol === "anthropic_messages") return "/anthropic/v1/messages";
-  if (protocol === "gemini_native") return `/gemini/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+  if (protocol === "gemini_native") return `/gemini/v1/models/${encodeURIComponent(model)}:generateContent`;
   return "/v1/responses";
 }
 
@@ -1140,13 +1140,18 @@ export function defaultSurfaceOperationUrl(baseUrl: string, surface: ApiSurface,
         count_tokens: "/v1/messages/count_tokens",
       } as Record<string, string>)[operation]
       : ({
-        list_models: "/v1beta/models",
-        get_model: "/v1beta/models/{model}",
-        generate_content: "/v1beta/models/{model}:generateContent",
-        stream_generate_content: "/v1beta/models/{model}:streamGenerateContent",
-        count_tokens: "/v1beta/models/{model}:countTokens",
-        embed_content: "/v1beta/models/{model}:embedContent",
+        list_models: "/v1/models",
+        get_model: "/v1/models/{model}",
+        generate_content: "/v1/models/{model}:generateContent",
+        stream_generate_content: "/v1/models/{model}:streamGenerateContent",
+        count_tokens: "/v1/models/{model}:countTokens",
+        embed_content: "/v1/models/{model}:embedContent",
       } as Record<string, string>)[operation];
+  if (surface === "gemini" && path) {
+    const root = base.replace(/\/v1beta\/openai$/, "");
+    if (/\/v1(?:beta)?$/.test(root)) return root + path.slice("/v1".length);
+    return root + path;
+  }
   return `${base}${path ?? ""}`;
 }
 
@@ -1414,10 +1419,6 @@ export function capabilityFeatureLabels(profile: ChannelCapabilityProfile) {
     labels.push(tool);
   }
   return labels.length > 0 ? labels : [tr("labels.capability.base")];
-}
-
-export function channelSwitchLabel(channel: ChannelConfig) {
-  return channelIsPooled(channel) ? tr("labels.channel.enabled") : tr("labels.channel.disabled");
 }
 
 export function supplierChannelModelCount(
@@ -1881,8 +1882,9 @@ export function channelStateTone(
   startingChannelId?: string | null,
   pendingChannelIds: string[] = [],
 ) {
+  if (startingChannelId === channel.id) return "pending";
   if (!channelIsPooled(channel)) return "muted";
-  if (startingChannelId === channel.id || pendingChannelIds.includes(channel.id)) return "pending";
+  if (pendingChannelIds.includes(channel.id)) return "pending";
   const channelTransport = supplierChannelTransportForChannel(supplierStatus, channel.id);
   const transportOnline = isEstablishedSupplierTransport(channelTransport?.active_transport);
   const platformOnline = channelIsPlatformPooled(channel) && transportOnline && channelTransport?.platform_registered === true;
@@ -1901,13 +1903,15 @@ export function channelStateTone(
   return "bad";
 }
 
-export function channelOnlineLabel(
+export function channelStatusLabel(
   channel: ChannelConfig,
   health: SupplierChannelHealth | undefined,
   supplierStatus: SupplierStatus,
+  startingChannelId?: string | null,
   pendingChannelIds: string[] = [],
 ) {
-  if (!channelIsPooled(channel)) return tr("labels.channel.offline");
+  if (startingChannelId === channel.id) return tr("supplier.enabling");
+  if (!channelIsPooled(channel)) return tr("labels.channel.disabled");
   if (pendingChannelIds.includes(channel.id)) return tr("labels.channel.checking");
   if (supplierStatus.starting && !health) return tr("labels.channel.checking");
   const channelTransport = supplierChannelTransportForChannel(supplierStatus, channel.id);

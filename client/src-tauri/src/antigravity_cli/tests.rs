@@ -28,6 +28,8 @@ pub(crate) fn platform_fixture_channel(home: &Path) -> ChannelConfig {
 }
 
 impl MockCli {
+    pub(super) const WARM_SLOTS: usize = 8;
+
     fn new(home: &Path) -> Self {
         let name = if cfg!(windows) { "node.exe" } else { "node" };
         let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
@@ -330,7 +332,11 @@ async fn antigravity_agy_buffered_and_streamed_turns_use_the_selected_model_and_
                 let (sender,mut rx) = mpsc::channel(64);
                 let answer = supplier::forward_antigravity_subscription_stream_request(&client,&config,"offline",
                     "/v1/responses",&input.to_string(),&sender,None).await.unwrap();
-                assert!(answer.is_none());
+                if let Some(payload) = answer {
+                    let code = payload.get("error_kind").and_then(Value::as_str).unwrap_or("unspecified");
+                    let status = SurfaceEnvelope::from_payload(&payload).unwrap().status;
+                    panic!("expected streamed {expected}, received buffered status {status:?} ({code})");
+                }
                 drop(sender);
                 let mut chunks = String::new();
                 let mut kinds = Vec::new();
@@ -1161,7 +1167,7 @@ async fn antigravity_agy_channel_system_prefix_scopes_resumes_and_cleanup_preser
             assert_eq!(terminal.kind, "stream_end");
             assert!(terminal.payload["upstream_usage"]["input_tokens"].as_u64().unwrap() > 0);
             let methods = std::fs::read_to_string(home.join("fixture-methods")).unwrap();
-            assert_eq!(methods.lines().filter(|line| *line == "session/resume").count(), 1);
+            assert!(!methods.lines().any(|line| line == "session/resume"));
         }).await;
     }).await;
 }
@@ -1303,7 +1309,8 @@ async fn antigravity_agy_seeds_a_long_cold_turn_then_streams_only_the_new_turn()
             assert_eq!(last, "stream_end");
             let trace = std::fs::read_to_string(home.join("fixture-methods")).unwrap();
             assert_eq!(trace.lines().filter(|s| *s == "session/new").count(), 1);
-            assert_eq!(trace.lines().filter(|s| *s == "session/resume").count(), 1);
+            assert_eq!(trace.lines().filter(|s| *s == "initialize").count(), 1);
+            assert!(!trace.lines().any(|s| s == "session/resume"));
             assert_eq!(trace.lines().filter(|s| *s == "session/prompt").count(), 4);
             let (partial, attempts) = crate::upstream_transport::with_probe_budget(1,
                 supplier::forward_subscription_supplier_request(&reqwest::Client::new(), &config,
@@ -1317,10 +1324,13 @@ async fn antigravity_agy_seeds_a_long_cold_turn_then_streams_only_the_new_turn()
             let rows = supplier::read_subscription_usage_records(2000, Some(started_ms - 1)).unwrap();
             let mut usage: Vec<_> = rows.iter()
                 .filter(|row| row["channel_id"] == config.channel_id && row["status"] == 200)
-                .map(|row| (row["agy_reused_turns"].as_u64(), row["cache_read_tokens"].as_u64()))
+                .map(|row| {
+                    assert!(row["agy_prepare_ms"].as_u64().unwrap() <= row["agy_first_text_ms"].as_u64().unwrap());
+                    (row["agy_reused_turns"].as_u64(), row["cache_read_tokens"].as_u64(), row["agy_session_mode"].as_str())
+                })
                 .collect();
             usage.sort_unstable();
-            assert_eq!(usage, [(Some(0), Some(5)), (Some(2), Some(3))]);
+            assert_eq!(usage, [(Some(0), Some(5), Some("new")), (Some(2), Some(3), Some("live"))]);
         }).await;
     }).await;
 }
@@ -1353,7 +1363,14 @@ async fn antigravity_agy_branches_callers_lost_sessions_and_seed_failures_stay_i
                 assert_eq!(scoped_messages(&config, &restored, CALLER_A).await.0, 200);
                 let trace_file = home.join("fixture-methods");
                 let trace = std::fs::read_to_string(&trace_file).unwrap();
-                assert_eq!(trace.lines().filter(|s| *s == "session/resume").count(), 2);
+                assert_eq!(trace.lines().filter(|s| *s == "session/resume").count(), 1);
+                for marker in ["fixture-late-message", "fixture-late-malformed"] {
+                    let first = messages(&format!("first-user-marker {marker}"));
+                    assert_eq!(scoped_messages(&config, &first, CALLER_A).await.0, 200);
+                    let next = follow(&first, json!("hello world"), "verify-cold");
+                    assert_eq!(scoped_messages(&config, &next, CALLER_A).await.0, 200);
+                }
+                let trace = std::fs::read_to_string(&trace_file).unwrap();
                 let declined =
                     messages(&format!("fixture-seed-refused {}", "x".repeat(145 * 1024)));
                 let (status, error) = scoped_messages(&config, &declined, CALLER_A).await;
@@ -1390,8 +1407,234 @@ async fn antigravity_agy_resumes_confirmed_tool_handoff_with_the_callers_real_re
             ]);
             assert_eq!(scoped_messages(&config,&request,CALLER_A).await.0,200);
             let trace = std::fs::read_to_string(home.join("fixture-methods")).unwrap();
-            assert_eq!(trace.lines().filter(|s| *s == "session/resume").count(),1);
+            assert_eq!(trace.lines().filter(|s| *s == "initialize").count(),1);
+            assert_eq!(trace.lines().filter(|s| *s == "session/resume").count(),0);
             assert_eq!(trace.lines().filter(|s| *s == "session/prompt").count(),2);
         }).await;
     }).await;
+}
+
+#[tokio::test]
+async fn antigravity_agy_does_not_reuse_an_unconfirmed_tool_turn_or_replay_a_dispatched_prompt() {
+    crate::tool_config::with_temp_home_async(|home| async move {
+        TEST_CLI
+            .scope(MockCli::new(&home), async {
+                let config = crate::supplier_from_channel(&channel(&home));
+                std::fs::write(home.join("fixture-methods.unconfirmed-cancel"), "").unwrap();
+                let mut first = messages("first-user-marker weather");
+                first["tools"] =
+                    json!([{"name":"weather","input_schema":{"type":"object","properties":{}}}]);
+                let (status, answer) = scoped_messages(&config, &first, CALLER_A).await;
+                assert_eq!(status, 200);
+                let call = answer["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|p| p["type"] == "tool_use")
+                    .unwrap();
+                first["messages"].as_array_mut().unwrap().extend([
+                    json!({"role":"assistant","content":answer["content"]}),
+                    json!({"role":"user","content":[{"type":"tool_result","tool_use_id":call["id"],
+                    "content":"client-result-fixture verify-cold"}]}),
+                ]);
+                assert_eq!(scoped_messages(&config, &first, CALLER_A).await.0, 200);
+                let trace = || std::fs::read_to_string(home.join("fixture-methods")).unwrap();
+                assert_eq!(trace().lines().filter(|s| *s == "session/new").count(), 2);
+
+                let first = messages("first-user-marker before disconnect");
+                assert_eq!(scoped_messages(&config, &first, CALLER_A).await.0, 200);
+                let before = trace();
+                let interrupted = follow(&first, json!("hello world"), "verify-delta interrupt");
+                assert_eq!(
+                    scoped_messages(&config, &interrupted, CALLER_A).await.0,
+                    502
+                );
+                let all = trace();
+                let methods: Vec<_> = all[before.len()..].lines().collect();
+                assert_eq!(
+                    methods.iter().filter(|m| **m == "session/prompt").count(),
+                    1
+                );
+                assert!(!methods.contains(&"initialize"));
+            })
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn antigravity_agy_evicts_to_disk_and_rechecks_the_channel_before_warm_reuse() {
+    crate::tool_config::with_temp_home_async(|home| async move {
+        TEST_CLI
+            .scope(MockCli::new(&home), async {
+                let channel = channel(&home);
+                let config = crate::supplier_from_channel(&channel);
+                let first = messages("first-user-marker oldest");
+                assert_eq!(scoped_messages(&config, &first, CALLER_A).await.0, 200);
+                let second = messages("first-user-marker second oldest");
+                assert_eq!(scoped_messages(&config, &second, CALLER_A).await.0, 200);
+                let trace = || std::fs::read_to_string(home.join("fixture-methods")).unwrap();
+                for n in 0..MockCli::WARM_SLOTS - 1 {
+                    let other = messages(&format!("other conversation {n}"));
+                    assert_eq!(scoped_messages(&config, &other, CALLER_A).await.0, 200);
+                    if n == 3 {
+                        // Six sessions are parked. A four-slot pool would already
+                        // have evicted the second conversation from memory.
+                        let before = trace();
+                        let next = follow(&second, json!("hello world"), "verify-delta");
+                        assert_eq!(scoped_messages(&config, &next, CALLER_A).await.0, 200);
+                        let after = trace();
+                        let calls: Vec<_> = after[before.len()..].lines().collect();
+                        assert!(calls.contains(&"session/list"));
+                        assert!(!calls.contains(&"initialize"));
+                    }
+                }
+                let next = follow(&first, json!("hello world"), "verify-delta");
+                assert_eq!(scoped_messages(&config, &next, CALLER_A).await.0, 200);
+                assert_eq!(
+                    trace().lines().filter(|s| *s == "session/resume").count(),
+                    1
+                );
+
+                let owned = messages("first-user-marker before signing in again");
+                assert_eq!(scoped_messages(&config, &owned, CALLER_A).await.0, 200);
+                let path =
+                    crate::detection::managed_subscription_credential_path(&channel).unwrap();
+                let mut credential = crate::detection::read_subscription_credential(&path).unwrap();
+                credential["refresh_token"] = "fixture-new-owner".into();
+                crate::detection::write_subscription_credential_atomically(&path, &credential)
+                    .unwrap();
+                let before = trace();
+                let next = follow(&owned, json!("hello world"), "verify-cold");
+                assert_eq!(scoped_messages(&config, &next, CALLER_A).await.0, 200);
+                let methods = trace();
+                let methods = &methods[before.len()..];
+                assert!(methods.lines().any(|s| s == "session/new"));
+                assert!(!methods.lines().any(|s| s == "session/resume"));
+                let managed = crate::detection::read_subscription_credential(&path).unwrap();
+                assert_eq!(managed["refresh_token"], "fixture-new-owner");
+            })
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn antigravity_agy_reactivates_only_a_confirmed_session_and_current_menu() {
+    crate::tool_config::with_temp_home_async(|home| async move {
+        TEST_CLI.scope(MockCli::new(&home), async {
+            let channel = channel(&home);
+            let config = crate::supplier_from_channel(&channel);
+            std::fs::write(home.join("fixture-methods.legacy-menu"), "").unwrap();
+            let mut legacy = Session::open(&channel, None, false).await.unwrap();
+            let high = r#"{"reasoning_effort":"high"}"#;
+            legacy.choose_model("fixture-legacy", high).await.unwrap();
+            assert_eq!(legacy.info["configOptions"][1]["currentValue"], "high");
+            legacy.call("session/prompt", json!({"sessionId":legacy.id,
+                "prompt":[{"type":"text","text":"verify-depth=fixture-legacy:high fixture-active-menu"}]})).await.unwrap();
+            assert_eq!(legacy.info["configOptions"][0]["currentValue"], "fixture-default");
+            legacy.choose_model("fixture-legacy", high).await.unwrap();
+            assert_eq!(legacy.info["configOptions"][0]["currentValue"], "fixture-legacy");
+            legacy.finish().await.unwrap();
+            let trace = || std::fs::read_to_string(home.join("fixture-methods")).unwrap();
+            let first = messages("first-user-marker fixture-active-menu");
+            assert_eq!(scoped_messages(&config, &first, CALLER_A).await.0, 200);
+            let before = trace();
+            let next = follow(&first, json!("hello world"), "verify-delta");
+            assert_eq!(scoped_messages(&config, &next, CALLER_A).await.0, 200);
+            let methods = trace();
+            assert!(methods[before.len()..].lines().any(|s| s == "session/set_config_option"));
+            assert!(!methods[before.len()..].lines().any(|s| s == "initialize"));
+
+            for behavior in ["missing", "wrong-id", "paged", "hang"] {
+                let first = messages(&format!("first-user-marker check {behavior}"));
+                assert_eq!(scoped_messages(&config, &first, CALLER_A).await.0, 200);
+                std::fs::write(home.join("fixture-methods.list-behavior"), behavior).unwrap();
+                let before = trace();
+                let paged = behavior == "paged";
+                let next = follow(&first, json!("hello world"), if paged { "verify-delta" } else { "verify-cold" });
+                assert_eq!(scoped_messages(&config, &next, CALLER_A).await.0, 200, "{behavior}");
+                let methods = trace();
+                let methods: Vec<_> = methods[before.len()..].lines().collect();
+                assert_eq!(methods.contains(&"session/resume"), paged, "{behavior}");
+                assert_eq!(methods.contains(&"session/new"), !paged, "{behavior}");
+                assert_eq!(methods.iter().filter(|m| **m == "session/prompt").count(), 1);
+                assert!(!methods.contains(&"hung-graceful-close"));
+            }
+        }).await;
+    }).await;
+}
+
+#[tokio::test]
+async fn antigravity_agy_drains_idle_processes_concurrently() {
+    crate::tool_config::with_temp_home_async(|home| async move {
+        TEST_CLI
+            .scope(MockCli::new(&home), async {
+                let config = crate::supplier_from_channel(&channel(&home));
+                for i in 0..3 {
+                    let first = messages(&format!("independent fixture {i}"));
+                    assert_eq!(scoped_messages(&config, &first, CALLER_A).await.0, 200);
+                }
+                std::fs::write(home.join("fixture-methods.shutdown-barrier"), "3").unwrap();
+                continuation::clear_idle_workspaces().await;
+                let trace = std::fs::read_to_string(home.join("fixture-methods")).unwrap();
+                assert_eq!(trace.lines().filter(|s| *s == "graceful-exit").count(), 3);
+            })
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn antigravity_agy_parks_without_a_token_and_recovers_an_exited_process() {
+    use continuation::{Running, Saved};
+    use tools::ToolCatalog;
+    crate::tool_config::with_temp_home_async(|home| async move {
+        TEST_CLI
+            .scope(MockCli::new(&home), async {
+                let channel = channel(&home);
+                let session = Session::open(&channel, None, false).await.unwrap();
+                let token = session.account.home.token_file();
+                let workspace = session.account.home.workspace.clone();
+                assert!(token.is_file());
+                let Some(Saved::Running(mut live)) = (Running {
+                    session,
+                    bridge: None,
+                })
+                .finish_turn(true)
+                .await
+                else {
+                    panic!("the confirmed session should stay live")
+                };
+                assert!(!token.exists());
+                live.session.child.kill().await.unwrap();
+                let active = Running::open(
+                    &channel,
+                    ToolCatalog::new(vec![]),
+                    false,
+                    Some(Saved::Running(live)),
+                )
+                .await
+                .ok()
+                .expect("restore the confirmed workspace");
+                assert_eq!(active.session.mode.as_str(), "resume");
+                assert!(token.is_file());
+                assert_eq!(active.session.account.home.workspace, workspace);
+                active.session.finish().await.unwrap();
+                assert!(!token.exists());
+
+                // Older ACP peers may offer resume but no read-only session check.
+                std::fs::write(home.join("fixture-methods.no-list"), "").unwrap();
+                let session = Session::open(&channel, None, false).await.unwrap();
+                let saved = (Running {
+                    session,
+                    bridge: None,
+                })
+                .finish_turn(true)
+                .await;
+                assert!(matches!(saved, Some(Saved::Disk(_))));
+            })
+            .await;
+    })
+    .await;
 }

@@ -290,7 +290,7 @@ fn http_subscription_probe_request(
         ),
         crate::protocol::kind::ProtocolKind::GeminiNative => (
             format!(
-                "/gemini/v1beta/models/{}:generateContent",
+                "/gemini/v1/models/{}:generateContent",
                 urlencoding::encode(model)
             ),
             serde_json::json!({
@@ -881,7 +881,7 @@ mod channel_probe_tests {
             ("claude-haiku-5-5", "/anthropic/v1/messages", "max_tokens"),
             (
                 "gemini-3.1-pro",
-                "/gemini/v1beta/models/gemini-3.1-pro:generateContent",
+                "/gemini/v1/models/gemini-3.1-pro:generateContent",
                 "contents",
             ),
             ("minimax-m3", "/v1/chat/completions", "messages"),

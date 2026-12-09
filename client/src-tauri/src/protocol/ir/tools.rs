@@ -192,6 +192,17 @@ pub(crate) struct ToolCall {
 }
 
 impl ToolCall {
+    pub(crate) fn has_complete_arguments(&self) -> bool {
+        self.status == ItemStatus::Completed
+            && match self.kind {
+                ToolKind::Custom => self.raw_arguments.is_some(),
+                _ => self
+                    .arguments
+                    .as_ref()
+                    .is_some_and(serde_json::Value::is_object),
+            }
+    }
+
     #[cfg(test)]
     pub(crate) fn function(
         id: impl Into<String>,

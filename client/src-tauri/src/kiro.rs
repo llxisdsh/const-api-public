@@ -448,6 +448,7 @@ pub(crate) fn quota_windows(value: &Value, now: i64) -> Result<Vec<QuotaWindow>>
             checked_at_unix: now,
             model: None,
             token_type: None,
+            ..Default::default()
         });
     }
     Ok(windows)

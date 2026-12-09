@@ -6,7 +6,8 @@ pub(crate) async fn response_from_target_as_inbound(
     stream_requested: bool,
     tool_mapping: crate::protocol::conversion::ToolWireMap,
 ) -> Result<warp::reply::Response> {
-    let status = warp::http::StatusCode::from_u16(resp.status().as_u16())?;
+    let mut status = warp::http::StatusCode::from_u16(resp.status().as_u16())?;
+    let mut interrupted = false;
     let mut headers = resp.headers().clone();
     let content_type = response_content_type(&resp);
     if status.is_success() && stream_requested && content_type.contains("event-stream") {
@@ -78,7 +79,9 @@ pub(crate) async fn response_from_target_as_inbound(
                 reqwest::header::CONTENT_TYPE,
                 reqwest::header::HeaderValue::from_static("application/json"),
             );
-            sse_body_from_target_as_inbound_with_report_with_tools(&raw, inbound_protocol, target_protocol, model, &tool_mapping)?.body
+            let converted = sse_body_from_target_as_inbound_with_report_with_tools(&raw, inbound_protocol, target_protocol, model, &tool_mapping)?;
+            interrupted = converted.interrupted;
+            converted.body
         }
     } else if stream_requested {
         headers.insert(
@@ -91,9 +94,17 @@ pub(crate) async fn response_from_target_as_inbound(
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("application/json"),
         );
-        response_body_from_target_as_inbound_with_report_with_tools(&raw, inbound_protocol, target_protocol, model, &tool_mapping)?.body
+        let converted = response_body_from_target_as_inbound_with_report_with_tools(&raw, inbound_protocol, target_protocol, model, &tool_mapping)?;
+        interrupted = converted.interrupted;
+        converted.body
     };
+    if interrupted {
+        status = warp::http::StatusCode::from_u16(499)?;
+    }
     let mut response = response_from_body(status, &headers, body.into())?;
+    if interrupted {
+        response.extensions_mut().insert(LocalRetryForbidden);
+    }
     if let Some(payload) = failure_payload.as_ref() {
         attach_local_model_failure_evidence(&mut response, payload);
     }
@@ -149,6 +160,10 @@ impl InboundSseStreamConverter {
             Self::Passthrough => None,
             Self::Canonical(converter) => converter.failure().map(ToString::to_string),
         }
+    }
+
+    pub(crate) fn interrupted(&self) -> bool {
+        matches!(self, Self::Canonical(converter) if converter.interrupted)
     }
 
     pub(crate) fn take_notices(
@@ -218,7 +233,8 @@ where
                     Ok(chunk) => {
                         let converted = converter.push(&chunk);
                         if !converted.is_empty() {
-                            return Some((Ok(converted), (stream, converter, false)));
+                            let done = converter.interrupted();
+                            return Some((Ok(converted), (stream, converter, done)));
                         }
                     }
                     Err(error) => return Some((Err(error), (stream, converter, true))),
@@ -234,6 +250,41 @@ where
 pub(crate) struct ReportedResponseConversion {
     pub(crate) body: String,
     pub(crate) faults: Vec<ImprovementFault>,
+    pub(crate) interrupted: bool,
+}
+
+fn buffered_response_conversion(
+    result: std::result::Result<
+        crate::protocol::NonStreamConversion,
+        crate::protocol::ProtocolFacadeError,
+    >,
+    upstream: crate::protocol::kind::ProtocolKind,
+    caller: crate::protocol::kind::ProtocolKind,
+    model: &str,
+    mut faults: Vec<ImprovementFault>,
+) -> Result<ReportedResponseConversion> {
+    let converted = match result {
+        Ok(converted) => converted,
+        Err(error) if error.code() == "response_interrupted" => {
+            return Ok(ReportedResponseConversion {
+                body: crate::protocol::adapters::interrupted_response_body(caller).to_string(),
+                faults,
+                interrupted: true,
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
+    faults.extend(improvement_faults_from_conversion_plan(
+        &converted.plan,
+        upstream.as_str(),
+        caller.as_str(),
+        model,
+    ));
+    Ok(ReportedResponseConversion {
+        body: serde_json::to_string(&converted.body)?,
+        faults,
+        interrupted: false,
+    })
 }
 
 pub(crate) fn improvement_faults_from_stream_notices(
@@ -329,6 +380,7 @@ pub(crate) fn response_body_from_target_as_inbound_with_report_with_tools(
         return Ok(ReportedResponseConversion {
             body: raw.to_string(),
             faults: Vec::new(),
+            interrupted: false,
         });
     }
     let value = serde_json::from_str(raw)?;
@@ -339,23 +391,58 @@ pub(crate) fn response_body_from_target_as_inbound_with_report_with_tools(
         let mut response = crate::protocol::decode_response(target, &value, &source_context)?;
         tool_mapping.restore_response(&mut response)?;
         crate::protocol::convert_canonical_response(target, inbound, response, &value, &source_context, &inbound_context)
-    }
-    .map_err(|error| anyhow!("{}: {error}", error.code()))?;
-    let faults = improvement_faults_from_conversion_plan(
-        &converted.plan,
-        target.as_str(),
-        inbound.as_str(),
-        model,
-    );
-    Ok(ReportedResponseConversion {
-        body: serde_json::to_string(&converted.body)?,
-        faults,
-    })
+    };
+    buffered_response_conversion(converted, target, inbound, model, Vec::new())
 }
 
 #[cfg(test)]
 mod http_error_projection_tests {
     use super::*;
+    #[tokio::test]
+    async fn local_buffered_interruption_preserves_native_item_or_returns_caller_error() {
+        let body = serde_json::json!({"id":"resp-1","model":"model","status":"incomplete",
+            "incomplete_details":{"reason":"steered"},"output":[{"type":"function_call","name":"lookup",
+            "call_id":"call-1","arguments":"{","status":"incomplete"}]});
+        let sse = format!(
+            "data: {}\n\n",
+            serde_json::json!({"type":"response.incomplete","response":body})
+        );
+        let buffered =
+            sse_body_from_target_as_inbound(&sse, "openai_responses", "openai_responses", "model")
+                .unwrap();
+        let native: serde_json::Value = serde_json::from_str(&buffered).unwrap();
+        assert_eq!(native["output"][0]["arguments"], "{");
+        assert_eq!(native["output"][0]["status"], "incomplete");
+        for (mime, entity) in [
+            ("application/json", body.to_string()),
+            ("text/event-stream", sse),
+        ] {
+            let upstream = warp::http::Response::builder()
+                .header("content-type", mime)
+                .body(entity)
+                .unwrap()
+                .into();
+            let response = response_from_target_as_inbound(
+                upstream,
+                "gemini_native",
+                "openai_responses",
+                "model",
+                false,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status().as_u16(), 499);
+            assert!(response.extensions().get::<LocalRetryForbidden>().is_some());
+            let bytes = http_body_util::BodyExt::collect(response.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(value["error"]["status"], "CANCELLED");
+        }
+    }
+
     #[test]
     fn cross_protocol_errors_keep_the_http_status_and_plain_unknown_bodies_stay_raw() {
         let projected = upstream_http_error_for_inbound(
@@ -418,8 +505,10 @@ pub(crate) fn sse_body_from_target_as_inbound_with_report_with_tools(
     let target = crate::protocol::kind::ProtocolKind::parse(target_protocol)?;
     let (mut response, notices) =
         canonical_response_from_target_sse_with_notices(raw.as_bytes(), target, model)?;
-    if inbound != target { tool_mapping.restore_response(&mut response)?; }
-    let mut faults = improvement_faults_from_stream_notices(
+    if inbound != target {
+        tool_mapping.restore_response(&mut response)?;
+    }
+    let faults = improvement_faults_from_stream_notices(
         notices,
         target.as_str(),
         inbound.as_str(),
@@ -442,6 +531,7 @@ pub(crate) fn sse_body_from_target_as_inbound_with_report_with_tools(
         return Ok(ReportedResponseConversion {
             body: serde_json::to_string(&body)?,
             faults,
+            interrupted: false,
         });
     }
     let (source_context, inbound_context) = response_contexts(target, inbound, model);
@@ -452,18 +542,8 @@ pub(crate) fn sse_body_from_target_as_inbound_with_report_with_tools(
         &serde_json::Value::Null,
         &source_context,
         &inbound_context,
-    )
-    .map_err(|error| anyhow!("{}: {error}", error.code()))?;
-    faults.extend(improvement_faults_from_conversion_plan(
-        &converted.plan,
-        target.as_str(),
-        inbound.as_str(),
-        model,
-    ));
-    Ok(ReportedResponseConversion {
-        body: serde_json::to_string(&converted.body)?,
-        faults,
-    })
+    );
+    buffered_response_conversion(converted, target, inbound, model, faults)
 }
 
 #[cfg(test)]
@@ -482,7 +562,6 @@ pub(crate) fn sse_body_from_target_body_as_inbound(
     .body)
 }
 
-#[cfg(test)]
 pub(crate) fn sse_body_from_target_body_as_inbound_with_report(
     raw: &str,
     inbound_protocol: &str,
@@ -510,7 +589,12 @@ pub(crate) fn sse_body_from_target_body_as_inbound_with_report_with_tools(
     let value = serde_json::from_str(raw)?;
     let mut response = crate::protocol::decode_response(target, &value, &source_context)
         .map_err(|error| anyhow!("{}: {error}", error.code()))?;
-    if inbound != target { tool_mapping.restore_response(&mut response)?; }
+    if inbound != target {
+        if target == crate::protocol::kind::ProtocolKind::OpenAiResponses {
+            response.omit_unfinished_responses_tools();
+        }
+        tool_mapping.restore_response(&mut response)?;
+    }
     let (events, mut notices) =
         crate::protocol::stream::events_from_response_with_notices(&response)?;
     notices.extend(crate::protocol::stream::stream_rendering_notices(
@@ -525,6 +609,8 @@ pub(crate) fn sse_body_from_target_body_as_inbound_with_report_with_tools(
     Ok(ReportedResponseConversion {
         body: render_events_with_source(&events, target, inbound, model)?,
         faults,
+        interrupted: inbound != crate::protocol::kind::ProtocolKind::OpenAiResponses
+            && response.finish.reason == crate::protocol::ir::FinishReason::Cancelled,
     })
 }
 
@@ -538,26 +624,25 @@ pub(crate) fn canonical_stream_events_from_target_sse(
     parse_stream_events(raw.as_bytes(), target, model)
 }
 
-pub(crate) struct ReportedCanonicalStreamEvents {
-    pub(crate) events: Vec<crate::protocol::ir::CanonicalStreamEvent>,
-    pub(crate) faults: Vec<ImprovementFault>,
-}
-
-pub(crate) fn canonical_stream_events_from_target_sse_with_report(
+pub(crate) fn sse_stream_from_target_as_inbound_with_report(
     raw: &str,
     inbound_protocol: &str,
     target_protocol: &str,
     model: &str,
-) -> Result<ReportedCanonicalStreamEvents> {
-    let inbound = crate::protocol::kind::ProtocolKind::parse(inbound_protocol)?;
-    let target = crate::protocol::kind::ProtocolKind::parse(target_protocol)?;
-    let (events, notices) = parse_stream_events_with_notices(raw.as_bytes(), target, model)?;
-    Ok(ReportedCanonicalStreamEvents {
-        events,
+) -> Result<ReportedResponseConversion> {
+    let mut converter = inbound_sse_stream_converter(inbound_protocol, target_protocol, model)?;
+    let mut output = converter.push(raw.as_bytes()).to_vec();
+    output.extend_from_slice(&converter.finish());
+    if let Some(error) = converter.failure() {
+        return Err(anyhow!(error));
+    }
+    Ok(ReportedResponseConversion {
+        body: String::from_utf8(output)?,
+        interrupted: converter.interrupted(),
         faults: improvement_faults_from_stream_notices(
-            notices,
-            target.as_str(),
-            inbound.as_str(),
+            converter.take_notices(),
+            target_protocol,
+            inbound_protocol,
             model,
         ),
     })
@@ -573,6 +658,7 @@ pub(crate) fn sse_from_canonical_stream_events(
     render_events_with_source(events, None, inbound, model)
 }
 
+#[cfg(test)]
 pub(crate) fn sse_from_canonical_stream_events_with_source(
     events: &[crate::protocol::ir::CanonicalStreamEvent],
     source_protocol: &str,
@@ -629,12 +715,12 @@ fn canonical_response_from_target_sse_with_notices(
     crate::protocol::ir::CanonicalResponseV2,
     Vec<crate::protocol::stream::StreamConversionNotice>,
 )> {
-    let (events, notices) = parse_stream_events_with_notices(raw, protocol, model)?;
+    let mut parser = crate::protocol::stream::StreamParser::new(protocol, model).retaining_partial_tools();
     let mut accumulator = crate::protocol::stream::CanonicalAccumulator::new();
-    for event in &events {
-        accumulator.push(event)?;
+    for event in parser.push(raw)?.into_iter().chain(parser.finish()?) {
+        accumulator.push(&event)?;
     }
-    Ok((accumulator.finish()?, notices))
+    Ok((accumulator.finish()?, parser.take_notices()))
 }
 
 fn render_events_with_source(

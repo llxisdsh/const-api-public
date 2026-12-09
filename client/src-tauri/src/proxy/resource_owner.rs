@@ -379,19 +379,21 @@ const LOCAL_NATIVE_RESOURCE_RULES: &[LocalNativeResourceRule] = &[
     LocalNativeResourceRule { surface: crate::surface::ApiSurface::Anthropic, resource_type: "dream", collection_path: "/anthropic/v1/dreams", reserved_ids: &[] },
     LocalNativeResourceRule { surface: crate::surface::ApiSurface::Anthropic, resource_type: "tunnel", collection_path: "/anthropic/v1/tunnels", reserved_ids: &[] },
     LocalNativeResourceRule { surface: crate::surface::ApiSurface::Anthropic, resource_type: "user_profile", collection_path: "/anthropic/v1/user_profiles", reserved_ids: &[] },
-    LocalNativeResourceRule { surface: crate::surface::ApiSurface::Gemini, resource_type: "batch", collection_path: "/gemini/v1beta/batches", reserved_ids: &[] },
-    LocalNativeResourceRule { surface: crate::surface::ApiSurface::Gemini, resource_type: "file_search_store", collection_path: "/gemini/v1beta/fileSearchStores", reserved_ids: &[] },
+    LocalNativeResourceRule { surface: crate::surface::ApiSurface::Gemini, resource_type: "batch", collection_path: "/gemini/v1/batches", reserved_ids: &[] },
+    LocalNativeResourceRule { surface: crate::surface::ApiSurface::Gemini, resource_type: "file_search_store", collection_path: "/gemini/v1/fileSearchStores", reserved_ids: &[] },
     LocalNativeResourceRule { surface: crate::surface::ApiSurface::Gemini, resource_type: "generated_file", collection_path: "/gemini/v1beta/generatedFiles", reserved_ids: &[] },
     LocalNativeResourceRule { surface: crate::surface::ApiSurface::Gemini, resource_type: "tuned_model", collection_path: "/gemini/v1beta/tunedModels", reserved_ids: &[] },
     LocalNativeResourceRule { surface: crate::surface::ApiSurface::Gemini, resource_type: "corpus", collection_path: "/gemini/v1beta/corpora", reserved_ids: &[] },
     LocalNativeResourceRule { surface: crate::surface::ApiSurface::Gemini, resource_type: "environment", collection_path: "/gemini/v1beta/environments", reserved_ids: &[] },
-    LocalNativeResourceRule { surface: crate::surface::ApiSurface::Gemini, resource_type: "operation", collection_path: "/gemini/v1beta/operations", reserved_ids: &[] },
+    LocalNativeResourceRule { surface: crate::surface::ApiSurface::Gemini, resource_type: "operation", collection_path: "/gemini/v1/operations", reserved_ids: &[] },
 ];
 
 fn local_native_resource_rule_for_collection(
     surface: crate::surface::ApiSurface,
     path: &str,
 ) -> Option<LocalNativeResourceRule> {
+    let canonical = crate::surface::canonical_gemini_route_path(path);
+    let path = canonical.as_ref();
     let path = path.split_once('?').map_or(path, |(path, _)| path);
     LOCAL_NATIVE_RESOURCE_RULES
         .iter()
@@ -421,9 +423,11 @@ fn local_native_resource_reference(
     surface: crate::surface::ApiSurface,
     path: &str,
 ) -> Option<LocalResourceReference> {
+    let canonical = crate::surface::canonical_gemini_route_path(path);
+    let path = canonical.as_ref();
     let path = path.split_once('?').map_or(path, |(path, _)| path);
     if surface == crate::surface::ApiSurface::Gemini {
-        if let Some(value) = path.strip_prefix("/gemini/upload/v1beta/fileSearchStores/") {
+        if let Some(value) = path.strip_prefix("/gemini/upload/v1/fileSearchStores/") {
             let resource_id = value.split(':').next().unwrap_or_default();
             if !resource_id.is_empty() && !resource_id.contains('/') {
                 return Some(LocalResourceReference {
@@ -709,10 +713,12 @@ fn local_openai_response_id_from_path(path: &str) -> Option<String> {
 }
 
 fn local_gemini_interaction_id_from_path(path: &str) -> Option<String> {
+    let canonical = crate::surface::canonical_gemini_route_path(path);
+    let path = canonical.as_ref();
     let mut value = path
         .split_once('?')
         .map_or(path, |(path, _)| path)
-        .strip_prefix("/gemini/v1beta/interactions/")?;
+        .strip_prefix("/gemini/v1/interactions/")?;
     value = value.strip_suffix("/cancel").unwrap_or(value);
     (!value.is_empty() && !value.contains('/')).then(|| value.to_string())
 }
@@ -751,10 +757,12 @@ fn local_file_id_from_path(
     surface: crate::surface::ApiSurface,
     path: &str,
 ) -> Option<String> {
+    let canonical = crate::surface::canonical_gemini_route_path(path);
+    let path = canonical.as_ref();
     let prefix = match surface {
         crate::surface::ApiSurface::OpenAi => "/v1/files/",
         crate::surface::ApiSurface::Anthropic => "/anthropic/v1/files/",
-        crate::surface::ApiSurface::Gemini => "/gemini/v1beta/files/",
+        crate::surface::ApiSurface::Gemini => "/gemini/v1/files/",
     };
     let value = path
         .split_once('?')
@@ -1653,13 +1661,13 @@ mod local_resource_owner_tests {
 
         let upload = crate::surface::resolve_api_route(
             "POST",
-            "/gemini/upload/v1beta/fileSearchStores/store_owned:uploadToFileSearchStore",
+            "/gemini/upload/v1/fileSearchStores/store_owned:uploadToFileSearchStore",
             false,
         )
         .unwrap();
         let references = local_resource_references(
             &upload,
-            "/gemini/upload/v1beta/fileSearchStores/store_owned:uploadToFileSearchStore",
+            "/gemini/upload/v1/fileSearchStores/store_owned:uploadToFileSearchStore",
             b"",
         );
         assert_eq!(references[0].resource_type, "file_search_store");

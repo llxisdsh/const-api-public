@@ -384,12 +384,14 @@ pub(crate) fn model_supports_protocol(
 
 /// Zen keeps a legacy Gemini-compatible /zen/v1 root. Go's current native
 /// endpoint uses the shared /inference/go root with an additional /google
-/// family segment. Console declares the full `/inference/google/v1beta` base,
-/// so the protocol-relative `/v1beta` prefix is removed before joining.
+/// family segment. These gateways specify their own Gemini wire version.
 pub(crate) fn gemini_url(driver: SourceDriverId, base: &str, path: &str) -> Result<String> {
+    let resource = path
+        .strip_prefix("/v1/")
+        .or_else(|| path.strip_prefix("/v1beta/"));
     if driver == SourceDriverId::OpencodeZen {
-        let relative = path.strip_prefix("/v1beta/").ok_or_else(|| {
-            anyhow::anyhow!("Zen Gemini requires a /v1beta/ protocol-relative path")
+        let relative = resource.ok_or_else(|| {
+            anyhow::anyhow!("Zen Gemini requires a versioned protocol-relative path")
         })?;
         Ok(crate::supplier::join_upstream_url(
             base,
@@ -402,10 +404,16 @@ pub(crate) fn gemini_url(driver: SourceDriverId, base: &str, path: &str) -> Resu
         } else {
             format!("{base}/google")
         };
-        Ok(format!("{family_base}{path}"))
+        match resource {
+            Some(resource) => Ok(format!("{family_base}/v1beta/{resource}")),
+            None => Ok(format!("{family_base}{path}")),
+        }
     } else if driver == SourceDriverId::OpencodeConsole {
-        let relative = path.strip_prefix("/v1beta").unwrap_or(path);
-        Ok(format!("{}{}", base.trim_end_matches('/'), relative))
+        Ok(format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            resource.unwrap_or_else(|| path.trim_start_matches('/'))
+        ))
     } else {
         crate::detection::join_gemini_native_url(base, path)
     }
@@ -1032,6 +1040,13 @@ pub(crate) mod tests {
 
     #[test]
     fn gateway_urls_preserve_the_documented_api_roots() {
+        for suffix in ["", "/v1", "/v1beta", "/v1beta/openai"] {
+            let root = "https://example.test/gateway";
+            assert_eq!(
+                crate::detection::gemini_openai_base(&format!("{root}{suffix}")),
+                format!("{root}/v1beta/openai")
+            );
+        }
         for (driver, base, expected) in [
             (
                 SourceDriverId::OpenDesignApi,
@@ -1091,8 +1106,31 @@ pub(crate) mod tests {
         ] {
             assert_eq!(catalog_url(driver, base).unwrap().as_str(), expected);
         }
-        for action in ["generateContent", "streamGenerateContent?alt=sse"] {
-            let path = format!("/v1beta/models/gemini-3.8-flash:{action}");
+        for (version, action) in [
+            ("v1", "generateContent"),
+            ("v1beta", "streamGenerateContent?alt=sse"),
+        ] {
+            let path = format!("/{version}/models/gemini-3.8-flash:{action}");
+            assert_eq!(
+                gemini_url(
+                    SourceDriverId::GeminiApi,
+                    "http://[::1]:1234/proxy/google",
+                    &path
+                )
+                .unwrap(),
+                format!("http://[::1]:1234/proxy/google{path}")
+            );
+            assert_eq!(
+                gemini_url(
+                    SourceDriverId::OpencodeConsole,
+                    "https://opencode.ai/inference/google/v1beta",
+                    &path
+                )
+                .unwrap(),
+                format!(
+                    "https://opencode.ai/inference/google/v1beta/models/gemini-3.8-flash:{action}"
+                )
+            );
             assert_eq!(
                 gemini_url(
                     SourceDriverId::OpencodeZen,
@@ -1120,7 +1158,9 @@ pub(crate) mod tests {
                     &path
                 )
                 .unwrap(),
-                format!("https://generativelanguage.googleapis.com{path}")
+                format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:{action}"
+                )
             );
         }
         assert_eq!(

@@ -43,7 +43,7 @@ pub(crate) fn supplier_upstream_path_for_format(
     path: &str,
     upstream_model: &str,
 ) -> String {
-    if api_format == "gemini_openai" && path.starts_with("/v1beta/") {
+    if api_format == "gemini_openai" && gemini_model_from_path(path).is_some() {
         return "/v1/chat/completions".to_string();
     }
     supplier_upstream_path(path, upstream_model)
@@ -56,11 +56,7 @@ pub(crate) fn supplier_upstream_path(path: &str, upstream_model: &str) -> String
     let Some(model) = gemini_model_from_path(path) else {
         return path.to_string();
     };
-    let start = if path.starts_with("/gemini/") {
-        "/gemini/v1beta/models/".len()
-    } else {
-        "/v1beta/models/".len()
-    };
+    let start = path.find("/models/").expect("matched Gemini model path") + "/models/".len();
     format!(
         "{}{}{}",
         &path[..start],
@@ -73,9 +69,8 @@ pub(crate) fn supplier_upstream_path(path: &str, upstream_model: &str) -> String
 // separates it from the operation; query values are never part of the model.
 pub(crate) fn gemini_model_from_path(path: &str) -> Option<&str> {
     let path = path.split_once('?').map_or(path, |(path, _)| path);
-    let rest = path
-        .strip_prefix("/gemini/v1beta/models/")
-        .or_else(|| path.strip_prefix("/v1beta/models/"))?;
+    let relative = path.strip_prefix("/gemini").unwrap_or(path);
+    let rest = relative.strip_prefix("/v1/models/").or_else(|| relative.strip_prefix("/v1beta/models/"))?;
     let (model, action) = rest.rsplit_once(':')?;
     (!model.is_empty()
         && matches!(
@@ -88,11 +83,9 @@ pub(crate) fn gemini_model_from_path(path: &str) -> Option<&str> {
 pub(crate) fn requested_model_from_body_or_path(body: &str, path: &str) -> Option<String> {
     top_level_json_string(body.as_bytes(), "model").or_else(|| {
         let path = path.split_once('?').map_or(path, |(path, _)| path);
-        if let Some(model) = path.strip_prefix("/v1/models/") {
-            return (!model.is_empty() && !model.contains('/'))
-                .then(|| model.to_string());
-        }
-        gemini_model_from_path(path).map(str::to_string)
+        gemini_model_from_path(path)
+            .or_else(|| path.strip_prefix("/v1/models/").filter(|model| !model.is_empty() && !model.contains('/')))
+            .map(str::to_string)
     })
 }
 
@@ -1235,7 +1228,7 @@ pub(crate) fn test_request_for_channel(
             crate::coding_gateway::gemini_url(
                 channel.source_driver(),
                 &channel.upstream_base_url,
-                &format!("/v1beta/models/{model}:generateContent"),
+                &format!("/v1/models/{model}:generateContent"),
             )?,
             serde_json::json!({
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -1823,7 +1816,7 @@ mod top_level_json_tests {
 
     #[test]
     fn gemini_action_parsing_and_rewriting_preserve_model_variants_and_queries() {
-        for prefix in ["/gemini/v1beta/models/", "/v1beta/models/"] {
+        for prefix in ["/gemini/v1/models/", "/v1/models/", "/gemini/v1beta/models/", "/v1beta/models/"] {
             for action in ["generateContent", "streamGenerateContent", "countTokens", "embedContent", "batchEmbedContents"] {
                 for model in ["model", "model:free", "model:extended", "claude-model[1m]"] {
                     let path = format!("{prefix}{model}:{action}?alt=sse&tag=a:b");

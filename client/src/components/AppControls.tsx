@@ -67,6 +67,7 @@ import {
   TOOL_PROTOCOL_OPTIONS,
   toolConfigDetailState,
   toolProtocolMenuState,
+  toolRemovalCopy,
   type CodexModelSource,
   type ToolConfigTone,
   type ToolProtocolId,
@@ -1246,7 +1247,7 @@ export function QuickCard({
               >
                 {actionLabel}
               </button>
-              {onRemoveConfig && <button type="button" onClick={() => runMenuAction(onRemoveConfig)}>{t("labels.toolMenu.removeConfiguration")}</button>}
+              {onRemoveConfig && <button type="button" onClick={() => runMenuAction(onRemoveConfig)}>{t(toolRemovalCopy(id).action)}</button>}
               <button type="button" onClick={() => runMenuAction(onLocate)}>{t("labels.toolMenu.locateProgram")}</button>
               {onHide && (
                 <button type="button" className="tool-dock-hide-action" onClick={() => runMenuAction(onHide)}>

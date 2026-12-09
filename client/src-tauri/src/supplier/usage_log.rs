@@ -456,6 +456,14 @@ pub(crate) fn append_subscription_usage(
         && let Some(turns) = response_payload.get("agy_reused_turns").and_then(serde_json::Value::as_u64)
     {
         record["agy_reused_turns"] = turns.into();
+        if let Some(mode @ ("new" | "resume" | "live")) = response_payload.get("agy_session_mode").and_then(serde_json::Value::as_str) {
+            record["agy_session_mode"] = mode.into();
+        }
+        for key in ["agy_prepare_ms", "agy_first_text_ms"] {
+            if let Some(ms) = response_payload.get(key).and_then(serde_json::Value::as_u64) {
+                record[key] = ms.into();
+            }
+        }
     }
     record["upstream_http_headers_ms"] = serde_json::json!(
         subscription_payload_i64(response_payload, "upstream_http_headers_ms"));
@@ -867,7 +875,7 @@ fn protocol_for_path(path: &str) -> &'static str {
         "openai_responses"
     } else if path.contains("/v1/messages") || path.ends_with("/messages") {
         "anthropic_messages"
-    } else if path.contains("/v1beta/") {
+    } else if path.starts_with("/gemini/") || path.starts_with("/v1beta/") || gemini_model_from_path(path).is_some() {
         "gemini_native"
     } else if path.contains("/v1/chat/completions") {
         "openai_chat"

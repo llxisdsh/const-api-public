@@ -313,7 +313,7 @@ pub(crate) async fn forward_openai_subscription_stream_request_with_capacity(
         ..Default::default()
     };
     let mut timing_sse_decoder = Some(crate::protocol::stream::SseDecoder::default());
-    loop {
+    while !converter.interrupted() {
         let batch = match stream.next().await {
             Ok(SupplierStreamRead::Chunk(batch)) => batch,
             Ok(SupplierStreamRead::End) => break,
@@ -466,20 +466,20 @@ pub(crate) async fn forward_openai_subscription_stream_request_with_capacity(
         &model,
     ));
     let (upstream_usage, observed_error, _) = upstream_usage.finish_subscription();
-    let mut terminal_error = subscription_stream_terminal_payload(
-        observed_error, &converter, read_error.as_ref(), timed_out, started, output.produced,
-    );
-    if !started {
-        if let Some(payload) = terminal_error.as_mut() {
-            attach_improvement_faults(payload, &improvement_faults);
-        }
-    }
-    let mut payload = terminal_error.clone().unwrap_or_else(|| {
+    let terminal_error = if observed_error.is_none() && converter.interrupted() {
+        Some(interrupted_response_payload(&inbound_protocol, None, started, output.produced)?)
+    } else {
+        subscription_stream_terminal_payload(
+            observed_error, &converter, read_error.as_ref(), timed_out, started, output.produced,
+        )
+    };
+    let failed = terminal_error.is_some();
+    let mut payload = terminal_error.unwrap_or_else(|| {
         subscription_wire_response_payload(status, "text/event-stream", String::new())
     });
     attach_improvement_faults(&mut payload, &improvement_faults);
     attach_upstream_usage(&mut payload, upstream_usage.as_ref());
-    let error_body = terminal_error.as_ref().map(subscription_wire_body_text).unwrap_or_default();
+    let error_body = subscription_wire_body_text(&payload);
     insert_subscription_exchange_metrics_with_returned_bytes(
         &mut payload,
         body,
@@ -504,7 +504,7 @@ pub(crate) async fn forward_openai_subscription_stream_request_with_capacity(
         Some(&stream_debug),
     );
     let _ = append_subscription_wire_audit(config, path, body, &payload, started_at.elapsed());
-    if let Some(payload) = terminal_error {
+    if failed {
         if !started {
             return Ok(Some(payload));
         }
@@ -687,161 +687,76 @@ pub(crate) async fn forward_openai_subscription_buffered_request_with_capacity(
 
     let raw = crate::sse_buffer::read_sse_body_with_limits(resp).await?;
     let upstream_usage = upstream_usage_from_response("openai_responses", raw.as_bytes());
-    if !content_type.contains("event-stream") && !looks_like_sse_body(&raw) {
+    let is_sse = content_type.contains("event-stream") || looks_like_sse_body(&raw);
+    let upstream_error = is_sse.then(|| subscription_terminal_wire_error_payload(&raw)).flatten();
+    let (mut payload, returned_type) = if let Some(error) = upstream_error {
+        (error, "application/json")
+    } else {
         if !grok {
-            let _ =
-                capture_codex_http_subscription_continuation(config, &upstream_body_for_log, &raw);
+            let _ = capture_codex_http_subscription_continuation(config, &upstream_body_for_log, &raw);
         }
-        let mut payload = subscription_wire_response_payload_with_header_map(
-            status,
-            &content_type,
-            raw.clone(),
-            &response_headers,
-            false,
-        );
-        attach_improvement_faults(&mut payload, &improvement_faults);
-        attach_upstream_usage(&mut payload, upstream_usage.as_ref());
-        let returned_body = subscription_wire_body_text(&payload);
-        insert_subscription_exchange_metrics(
-            &mut payload,
-            body,
-            &upstream_body_for_log,
-            &raw,
-            &returned_body,
-        );
-        let _ = append_supplier_raw_exchange_log(
-            config,
-            &provider,
-            path,
-            &url,
-            body,
-            &upstream_body_for_log,
-            status,
-            &content_type,
-            &raw,
-            &content_type,
-            &returned_body,
-            None,
-        );
-        let _ = append_subscription_wire_audit(config, path, body, &payload, started_at.elapsed());
-        return Ok(payload);
-    }
-    if let Some(mut payload) = subscription_terminal_wire_error_payload(&raw) {
-        attach_improvement_faults(&mut payload, &improvement_faults);
-        attach_upstream_usage(&mut payload, upstream_usage.as_ref());
-        let returned_body = subscription_wire_body_text(&payload);
-        insert_subscription_exchange_metrics(
-            &mut payload,
-            body,
-            &upstream_body_for_log,
-            &raw,
-            &returned_body,
-        );
-        let _ = append_supplier_raw_exchange_log(
-            config,
-            &provider,
-            path,
-            &url,
-            body,
-            &upstream_body_for_log,
-            status,
-            &content_type,
-            &raw,
-            &content_type,
-            &returned_body,
-            None,
-        );
-        let _ = append_subscription_wire_audit(config, path, body, &payload, started_at.elapsed());
-        return Ok(payload);
-    }
-    if !grok {
-        let _ = capture_codex_http_subscription_continuation(config, &upstream_body_for_log, &raw);
-    }
-    let response_raw = if grok {
-        filter_grok_responses_sse(&raw)
-    } else {
-        raw.clone()
-    };
-    let response_body = if stream_response {
-        if inbound_protocol == target_protocol {
-            response_raw.clone()
+        let filtered;
+        let source = if grok && is_sse {
+            filtered = filter_grok_responses_sse(&raw);
+            filtered.as_str()
         } else {
-            let converted = canonical_stream_events_from_target_sse_with_report(
-                &response_raw,
-                &inbound_protocol,
-                &target_protocol,
-                &model,
-            )?;
+            raw.as_str()
+        };
+        let native = inbound_protocol == target_protocol;
+        if native && (!is_sse || stream_response) {
+            // Native JSON includes the compact endpoint's distinct response schema.
+            let returned_type = if is_sse { "text/event-stream" } else { content_type.as_str() };
+            let payload = subscription_wire_response_payload_with_header_map(
+                status, returned_type, source.to_owned(), &response_headers, is_sse,
+            );
+            (payload, returned_type)
+        } else {
+            let converted = match (is_sse, stream_response) {
+                (true, false) if native => {
+                    match openai_responses_terminal_body_from_sse(source) {
+                        Ok(body) => ReportedResponseConversion { body, faults: Vec::new(), interrupted: false },
+                        Err(_) => sse_body_from_target_as_inbound_with_report(source, &inbound_protocol, &target_protocol, &model)?,
+                    }
+                }
+                (true, false) => sse_body_from_target_as_inbound_with_report(source, &inbound_protocol, &target_protocol, &model)?,
+                (true, true) => sse_stream_from_target_as_inbound_with_report(source, &inbound_protocol, &target_protocol, &model)?,
+                (false, false) => response_body_from_target_as_inbound_with_report(source, &inbound_protocol, &target_protocol, &model)?,
+                (false, true) => sse_body_from_target_body_as_inbound_with_report(source, &inbound_protocol, &target_protocol, &model)?,
+            };
             improvement_faults.extend(converted.faults);
-            sse_from_canonical_stream_events_with_source(
-                &converted.events,
-                &target_protocol,
-                &inbound_protocol,
-                &model,
-            )?
-        }
-    } else if inbound_protocol == target_protocol && target_protocol == "openai_responses" {
-        match openai_responses_completed_body_from_sse(&response_raw) {
-            Ok(body) => body,
-            Err(error) => {
-                eprintln!(
-                    "[const-api][protocol] native Responses stream lacks a complete response body; rebuilding from events: {error}"
-                );
-                let converted = sse_body_from_target_as_inbound_with_report(
-                    &response_raw,
-                    &inbound_protocol,
-                    &target_protocol,
-                    &model,
-                )?;
-                improvement_faults.extend(converted.faults);
-                converted.body
+            // No headers or output have been delivered on the buffered path.
+            let (returned_status, returned_type, returned_body) = if converted.interrupted {
+                let error = if stream_response {
+                    crate::protocol::adapters::interrupted_response_body(
+                        crate::protocol::kind::ProtocolKind::parse(&inbound_protocol)?,
+                    ).to_string()
+                } else {
+                    converted.body
+                };
+                (499, "application/json", error)
+            } else if stream_response {
+                (status, "text/event-stream", converted.body)
+            } else {
+                (status, "application/json", converted.body)
+            };
+            let mut payload = subscription_wire_response_payload_with_header_map(
+                returned_status, returned_type, returned_body, &response_headers, true,
+            );
+            if converted.interrupted {
+                attach_interrupted_response_evidence(&mut payload, false, false);
             }
+            (payload, returned_type)
         }
-    } else {
-        let converted = sse_body_from_target_as_inbound_with_report(
-            &response_raw,
-            &inbound_protocol,
-            &target_protocol,
-            &model,
-        )?;
-        improvement_faults.extend(converted.faults);
-        converted.body
     };
-    let response_content_type = if stream_response {
-        "text/event-stream"
-    } else {
-        "application/json"
-    };
-    let returned_body = response_body.clone();
-    let mut payload = subscription_wire_response_payload_with_header_map(
-        status,
-        response_content_type,
-        response_body,
-        &response_headers,
-        true,
-    );
     attach_improvement_faults(&mut payload, &improvement_faults);
     attach_upstream_usage(&mut payload, upstream_usage.as_ref());
+    let returned_body = subscription_wire_body_text(&payload);
     insert_subscription_exchange_metrics(
-        &mut payload,
-        body,
-        &upstream_body_for_log,
-        &raw,
-        &returned_body,
+        &mut payload, body, &upstream_body_for_log, &raw, &returned_body,
     );
     let _ = append_supplier_raw_exchange_log(
-        config,
-        &provider,
-        path,
-        &url,
-        body,
-        &upstream_body_for_log,
-        status,
-        &content_type,
-        &raw,
-        response_content_type,
-        &subscription_wire_body_text(&payload),
-        None,
+        config, &provider, path, &url, body, &upstream_body_for_log, status, &content_type,
+        &raw, returned_type, &returned_body, None,
     );
     let _ = append_subscription_wire_audit(config, path, body, &payload, started_at.elapsed());
     Ok(payload)

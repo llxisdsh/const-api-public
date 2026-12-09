@@ -1,6 +1,9 @@
 const PLATFORM_DUPLEX_FEATURE: &str = "platform_duplex_v1";
 const PLATFORM_DUPLEX_RESUME_FEATURE: &str = "platform_duplex_resume_v1";
 const PLATFORM_DUPLEX_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+// Give QUIC the first chance. A silently filtered UDP port must not cost
+// the full connect timeout when this endpoint also offers WebSocket.
+const PLATFORM_DUPLEX_FALLBACK_DELAY: Duration = Duration::from_millis(500);
 // Allow a slow platform link to finish one chunk or answer a written ping.
 // Only the receive-side assembler bounds the lifetime of a complete upload.
 const PLATFORM_DUPLEX_IO_TIMEOUT: Duration = Duration::from_secs(60);
@@ -625,15 +628,15 @@ async fn platform_ws_read(
     }
 }
 
-async fn connect_platform_websocket_wire(
-    ws_url: &str,
-    identity_pin: Option<[u8; 32]>,
-    token: &str,
-) -> Result<PlatformWireConnection> {
+type PlatformWebSocket = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+async fn dial_platform_websocket(ws_url: &str) -> Result<PlatformWebSocket> {
     let websocket_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(PLATFORM_DUPLEX_MAX_MESSAGE_BYTES))
         .max_frame_size(Some(PLATFORM_DUPLEX_MAX_MESSAGE_BYTES));
-    let (mut websocket, _) = tokio::time::timeout(
+    let (websocket, _) = tokio::time::timeout(
         supplier_connect_timeout(),
         tokio_tungstenite::connect_async_tls_with_config(
             ws_url,
@@ -644,6 +647,14 @@ async fn connect_platform_websocket_wire(
     )
     .await
     .map_err(|_| anyhow!("platform WebSocket connect timed out"))??;
+    Ok(websocket)
+}
+
+async fn authenticate_platform_websocket(
+    mut websocket: PlatformWebSocket,
+    identity_pin: Option<[u8; 32]>,
+    token: &str,
+) -> Result<PlatformWireConnection> {
     let codec = Arc::new(SupplierTransportCodec::new(identity_pin));
     platform_ws_send(&mut websocket, &codec, platform_auth_message(token, "authenticate")).await?;
     let auth = tokio::time::timeout(PLATFORM_DUPLEX_OPEN_TIMEOUT, platform_ws_read(&mut websocket, &codec))
@@ -733,19 +744,12 @@ async fn platform_quic_read(
     Ok(serde_json::from_str(&text)?)
 }
 
-async fn connect_platform_quic_wire(
-    quic_url: &str,
+async fn authenticate_platform_quic(
+    endpoint: quinn::Endpoint,
+    connection: quinn::Connection,
+    identity_pin: Option<[u8; 32]>,
     token: &str,
 ) -> Result<PlatformWireConnection> {
-    let identity_pin = parse_supplier_quic_url(quic_url)
-        .ok()
-        .and_then(|target| target.cert_sha256);
-    let (endpoint, connection) = tokio::time::timeout(
-        supplier_connect_timeout(),
-        connect_supplier_quic_endpoint(quic_url),
-    )
-    .await
-    .map_err(|_| anyhow!("platform QUIC connect timed out"))??;
     let (mut send, recv) = tokio::time::timeout(supplier_connect_timeout(), connection.open_bi())
         .await
         .map_err(|_| anyhow!("platform QUIC stream open timed out"))??;
@@ -796,6 +800,30 @@ async fn connect_platform_quic_wire(
     })
 }
 
+enum PlatformWireDial {
+    Quic(quinn::Endpoint, quinn::Connection),
+    Websocket(Box<PlatformWebSocket>),
+}
+
+async fn dial_platform_candidate(
+    candidate: SupplierTransportCandidate,
+) -> (String, Result<PlatformWireDial>) {
+    let result = match candidate.transport.as_str() {
+        "quic" => match tokio::time::timeout(
+            supplier_connect_timeout(),
+            connect_supplier_quic_endpoint(&candidate.url),
+        ).await {
+            Ok(result) => result.map(|(endpoint, connection)| PlatformWireDial::Quic(endpoint, connection)),
+            Err(_) => Err(anyhow!("platform QUIC connect timed out")),
+        },
+        "websocket" => dial_platform_websocket(&candidate.url)
+            .await
+            .map(|socket| PlatformWireDial::Websocket(Box::new(socket))),
+        other => Err(anyhow!("unsupported platform transport: {other}")),
+    };
+    (candidate.transport, result)
+}
+
 async fn open_platform_wire(
     endpoint: &Endpoint,
     token: &str,
@@ -806,33 +834,61 @@ async fn open_platform_wire(
         &endpoint.supplier_quic_url,
         &endpoint.supplier_ws_url,
     );
+    // Both transports use the pin from the normalized QUIC URL, including
+    // WebSocket-only recovery when the QUIC candidate is filtered out below.
+    let identity_pin = candidates.iter()
+        .find(|candidate| candidate.transport == "quic")
+        .and_then(|candidate| parse_supplier_quic_url(&candidate.url).ok())
+        .and_then(|target| target.cert_sha256);
     if websocket_only {
         candidates.retain(|candidate| candidate.transport == "websocket");
     }
     if prefer_websocket {
         candidates.sort_by_key(|candidate| candidate.transport != "websocket");
     }
-    if candidates.is_empty() {
+    let mut candidates = candidates.into_iter();
+    let Some(preferred) = candidates.next() else {
         return Err(safe_platform_duplex_open_error(
             "the selected platform endpoint has no QUIC or WebSocket tunnel",
         ));
-    }
-    let identity_pin = parse_supplier_quic_url(&endpoint.supplier_quic_url)
-        .ok()
-        .and_then(|target| target.cert_sha256);
+    };
     let mut failures = Vec::new();
-    for candidate in candidates {
-        let result = match candidate.transport.as_str() {
-            "quic" => connect_platform_quic_wire(&candidate.url, token).await,
-            "websocket" => {
-                connect_platform_websocket_wire(&candidate.url, identity_pin, token).await
+    // A standby TLS/WS handshake needs to be polled even while we await the
+    // selected wire's authentication. Dropping the set cancels unfinished dials.
+    let mut dialing = tokio::task::JoinSet::new();
+    dialing.spawn(dial_platform_candidate(preferred));
+    let mut alternate = candidates.next();
+    let delay = tokio::time::sleep(PLATFORM_DUPLEX_FALLBACK_DELAY);
+    tokio::pin!(delay);
+    while !dialing.is_empty() {
+        let (transport, dial) = tokio::select! {
+            biased;
+            Some(result) = dialing.join_next() => result.map_err(|error| {
+                safe_platform_duplex_open_error(format!("platform transport dial stopped: {error}"))
+            })?,
+            _ = &mut delay, if alternate.is_some() && !prefer_websocket => {
+                dialing.spawn(dial_platform_candidate(alternate.take().expect("alternate available")));
+                continue;
             }
-            _ => continue,
+        };
+        // Only connection setup overlaps. Authenticate one transport at a time;
+        // a logical session and its first inference frame still come later.
+        let result = match dial {
+            Ok(PlatformWireDial::Quic(endpoint, connection)) => {
+                authenticate_platform_quic(endpoint, connection, identity_pin, token).await
+            }
+            Ok(PlatformWireDial::Websocket(socket)) => {
+                authenticate_platform_websocket(*socket, identity_pin, token).await
+            }
+            Err(error) => Err(error),
         };
         match result {
-            Ok(connection) => return Ok((connection, candidate.transport)),
+            Ok(connection) => return Ok((connection, transport)),
             Err(error) if platform_duplex_error_is_safe_to_replay(&error) => return Err(error),
-            Err(error) => failures.push(format!("{}: {error:#}", candidate.transport)),
+            Err(error) => failures.push(format!("{transport}: {error:#}")),
+        }
+        if let Some(next) = alternate.take() {
+            dialing.spawn(dial_platform_candidate(next));
         }
     }
     Err(safe_platform_duplex_open_error(format!(
@@ -2039,6 +2095,27 @@ pub(crate) async fn open_platform_native_session(
 mod platform_duplex_tests {
     use super::*;
 
+    fn mock_platform_endpoint(quic: Option<SocketAddr>, ws: Option<SocketAddr>) -> Endpoint {
+        Endpoint {
+            server_id: String::new(), name: "fixture".into(), enabled: true,
+            base_url: format!("http://{}", ws.or(quic).unwrap()),
+            supplier_ws_url: ws.map(|a| format!("ws://{a}/supplier/ws")).unwrap_or_default(),
+            supplier_quic_url: quic.map(|a| format!("quic://{a}/supplier")).unwrap_or_default(),
+        }
+    }
+
+    fn mock_platform_quic_config() -> quinn::ServerConfig {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let mut tls = rustls::ServerConfig::builder().with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key.into()).unwrap();
+        tls.alpn_protocols = vec![SUPPLIER_QUIC_ALPN.to_vec()];
+        quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
+        ))
+    }
+
     fn buffered_mock_physical() -> (
         Arc<PlatformPhysicalConnection>,
         mpsc::Sender<Result<SupplierMessage, String>>,
@@ -2190,7 +2267,7 @@ mod platform_duplex_tests {
             let _ = stopped.await;
             digest
         });
-        let wire = connect_platform_websocket_wire(&format!("ws://{address}/supplier/ws"), None, "access").await.unwrap();
+        let (wire, _) = open_platform_wire(&mock_platform_endpoint(None, Some(address)), "access", false, false).await.unwrap();
         wire.send(SupplierMessage { output_credit: None, id: "chunk-session".into(), kind: "platform_duplex_client_frame".into(),
             payload: platform_frame_payload(PlatformDuplexFrame::Text(body)) }).await.unwrap();
         let _ = stop.send(());
@@ -2524,9 +2601,12 @@ mod platform_duplex_tests {
         tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
     }
 
-    async fn read_mock_message(
-        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-    ) -> SupplierMessage {
+    async fn read_mock_message<S>(
+        socket: &mut tokio_tungstenite::WebSocketStream<S>,
+    ) -> SupplierMessage
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
         loop {
             let message = socket
                 .next()
@@ -2550,6 +2630,135 @@ mod platform_duplex_tests {
                 _ => {}
             }
         }
+    }
+
+    #[tokio::test]
+    async fn platform_latency_silent_udp_does_not_hold_up_a_working_websocket() {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut endpoint = mock_platform_endpoint(Some(udp.local_addr().unwrap()), Some(listener.local_addr().unwrap()));
+        endpoint.supplier_quic_url.push_str(&format!("?cert_sha256={}/", "11".repeat(32)));
+        let peer = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let auth = read_mock_message(&mut ws).await;
+            assert_eq!(auth.kind, "authenticate");
+            assert!(auth.payload.contains_key(SUPPLIER_PAYLOAD_ENCRYPTION_OBJECT_KEY),
+                "fallback must preserve the pinned endpoint's payload encryption offer");
+            ws.send(WsMessage::Text(serde_json::json!({
+                "id": auth.id, "type": "authenticate_ack",
+                "payload": {"ok": true, "transport_features": [PLATFORM_DUPLEX_FEATURE]}
+            }).to_string().into())).await.unwrap();
+            // Establishing a physical connection must not send a logical model request.
+            assert!(ws.next().await.is_none_or(|frame| frame.unwrap().is_close()));
+        });
+        let start = std::time::Instant::now();
+        let (wire, transport) = open_platform_wire(&endpoint, "fixture-access", false, false).await.unwrap();
+        let elapsed = start.elapsed();
+        let mut packet = [0; 2048];
+        assert!(udp.try_recv(&mut packet).unwrap() > 0, "QUIC was attempted first");
+        assert_eq!(transport, "websocket");
+        wire.stop().await;
+        peer.await.unwrap();
+        std::eprintln!("silent UDP, authenticated WebSocket ready in {elapsed:?}");
+        assert!(elapsed < supplier_connect_timeout() - Duration::from_secs(1), "waited for UDP timeout: {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn platform_latency_failed_websocket_upgrade_keeps_pending_quic_dial() {
+        let quic = quinn::Endpoint::server(mock_platform_quic_config(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = mock_platform_endpoint(Some(quic.local_addr().unwrap()), Some(ws.local_addr().unwrap()));
+        let (stop, stopped) = oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let incoming = quic.accept().await.unwrap();
+            // Hold the QUIC handshake until the alternate has actually started.
+            let (tcp, _) = ws.accept().await.unwrap();
+            let mut tcp = BufReader::new(tcp);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(tcp.read_line(&mut headers).await.unwrap(), 0);
+            }
+            assert!(!headers.contains("fixture-access"));
+            tcp.get_mut().write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+            drop(tcp);
+            let connection = incoming.await.unwrap();
+            let (mut send, recv) = connection.accept_bi().await.unwrap();
+            let codec = SupplierTransportCodec::new(None);
+            let auth = platform_quic_read(&mut BufReader::new(recv), &codec).await.unwrap();
+            assert_eq!(auth.kind, "authenticate");
+            platform_quic_send(&mut send, &codec, SupplierMessage {
+                id: auth.id, kind: "authenticate_ack".into(), output_credit: None,
+                payload: serde_json::json!({"ok":true,"transport_features":[PLATFORM_DUPLEX_FEATURE]}).as_object().unwrap().clone(),
+            }).await.unwrap();
+            let _ = stopped.await;
+        });
+        let (wire, transport) = open_platform_wire(&endpoint, "fixture-access", false, false).await.unwrap();
+        assert_eq!(transport, "quic");
+        let _ = stop.send(());
+        wire.stop().await;
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn platform_latency_standby_tls_progresses_during_quic_auth() {
+        const ADDRESSES: &str = "CONST_TEST_PLATFORM_STANDBY_ADDRESSES";
+        if let Ok(addresses) = std::env::var(ADDRESSES) {
+            let (udp, tcp) = addresses.split_once(',').unwrap();
+            let udp: SocketAddr = udp.parse().unwrap();
+            let tcp: SocketAddr = tcp.parse().unwrap();
+            assert!(udp.ip().is_loopback() && tcp.ip().is_loopback());
+            let mut endpoint = mock_platform_endpoint(Some(udp), Some(tcp));
+            endpoint.supplier_ws_url = format!("wss://{tcp}/supplier/ws");
+            let (wire, kind) = open_platform_wire(&endpoint, "fixture-access", false, false).await.unwrap();
+            assert_eq!(kind, "websocket");
+            wire.stop().await;
+            return;
+        }
+
+        let quic = quinn::Endpoint::server(mock_platform_quic_config(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let certificate = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let tls = rustls::ServerConfig::builder().with_no_client_auth()
+            .with_single_cert(vec![certificate.cert.der().clone()],
+                rustls_pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into()).unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("fixture-ca.pem");
+        std::fs::write(&ca, certificate.cert.pem()).unwrap();
+        // Only the child trusts the fixture CA. Other tests keep their own TLS roots.
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "supplier::platform_duplex_tests::platform_latency_standby_tls_progresses_during_quic_auth"])
+            .env(ADDRESSES, format!("{},{}", quic.local_addr().unwrap(), ws.local_addr().unwrap()))
+            .env("SSL_CERT_FILE", ca).env_remove("SSL_CERT_DIR")
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+            .kill_on_drop(true).spawn().unwrap();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let incoming = quic.accept().await.unwrap();
+            let (tcp, _) = ws.accept().await.unwrap();
+            // Both dials started. QUIC wins, but its authentication is still pending.
+            let connection = incoming.await.unwrap();
+            let (_send, recv) = connection.accept_bi().await.unwrap();
+            let codec = SupplierTransportCodec::new(None);
+            let first = platform_quic_read(&mut BufReader::new(recv), &codec).await.unwrap();
+            assert_eq!(first.kind, "authenticate");
+
+            let mut backup = tokio::time::timeout(supplier_connect_timeout(), async {
+                tokio_tungstenite::accept_async(acceptor.accept(tcp).await.unwrap()).await.unwrap()
+            }).await.expect("standby TLS and WebSocket handshakes stalled during QUIC authentication");
+            assert!(tokio::time::timeout(Duration::from_millis(50), backup.next()).await.is_err(),
+                "the standby must wait for the first authentication to finish");
+            connection.close(0u32.into(), b"fixture disconnect before authentication reply");
+            let auth = read_mock_message(&mut backup).await;
+            assert_eq!(auth.kind, "authenticate");
+            backup.send(WsMessage::Text(serde_json::json!({
+                "id": auth.id, "type": "authenticate_ack",
+                "payload": {"ok":true, "transport_features":[PLATFORM_DUPLEX_FEATURE]}
+            }).to_string().into())).await.unwrap();
+            assert!(backup.next().await.is_none_or(|frame| frame.unwrap().is_close()));
+        }).await.expect("platform fallback fixture timed out");
+        let result = child.wait_with_output().await.unwrap();
+        assert!(result.status.success(), "fallback client failed: {}", String::from_utf8_lossy(&result.stderr));
     }
 
     #[tokio::test]
@@ -2926,6 +3135,7 @@ mod platform_duplex_tests {
             assert_eq!(open.payload["request"]["headers"]["session_id"][0], "codex-session");
             assert_eq!(open.payload["request"]["headers"]["x-codex-turn-state"][0], "routing-state");
             assert_eq!(open.payload["request"]["headers"]["x-codex-exclude"][0], "tools,usage.attribution");
+            assert_eq!(open.payload["request"]["headers"]["x-codex-exclude-stream-fields"][0], "delta.sequence_number");
             socket.send(WsMessage::Text(serde_json::json!({"id":open.id,"type":"platform_duplex_opened","payload":{"ok":true}}).to_string().into())).await.unwrap();
             for (index, expected) in [expected, expected_following].into_iter().enumerate() {
                 let request = read_mock_message(&mut socket).await;
@@ -2961,6 +3171,7 @@ mod platform_duplex_tests {
         headers.insert("session_id", "codex-session".parse().unwrap());
         headers.insert("x-codex-turn-state", "routing-state".parse().unwrap());
         headers.insert("x-codex-exclude", "tools,usage.attribution".parse().unwrap());
+        headers.insert("x-codex-exclude-stream-fields", "delta.sequence_number".parse().unwrap());
         let (session, _) = open_platform_responses_duplex(&pool, &endpoint, token.clone(), notify.clone(), headers).await.unwrap();
         let (sender, mut receiver) = session.split();
         let old = writes.recv().await.unwrap();
@@ -2986,15 +3197,7 @@ mod platform_duplex_tests {
 
     #[tokio::test]
     async fn legacy_platform_quic_upload_preserves_history_after_slow_receiver_resumes() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
-        let mut tls = rustls::ServerConfig::builder().with_no_client_auth()
-            .with_single_cert(vec![cert.cert.der().clone()], key.into()).unwrap();
-        tls.alpn_protocols = vec![SUPPLIER_QUIC_ALPN.to_vec()];
-        let mut config = quinn::ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
-        ));
+        let mut config = mock_platform_quic_config();
         // Prevent QUIC's buffers from accepting the entire upload before the
         // peer reads it. This models a slow receiver, not an inference delay.
         let mut transport = quinn::TransportConfig::default();
@@ -3041,8 +3244,8 @@ mod platform_duplex_tests {
         }).to_string();
         let expected = <sha2::Sha256 as sha2::Digest>::digest(body.as_bytes());
         drop(opaque);
-        let mut wire = connect_platform_quic_wire(
-            &format!("quic://{}/supplier", peer.local_addr().unwrap()), "test-access",
+        let (mut wire, _) = open_platform_wire(
+            &mock_platform_endpoint(Some(peer.local_addr().unwrap()), None), "test-access", false, false,
         ).await.unwrap();
         wire.send(platform_duplex_open_message("slow-upload", &Default::default())).await.unwrap();
         assert_eq!(wire.inbound.recv().await.unwrap().unwrap().kind, "platform_duplex_opened");
@@ -3062,15 +3265,7 @@ mod platform_duplex_tests {
 
     #[tokio::test]
     async fn chunked_platform_quic_upload_survives_slow_receiver_with_heartbeats() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
-        let mut tls = rustls::ServerConfig::builder().with_no_client_auth()
-            .with_single_cert(vec![cert.cert.der().clone()], key.into()).unwrap();
-        tls.alpn_protocols = vec![SUPPLIER_QUIC_ALPN.to_vec()];
-        let mut config = quinn::ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
-        ));
+        let mut config = mock_platform_quic_config();
         let mut transport = quinn::TransportConfig::default();
         transport.stream_receive_window((32 * 1024u32).into());
         transport.receive_window((32 * 1024u32).into());
@@ -3130,7 +3325,7 @@ mod platform_duplex_tests {
             let _ = stopped.await;
             digest
         });
-        let wire = connect_platform_quic_wire(&format!("quic://{}/supplier", peer.local_addr().unwrap()), "access").await.unwrap();
+        let (wire, _) = open_platform_wire(&mock_platform_endpoint(Some(peer.local_addr().unwrap()), None), "access", false, false).await.unwrap();
         let (_network, changes) = tokio::sync::watch::channel(0);
         let physical = platform_physical_connection(wire, "quic".into(), "access".into(),
             Arc::new(StdMutex::new("access".into())), Arc::new(Notify::new()), changes);
@@ -3159,15 +3354,7 @@ mod platform_duplex_tests {
     }
 
     async fn check_quic_recovery_boundary(session_timeout: bool) {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
-        let mut tls = rustls::ServerConfig::builder().with_no_client_auth()
-            .with_single_cert(vec![cert.cert.der().clone()], key.into()).unwrap();
-        tls.alpn_protocols = vec![SUPPLIER_QUIC_ALPN.to_vec()];
-        let config = quinn::ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
-        ));
+        let config = mock_platform_quic_config();
         let quic = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
         let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = Endpoint {

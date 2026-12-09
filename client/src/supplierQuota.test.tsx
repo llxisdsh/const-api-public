@@ -154,6 +154,15 @@ describe("QuotaVisual", () => {
     expect(health).toEqual(before);
   });
 
+  it("displays Grok monthly plan credits separately from the monthly spending cap", () => {
+    const { container } = render(<QuotaVisual channel={{ kind: "subscription_adapter", subscription: { daily_request_limit: 0 } }} health={{ quota_windows: [
+      { source: "grok_credits", window: "global:Monthly", remaining_ratio: 0.75 },
+      { source: "grok_billing", window: "monthly", remaining_ratio: 0 },
+    ] }} formatCountdown={() => ""} />);
+    expect(container.querySelector(".quota-visual > .quota-window-list")).toHaveTextContent("套餐月额度");
+    expect(container.querySelector(".quota-extra")).toHaveTextContent("额外付费（月）");
+  });
+
   it("does not turn auxiliary-only data or very low usage into a full main balance", () => {
     const channel = { kind: "subscription_adapter", subscription: { daily_request_limit: 0 } };
     expect(quotaDetailLabel({ remaining_ratio: 1, quota_status: "unknown", quota_windows: [

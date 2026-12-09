@@ -16,23 +16,29 @@ impl CodexModelSource {
 }
 
 const CODEX_CATALOG_CONFIG_PATHS: &[&[&str]] = &[&["model_catalog_json"], &["web_search"]];
+const CODEX_MANAGED_CATALOG_FILE: &str = "const-api.models.json";
 const CODEX_MAX_CATALOG_CONTEXT: u64 = i64::MAX as u64 / 100;
 
+fn codex_catalog_search_field(field: &ToolConfigOwnedField) -> bool {
+    matches!(field.path.as_slice(), [ToolConfigFieldPath::Key(key)] if key == "web_search")
+}
+
 fn codex_managed_catalog_path() -> PathBuf {
-    codex_home().join("const-api.models.json")
+    codex_home().join(CODEX_MANAGED_CATALOG_FILE)
 }
 
 fn codex_model_source_from_config(raw: &str) -> CodexModelSource {
-    let managed = codex_managed_catalog_path();
-    if raw.parse::<DocumentMut>().ok().is_some_and(|doc| {
-        doc.get("model_catalog_json")
-            .and_then(Item::as_str)
-            .is_some_and(|path| Path::new(path) == managed)
-    }) {
+    if raw.parse::<DocumentMut>().is_ok_and(|doc| uses_codex_managed_catalog(&doc, &codex_managed_catalog_path())) {
         CodexModelSource::Const
     } else {
         CodexModelSource::Codex
     }
+}
+
+fn uses_codex_managed_catalog(doc: &DocumentMut, expected: &Path) -> bool {
+    doc.get("model_catalog_json")
+        .and_then(Item::as_str)
+        .is_some_and(|path| Path::new(path) == expected)
 }
 
 pub(crate) fn current_codex_model_source() -> Result<CodexModelSource> {

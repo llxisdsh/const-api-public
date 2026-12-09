@@ -2882,7 +2882,109 @@ pub(crate) async fn proxy_websocket_request(
     Ok(response)
 }
 
-type ResponsesClientInput = futures_util::stream::BoxStream<'static, Result<warp::ws::Message, warp::Error>>;
+enum ResponsesClientFrame {
+    Forward(warp::ws::Message),
+    Reply(warp::ws::Message),
+}
+
+struct ResponsesClientInput {
+    socket: futures_util::stream::SplitStream<warp::ws::WebSocket>,
+    shared: Arc<ProxyShared>,
+    headers: warp::http::HeaderMap,
+    protection_session: Option<String>,
+    rejected_steers: u64,
+    stream_id: Option<String>,
+    response_id: Option<String>,
+}
+
+impl ResponsesClientInput {
+    fn requested_stream_id(request: &serde_json::Value) -> Option<String> {
+        // The official SDK accepts named lanes of up to 256 ASCII characters.
+        request["stream_id"].as_str().filter(|id| !id.is_empty() && id.len() <= 256).map(str::to_owned)
+    }
+
+    fn bind_stream(&mut self, stream_id: Option<String>) {
+        self.stream_id = stream_id;
+        self.response_id = None;
+    }
+
+    fn observe_response_id(&mut self, id: Option<&str>) {
+        if self.stream_id.is_some() && self.response_id.is_none() {
+            self.response_id = id.filter(|id| !id.is_empty() && id.len() <= 1024).map(str::to_owned);
+        }
+    }
+
+    async fn next(&mut self) -> Option<Result<ResponsesClientFrame, warp::Error>> {
+        let event = self.socket.next().await?;
+        Some(event.map(|message| {
+            let lane = self.response_id.as_deref().zip(self.stream_id.as_deref());
+            if let Some(reply) = responses_steer_rejection(&message, self.rejected_steers, lane) {
+                self.rejected_steers += 1;
+                return ResponsesClientFrame::Reply(reply);
+            }
+            let config = self.shared.config_snapshot();
+            let message = if config.protect_outgoing_secrets {
+                crate::outgoing_secrets::protect_ws(message, &config.api_key, &self.headers, &mut self.protection_session)
+            } else {
+                message
+            };
+            ResponsesClientFrame::Forward(message)
+        }))
+    }
+}
+
+// A pre-acceptance rejection belongs to the submitting socket. Never send its
+// input to a supplier, mutate it during prompt protection, or end the parent.
+fn responses_steer_rejection(
+    message: &warp::ws::Message,
+    sequence: u64,
+    lane: Option<(&str, &str)>,
+) -> Option<warp::ws::Message> {
+    use serde_json::value::RawValue;
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Submission<'a> {
+        #[serde(rename = "type", borrow, skip_serializing)]
+        kind: std::borrow::Cow<'a, str>,
+        #[serde(borrow)]
+        previous_response_id: Option<&'a RawValue>,
+        #[serde(borrow)]
+        input: Option<&'a RawValue>,
+    }
+    #[derive(serde::Serialize)]
+    struct Rejection<'a> {
+        #[serde(rename = "type")]
+        event_type: &'static str,
+        sequence_number: u64,
+        steer: Submission<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stream_id: Option<&'a str>,
+        error: serde_json::Value,
+    }
+    let text = client_response_create_text(message).ok()?;
+    if !text.contains("steer") && !text.contains("\\u") {
+        return None;
+    }
+    let submission: Submission<'_> = serde_json::from_str(text).ok()?;
+    if submission.kind != "response.steer" {
+        return None;
+    }
+    let stream_id = lane.and_then(|(parent, stream)| {
+        let target: String = serde_json::from_str(submission.previous_response_id?.get()).ok()?;
+        (target == parent).then_some(stream)
+    });
+    let reply = Rejection {
+        event_type: "response.steer.failed",
+        sequence_number: sequence,
+        steer: submission,
+        stream_id,
+        error: serde_json::json!({
+            "type": "invalid_request_error",
+            "code": "steering_not_supported",
+            "message": "Send the additional input in a response.create after the current response ends."
+        }),
+    };
+    Some(warp::ws::Message::text(serde_json::to_string(&reply).expect("validated JSON fields serialize")))
+}
 
 async fn run_responses_websocket_proxy(
     client_socket: warp::ws::WebSocket,
@@ -2891,19 +2993,15 @@ async fn run_responses_websocket_proxy(
     first_activity_guard: crate::update_activity::UpdateActivityGuard,
 ) {
     let (mut client_sender, client_receiver) = client_socket.split();
-    let ingress = shared.clone();
-    let ingress_headers = client_headers.clone();
-    let mut protection_session = None;
-    // Every first and subsequent turn crosses this boundary before local,
-    // marketplace, or HTTP-bridge selection. A settings change applies next turn.
-    let mut client_receiver: ResponsesClientInput = client_receiver.map(move |event| {
-        event.map(|message| {
-            let config = ingress.config_snapshot();
-            if config.protect_outgoing_secrets {
-                crate::outgoing_secrets::protect_ws(message, &config.api_key, &ingress_headers, &mut protection_session)
-            } else { message }
-        })
-    }).boxed();
+    let mut client_receiver = ResponsesClientInput {
+        socket: client_receiver,
+        shared: shared.clone(),
+        headers: client_headers.clone(),
+        protection_session: None,
+        rejected_steers: 0,
+        stream_id: None,
+        response_id: None,
+    };
     // The upgrade is finished. An idle socket waiting for its first turn is not
     // an executing request; reacquire the update admission after reading it.
     drop(first_activity_guard);
@@ -2921,9 +3019,16 @@ async fn run_responses_websocket_proxy(
                         // Tungstenite answers Ping when polled again. Control
                         // frames are not response.create and do not reset the
                         // first-message deadline.
-                        Some(Ok(message)) if message.is_ping() || message.is_pong() => continue,
-                        Some(Ok(message)) if message.is_close() => return None,
-                        message => return message,
+                        Some(Ok(ResponsesClientFrame::Reply(reply))) => {
+                            if client_sender.send(reply).await.is_err() { return None; }
+                        }
+                        Some(Ok(ResponsesClientFrame::Forward(message))) => {
+                            if message.is_ping() || message.is_pong() { continue; }
+                            if message.is_close() { return None; }
+                            return Some(Ok(message));
+                        }
+                        Some(Err(error)) => return Some(Err(error)),
+                        None => return None,
                     }
                 }
             },
@@ -3265,6 +3370,7 @@ async fn run_responses_websocket_proxy(
         .map(str::trim)
         .unwrap_or_default()
         .to_string();
+    client_receiver.bind_stream(ResponsesClientInput::requested_stream_id(&first_value));
     let mut turn_active = true;
     let mut interrupt_forwarded = false;
     let mut bridge_handoff = None;
@@ -3296,28 +3402,28 @@ async fn run_responses_websocket_proxy(
                 break;
             }
             client_message = client_receiver.next() => {
-                let Some(client_message) = client_message else {
-                    if let (Some(request), Some(channel)) =
-                        (active_subscription_request.take(), channel.as_ref())
-                    {
-                        request.finalize(SubscriptionWebsocketEnd::DownstreamCancelled, Some(&shared), channel);
+                let incoming = match client_message {
+                    Some(Ok(ResponsesClientFrame::Forward(message))) => Ok(message),
+                    Some(Ok(ResponsesClientFrame::Reply(reply))) => {
+                        if client_sender.send(reply).await.is_ok() { continue; }
+                        Err("downstream_send_failed")
                     }
-                    if let Some(diagnostics) = upstream_diagnostics.as_mut() {
-                        diagnostics.set_close_reason("downstream_closed");
-                    }
-                    break;
-                };
-                let client_message = match client_message {
-                    Ok(message) => message,
-                    Err(error) => {
+                    Some(Err(error)) => {
                         report_responses_websocket_read_error(&mut client_sender, &error).await;
+                        Err("downstream_read_error")
+                    }
+                    None => Err("downstream_closed"),
+                };
+                let client_message = match incoming {
+                    Ok(message) => message,
+                    Err(reason) => {
                         if let (Some(request), Some(channel)) =
                             (active_subscription_request.take(), channel.as_ref())
                         {
                             request.finalize(SubscriptionWebsocketEnd::DownstreamCancelled, Some(&shared), channel);
                         }
                         if let Some(diagnostics) = upstream_diagnostics.as_mut() {
-                            diagnostics.set_close_reason("downstream_read_error");
+                            diagnostics.set_close_reason(reason);
                         }
                         break;
                     }
@@ -3538,6 +3644,7 @@ async fn run_responses_websocket_proxy(
                     active_subscription_request = pending_subscription_request;
                     active_local_promotion = pending_local_promotion;
                     active_turn_capacity = pending_turn_capacity;
+                    client_receiver.bind_stream(ResponsesClientInput::requested_stream_id(&value));
                     turn_active = true;
                 } else if client_message.is_ping() {
                     if let Err(error) = upstream_sender
@@ -3638,7 +3745,10 @@ async fn run_responses_websocket_proxy(
                 let (client_message, terminal_status) = match upstream_message {
                     tokio_tungstenite::tungstenite::Message::Text(text) => {
                         let text = text.to_string();
-                        let terminal_metadata = responses_websocket_terminal_metadata(&text);
+                        let terminal_metadata = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|event| {
+                            client_receiver.observe_response_id(responses_websocket_response_id(&event));
+                            responses_websocket_terminal_metadata_from_value(&event, None)
+                        });
                         if platform_first_response_pending
                             && responses_websocket_allows_http_bridge(&text)
                         {
@@ -5259,7 +5369,7 @@ impl ResponsesWebsocketBridgeCapture {
         );
         match event_type {
             Some("response.created") => {
-                if let Some(response_id) = responses_websocket_bridge_response_id(event) {
+                if let Some(response_id) = responses_websocket_response_id(event) {
                     self.response_id = Some(response_id.to_string());
                 }
             }
@@ -5280,7 +5390,7 @@ impl ResponsesWebsocketBridgeCapture {
             Some("response.completed") => {
                 self.completed = true;
                 self.stored = event.pointer("/response/store").and_then(serde_json::Value::as_bool) == Some(true);
-                if let Some(response_id) = responses_websocket_bridge_response_id(event) {
+                if let Some(response_id) = responses_websocket_response_id(event) {
                     self.response_id = Some(response_id.to_string());
                 }
                 if let Some(output) = event
@@ -5316,7 +5426,7 @@ impl ResponsesWebsocketBridgeCapture {
     }
 }
 
-fn responses_websocket_bridge_response_id(event: &serde_json::Value) -> Option<&str> {
+fn responses_websocket_response_id(event: &serde_json::Value) -> Option<&str> {
     event
         .pointer("/response/id")
         .and_then(serde_json::Value::as_str)
@@ -5407,7 +5517,11 @@ async fn run_responses_websocket_http_bridge(
                 message = client_receiver.next() => message,
             };
             let message = match message {
-                Some(Ok(message)) => message,
+                Some(Ok(ResponsesClientFrame::Reply(reply))) => {
+                    if client_sender.send(reply).await.is_err() { return; }
+                    continue;
+                }
+                Some(Ok(ResponsesClientFrame::Forward(message))) => message,
                 Some(Err(error)) => {
                     report_responses_websocket_read_error(&mut client_sender, &error).await;
                     return;
@@ -5493,6 +5607,7 @@ async fn run_responses_websocket_http_bridge(
             };
             value["model"] = model.into();
         }
+        let stream_id = ResponsesClientInput::requested_stream_id(&value);
         let request = match bridge.prepare(value) {
             Ok(request) => request,
             Err((code, message)) => {
@@ -5511,8 +5626,10 @@ async fn run_responses_websocket_http_bridge(
                 continue;
             }
         };
+        client_receiver.bind_stream(stream_id);
         let completed = match request {
             ResponsesWebsocketBridgeRequest::Warmup { response_id } => {
+                client_receiver.observe_response_id(Some(&response_id));
                 for event in responses_websocket_warmup_events(&response_id) {
                     if client_sender
                         .send(warp::ws::Message::text(event.to_string()))
@@ -5569,6 +5686,7 @@ async fn run_responses_websocket_http_bridge(
                     return;
                 };
                 let completed = capture.completed;
+                client_receiver.observe_response_id(capture.response_id.as_deref());
                 bridge.commit(submitted_input, reusable_history, capture);
                 next_request = pending_request;
                 completed
@@ -5647,10 +5765,15 @@ async fn forward_responses_websocket_bridge_response(
     let mut saw_event = false;
     let mut buffered = Vec::new();
     loop {
+        client_receiver.observe_response_id(capture.response_id.as_deref());
         let next = tokio::select! {
             message = client_receiver.next() => {
                 match message {
-                    Some(Ok(message)) if message.is_ping() => {
+                    Some(Ok(ResponsesClientFrame::Reply(reply))) => {
+                        client_sender.send(reply).await.ok()?;
+                        continue;
+                    }
+                    Some(Ok(ResponsesClientFrame::Forward(message))) if message.is_ping() => {
                         if client_sender
                             .send(warp::ws::Message::pong(message.as_bytes().to_vec()))
                             .await
@@ -5660,8 +5783,8 @@ async fn forward_responses_websocket_bridge_response(
                         }
                         continue;
                     }
-                    Some(Ok(message)) if message.is_pong() => continue,
-                    Some(Ok(message)) if message.is_close() => return None,
+                    Some(Ok(ResponsesClientFrame::Forward(message))) if message.is_pong() => continue,
+                    Some(Ok(ResponsesClientFrame::Forward(message))) if message.is_close() => return None,
                     Some(Err(error)) => {
                         report_responses_websocket_read_error(client_sender, &error).await;
                         return None;
@@ -5680,7 +5803,7 @@ async fn forward_responses_websocket_bridge_response(
                         }
                         continue;
                     }
-                    Some(Ok(message)) => {
+                    Some(Ok(ResponsesClientFrame::Forward(message))) => {
                         let text = match client_response_create_text(&message) {
                             Ok(text) => text,
                             Err((code, message)) => {
@@ -5990,6 +6113,7 @@ pub(crate) fn responses_websocket_upstream_request(
         }
         request.headers_mut().append(name, value.clone());
     }
+    crate::codex_identity::apply_response_exclusions(request.headers_mut(), None);
     crate::channel_user_agent::apply_to_headers(channel, request.headers_mut());
     let mut auth_headers = reqwest::header::HeaderMap::new();
     crate::channel_executor::apply_upstream_auth(&mut auth_headers, channel, target, true)?;
@@ -6033,7 +6157,7 @@ fn openai_subscription_websocket_request_with_options(
     let identity = options.profile.identity();
     let context_headers =
         codex_subscription_model_request_context_headers(Some(client_headers), &identity);
-    crate::codex_identity::copy_response_exclusions(client_headers, request.headers_mut());
+    crate::codex_identity::apply_response_exclusions(request.headers_mut(), Some(client_headers));
     for (name, value) in context_headers {
         if let Some(name) = name {
             request.headers_mut().insert(name, value);
@@ -6173,6 +6297,18 @@ mod responses_websocket_tests {
         assert!(validate_response_create_frame(frame).is_err(), "first frame must still be create");
         assert!(!is_responses_interrupt_frame(r#"{"type":"response.create","input":[]}"#));
         assert!(!is_responses_interrupt_frame("not JSON"));
+    }
+
+    #[test]
+    fn steer_rejection_uses_only_the_top_level_event_type() {
+        let create = warp::ws::Message::text(r#"{"input":"explain response.steer","type":"response.create"}"#);
+        assert!(responses_steer_rejection(&create, 0, None).is_none());
+        let steer = warp::ws::Message::text(r#"{"input":"a\u0020b","previous_response_id":"r","type":"response.st\u0065er"}"#);
+        let reply = responses_steer_rejection(&steer, 2, Some(("other", "another-lane"))).unwrap();
+        let event: serde_json::Value = serde_json::from_slice(reply.as_bytes()).unwrap();
+        assert_eq!(event["steer"], serde_json::json!({"input":"a b", "previous_response_id":"r"}));
+        assert_eq!(event["sequence_number"], 2);
+        assert!(event.get("stream_id").is_none());
     }
 
     #[tokio::test]
@@ -7414,6 +7550,7 @@ mod responses_websocket_tests {
         inbound.insert("session-id", "fixture-session".parse().unwrap());
         inbound.insert("x-codex-turn-state", "fixture-state".parse().unwrap());
         inbound.insert("x-codex-exclude", "tools".parse().unwrap());
+        inbound.insert("x-codex-exclude-stream-fields", "reasoning.added.encrypted_content".parse().unwrap());
         inbound.insert("authorization", "Bearer must-not-forward".parse().unwrap());
         let request = openai_subscription_websocket_request(&format!("http://{address}/responses"),
             "fixture-token", &serde_json::json!({"account_id":"fixture-account"}), &inbound).unwrap();
@@ -7429,6 +7566,7 @@ mod responses_websocket_tests {
         assert_eq!(received["session-id"], "fixture-session");
         assert_eq!(received["x-codex-turn-state"], "fixture-state");
         assert_eq!(received["x-codex-exclude"], "tools");
+        assert_eq!(received["x-codex-exclude-stream-fields"], "reasoning.added.encrypted_content");
         assert_eq!(received["authorization"], "Bearer fixture-token");
         server.await.unwrap();
     }
@@ -7496,9 +7634,14 @@ mod responses_websocket_tests {
         let mut headers = warp::http::HeaderMap::new();
         headers.insert("user-agent", "caller/7".parse().unwrap());
 
+        headers.insert("x-codex-exclude", "usage".parse().unwrap());
+        headers.append("x-codex-exclude-stream-fields", "reasoning.done.encrypted_content".parse().unwrap());
+        headers.append("x-codex-exclude-stream-fields", "delta.sequence_number".parse().unwrap());
         let request = responses_websocket_upstream_request(&channel, &target, &headers)
             .expect("HTTP surface WebSocket request");
 
+        assert!(!request.headers().contains_key("x-codex-exclude"));
+        assert_eq!(request.headers()["x-codex-exclude-stream-fields"], "delta.sequence_number");
         assert_eq!(request.headers()["user-agent"], "opencode/1.18.31");
     }
 

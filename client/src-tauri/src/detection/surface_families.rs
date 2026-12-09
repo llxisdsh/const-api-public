@@ -112,11 +112,11 @@ const ANTHROPIC_OPERATION_FAMILY_PROBES: &[SurfaceOperationFamilyProbe] = &[
 const GEMINI_OPERATION_FAMILY_PROBES: &[SurfaceOperationFamilyProbe] = &[
     SurfaceOperationFamilyProbe {
         capability: "gemini.batches",
-        path: "/v1beta/batches?pageSize=1",
+        path: "/v1/batches?pageSize=1",
     },
     SurfaceOperationFamilyProbe {
         capability: "gemini.file_search",
-        path: "/v1beta/fileSearchStores?pageSize=1",
+        path: "/v1/fileSearchStores?pageSize=1",
     },
     SurfaceOperationFamilyProbe {
         capability: "gemini.generated_media",
@@ -136,7 +136,7 @@ const GEMINI_OPERATION_FAMILY_PROBES: &[SurfaceOperationFamilyProbe] = &[
     },
     SurfaceOperationFamilyProbe {
         capability: "gemini.operations",
-        path: "/v1beta/operations?pageSize=1",
+        path: "/v1/operations?pageSize=1",
     },
 ];
 

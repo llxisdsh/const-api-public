@@ -186,7 +186,7 @@ function quotaWindowItems(
       const model = (window.model || "").trim();
       return {
         key: `official-${window.source || "unknown"}-${window.window || index}-${index}`,
-        label: cursorQuotaLabel(window) || (model
+        label: providerQuotaLabel(window) || (model
           ? model
           : bucket
             ? `${quotaWindowLabel(window.window)} \u00b7 ${bucket}`
@@ -370,6 +370,7 @@ function quotaSourceLabel(source?: string) {
     case "anthropic_header":
       return tr("quota.sources.claude");
     case "grok_billing":
+    case "grok_credits":
     case "grok_header":
       return tr("quota.sources.grok");
     case "kiro_billing":
@@ -391,7 +392,11 @@ function quotaSourceLabel(source?: string) {
   }
 }
 
-function cursorQuotaLabel(window: QuotaWindowLike) {
+function providerQuotaLabel(window: QuotaWindowLike) {
+  if (quotaWindowNormalizedName(window.window) === "monthly") {
+    if (window.source === "grok_credits") return tr("quota.includedMonthly");
+    if (window.source === "grok_billing") return tr("quota.onDemandMonthly");
+  }
   if (window.source !== "cursor_billing") return "";
   switch (window.token_type) {
     case "cursor_models": return tr("quota.cursorModels");

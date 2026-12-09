@@ -415,7 +415,7 @@ pub(crate) fn convert_canonical_response(
 fn convert_canonical_response_inner(
     source: ProtocolKind,
     target: ProtocolKind,
-    response: CanonicalResponseV2,
+    mut response: CanonicalResponseV2,
     native_body: &Value,
     source_context: &AdapterContext,
     target_context: &AdapterContext,
@@ -425,6 +425,9 @@ fn convert_canonical_response_inner(
             body: native_body.clone(),
             plan: ConversionPlan::native_passthrough(target),
         });
+    }
+    if source == ProtocolKind::OpenAiResponses {
+        response.omit_unfinished_responses_tools();
     }
     let model = response
         .model

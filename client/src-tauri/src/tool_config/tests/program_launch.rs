@@ -9,17 +9,19 @@
     #[test]
     fn external_environment_detection_lists_names_only_for_the_selected_tool() {
         let claude = defined_tool_environment_variables_with("claude", |name| {
-            matches!(name, "ANTHROPIC_AUTH_TOKEN" | "CLAUDE_CODE_USE_VERTEX")
+            matches!(name, "ANTHROPIC_AUTH_TOKEN" | "CLAUDE_CODE_USE_VERTEX"
+                | "ANTHROPIC_MODEL" | "ANTHROPIC_DEFAULT_SONNET_MODEL" | "CLAUDE_CODE_SUBAGENT_MODEL")
         });
         let gemini = defined_tool_environment_variables_with("gemini", |name| {
-            matches!(name, "GEMINI_API_KEY" | "GEMINI_CLI_HOME")
+            matches!(name, "GEMINI_API_KEY" | "GEMINI_CLI_HOME" | "GEMINI_MODEL" | "CODE_ASSIST_ENDPOINT")
         });
 
         assert_eq!(
             claude,
-            vec!["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_VERTEX"]
+            vec!["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_VERTEX", "ANTHROPIC_MODEL",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"]
         );
-        assert_eq!(gemini, vec!["GEMINI_API_KEY", "GEMINI_CLI_HOME"]);
+        assert_eq!(gemini, vec!["GEMINI_API_KEY", "GEMINI_CLI_HOME", "GEMINI_MODEL", "CODE_ASSIST_ENDPOINT"]);
         assert!(defined_tool_environment_variables_with("codex", |_| true).is_empty());
 
         let warning = external_launch_environment_warning(&gemini);
@@ -99,7 +101,8 @@
                 TOOL_CONFIG_ROOT_URL, "mock-key", ToolConfigRemoveMode::NativeRoute,
             ).unwrap();
             let restored = read_json_or_default(&path, serde_json::Value::Null).unwrap();
-            assert_eq!(restored["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], "user-fable");
+            assert!(restored.get("model").is_none());
+            assert_eq!(restored["env"], serde_json::json!({"UNRELATED":"user-value"}));
         });
     }
 

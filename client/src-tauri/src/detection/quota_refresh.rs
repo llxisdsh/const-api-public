@@ -106,8 +106,14 @@ where
             return Ok(state.windows.clone());
         }
     }
-    let result = fetch.await;
-    if let Ok(windows) = &result {
+    // A response that finishes after an inference failure may have sampled
+    // quota before it. Use the start of I/O for passive recovery ordering.
+    let sampled_at = now_unix();
+    let mut result = fetch.await;
+    if let Ok(windows) = &mut result {
+        for window in windows.iter_mut() {
+            window.checked_at_unix = window.checked_at_unix.min(sampled_at);
+        }
         crate::supplier::health_recovery::record_quota_success(windows);
     }
     let mut state = cache.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -220,8 +226,12 @@ mod tests {
                 .and(warp::path("billing"))
                 .and(warp::header::exact("authorization", "Bearer quota-test"))
                 .and(warp::header::exact("x-xai-token-auth", "xai-grok-cli"))
+                .and(warp::header::exact("x-grok-client-version", GROK_CLI_VERSION))
+                .and(warp::header::exact("x-grok-client-mode", "headless"))
+                .and(warp::header::<String>("user-agent"))
                 .and(warp::query::<std::collections::HashMap<String, String>>())
-                .and_then(move |query: std::collections::HashMap<String, String>| {
+                .and_then(move |agent: String, query: std::collections::HashMap<String, String>| {
+                    assert_eq!(agent, format!("grok-shell/{GROK_CLI_VERSION} ({}; {})", std::env::consts::OS, std::env::consts::ARCH));
                     let barrier = barrier.clone();
                     let seen = seen.clone();
                     async move {
@@ -234,7 +244,7 @@ mod tests {
                         let body = if status != 200 {
                             serde_json::json!({"error": if weekly { "weekly unavailable" } else { "monthly unavailable" }})
                         } else if weekly {
-                            serde_json::json!({"config": {"creditUsagePercent": 25}})
+                            serde_json::json!({"config": {"creditUsagePercent": 25, "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY"}}})
                         } else {
                             serde_json::json!({"config": {"used": 100, "monthlyLimit": 100}})
                         };

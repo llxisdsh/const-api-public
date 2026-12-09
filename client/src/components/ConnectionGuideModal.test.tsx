@@ -57,9 +57,9 @@ describe("ConnectionGuideModal", () => {
       ["guide-anthropic-messages-url", "Anthropic Messages URL", "/anthropic/v1/messages"],
       ["guide-anthropic-models-url", "Anthropic 模型发现 URL", "/anthropic/v1/models"],
       ["guide-gemini-url", "Gemini Base URL", "/gemini"],
-      ["guide-gemini-generate-url", "Gemini 请求 URL", "/gemini/v1beta/models/{model}:generateContent"],
-      ["guide-gemini-stream-url", "Gemini 流式请求 URL", "/gemini/v1beta/models/{model}:streamGenerateContent?alt=sse"],
-      ["guide-gemini-models-url", "Gemini 模型发现 URL", "/gemini/v1beta/models"],
+      ["guide-gemini-generate-url", "Gemini 请求 URL", "/gemini/v1/models/{model}:generateContent"],
+      ["guide-gemini-stream-url", "Gemini 流式请求 URL", "/gemini/v1/models/{model}:streamGenerateContent?alt=sse"],
+      ["guide-gemini-models-url", "Gemini 模型发现 URL", "/gemini/v1/models"],
     ];
     for (const [field, label, path] of addresses) {
       await user.click(screen.getByRole("button", { name: `复制 ${label}` }));
@@ -199,7 +199,7 @@ describe("ConnectionGuideModal", () => {
     />);
     await user.click(screen.getByRole("button", { name: "Copy Gemini Model discovery URL" }));
     expect(props.onCopy).toHaveBeenLastCalledWith(
-      "guide-gemini-models-url", "Gemini Model discovery URL", "http://[::1]:43127/gemini/v1beta/models",
+      "guide-gemini-models-url", "Gemini Model discovery URL", "http://[::1]:43127/gemini/v1/models",
     );
     await user.click(screen.getByRole("button", { name: "Copy OpenAI Responses URL" }));
     expect(props.onCopy).toHaveBeenLastCalledWith(

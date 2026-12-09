@@ -229,6 +229,7 @@ pub(crate) struct StreamConverter {
     renderer: StreamRenderer,
     target_protocol: ProtocolKind,
     failure: Option<StreamError>,
+    pub(crate) interrupted: bool,
     notices: Vec<StreamConversionNotice>,
 }
 
@@ -238,12 +239,18 @@ pub(crate) fn stream_converter(
     model: impl Into<String>,
 ) -> StreamConverter {
     let model = model.into();
+    let parser = StreamParser::new(source, &model);
     StreamConverter {
         tool_mapper: None,
-        parser: StreamParser::new(source, &model),
+        parser: if source == ProtocolKind::OpenAiResponses && source == target {
+            parser.retaining_partial_tools()
+        } else {
+            parser
+        },
         renderer: StreamRenderer::new(target, model).with_source_protocol(source),
         target_protocol: target,
         failure: None,
+        interrupted: false,
         notices: Vec::new(),
     }
 }
@@ -725,6 +732,10 @@ impl StreamConverter {
         }
         let mut output = Vec::new();
         for event in events {
+            if let CanonicalStreamEvent::ResponseDone(finish) = event {
+                self.interrupted = self.target_protocol != ProtocolKind::OpenAiResponses
+                    && finish.reason == crate::protocol::ir::FinishReason::Cancelled;
+            }
             match self.renderer.push(event) {
                 Ok(bytes) => output.extend_from_slice(&bytes),
                 Err(error) => {

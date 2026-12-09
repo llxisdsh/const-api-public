@@ -195,6 +195,7 @@ pub(crate) fn parse_quota(
                 checked_at_unix: now,
                 model: None,
                 token_type: None,
+                ..Default::default()
             });
         }
     };

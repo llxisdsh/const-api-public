@@ -347,7 +347,7 @@ fn model_writers_use_their_own_sdk_url_contracts() {
     );
     assert_eq!(
         provider["models"]["native-gemini"]["provider"],
-        serde_json::json!({"npm":"@ai-sdk/google","api":"http://127.0.0.1:38787/gemini/v1beta"})
+        serde_json::json!({"npm":"@ai-sdk/google","api":"http://127.0.0.1:38787/gemini/v1"})
     );
     let mut root = serde_json::json!({});
     upsert_pi_config(
@@ -369,7 +369,7 @@ fn model_writers_use_their_own_sdk_url_contracts() {
         .iter()
         .find(|model| model["id"] == "native-gemini")
         .unwrap();
-    assert_eq!(gemini["baseUrl"], "http://127.0.0.1:38787/gemini/v1beta");
+    assert_eq!(gemini["baseUrl"], "http://127.0.0.1:38787/gemini/v1");
     let before = root.clone();
     upsert_pi_config(
         &mut root,
@@ -457,7 +457,7 @@ fn versioned_sdk_urls_keep_status_and_cancel_stable_after_key_rotation() {
                 .iter()
                 .find(|model| model["id"] == "native-gemini")
                 .unwrap();
-            assert_eq!(gemini["baseUrl"], "http://127.0.0.1:38787/gemini/v1beta");
+            assert_eq!(gemini["baseUrl"], "http://127.0.0.1:38787/gemini/v1");
             let messages = models
                 .iter()
                 .find(|model| model["id"] == "native-messages")

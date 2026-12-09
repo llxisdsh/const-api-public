@@ -346,8 +346,10 @@ function callDetailFields(record: CallRecord, channelName: string, cnyPerUSD?: n
     [tr("callLogs.fields.cacheRate"), formatCacheRate(callRecordCacheRate(record))],
     ...(typeof record.agy_reused_turns === "number" ? [[tr("callLogs.fields.agySession"),
       record.agy_reused_turns > 0
-        ? tr("callLogs.fields.agySessionResumed", { turns: record.agy_reused_turns })
+        ? tr(record.agy_session_mode === "live" ? "callLogs.fields.agySessionLive" : "callLogs.fields.agySessionResumed", { turns: record.agy_reused_turns })
         : tr("callLogs.fields.agySessionNew")] as [string, string]] : []),
+    ...(typeof record.agy_prepare_ms === "number" ? [[tr("callLogs.fields.agyPrepare"), `${record.agy_prepare_ms}ms`] as [string, string]] : []),
+    ...(typeof record.agy_first_text_ms === "number" ? [[tr("callLogs.fields.agyFirstText"), `${record.agy_first_text_ms}ms`] as [string, string]] : []),
     [tr("callLogs.fields.duration"), formatDurationMS(callRecordDuration(record))],
     [tr("callLogs.fields.priceRatio"), formatPriceRatio(pricing.price_ratio)],
     ...(switchReason ? [[tr("callLogs.fields.channelSelection"), switchReason] as [string, string]] : []),
@@ -713,7 +715,8 @@ function firstNonEmptyString(...values: unknown[]) {
 function protocolFromPath(path: string) {
   if (path.includes("/v1/responses")) return "openai_responses";
   if (path.includes("/v1/messages") || path.endsWith("/messages")) return "anthropic_messages";
-  if (path.includes("/v1beta/") || path.includes("/v1/models/")) return "gemini_native";
+  if (path.includes("/gemini/") || path.includes("/v1beta/")
+    || /\/v1\/models\/[^?]+(?::|%3[aA])(?:generateContent|streamGenerateContent|countTokens|embedContent|batchEmbedContents)(?:\?|$)/.test(path)) return "gemini_native";
   if (path.includes("/v1/chat/completions")) return "openai_chat";
   return "";
 }

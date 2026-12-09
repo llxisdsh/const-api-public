@@ -8,6 +8,9 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(5);
+// Reuse an existing upstream connection across a coding pause. The peer can
+// close it sooner. This is an idle pool lifetime, not a request deadline.
+pub(crate) const MODEL_HTTP_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 // Recommended routes for CONST-owned traffic. These are code policy, not user
 // settings. Current platform endpoints are domestic; channel traffic instead
@@ -238,6 +241,7 @@ pub(crate) fn channel_client(use_system_proxy: bool) -> reqwest::Result<Client> 
         use_system_proxy,
         move || {
             let builder = Client::builder()
+                .pool_idle_timeout(MODEL_HTTP_POOL_IDLE_TIMEOUT)
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(crate::MODEL_REQUEST_TIMEOUT)
                 .retry(reqwest::retry::never());
@@ -401,6 +405,33 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     use warp::Filter;
+
+    #[tokio::test]
+    #[ignore = "offline comparison with a real 100-second idle interval"]
+    async fn model_http_pool_reuses_a_connection_across_a_coding_pause() {
+        let peer = warp::filters::addr::remote()
+            .map(|peer: Option<std::net::SocketAddr>| peer.unwrap().to_string());
+        let (addr, server) = crate::bind_ephemeral!(peer, ([127, 0, 0, 1], 0));
+        let server = tokio::spawn(server);
+        let url = format!("http://{addr}/");
+        let old = Client::builder().no_proxy().build().unwrap();
+        let channel = channel_client(false).unwrap();
+        let request = |client: &Client| client.get(&url).send();
+        let first_old = request(&old).await.unwrap().text().await.unwrap();
+        let first_channel = request(&channel).await.unwrap().text().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(100)).await;
+        let next_old = request(&old).await.unwrap().text().await.unwrap();
+        let next_channel = request(&channel).await.unwrap().text().await.unwrap();
+        assert_ne!(
+            first_old, next_old,
+            "the original 90s pool should dial again"
+        );
+        assert_eq!(
+            first_channel, next_channel,
+            "the model channel should reuse its socket"
+        );
+        server.abort();
+    }
 
     #[tokio::test]
     async fn ordinary_websocket_keeps_certificate_verification() {

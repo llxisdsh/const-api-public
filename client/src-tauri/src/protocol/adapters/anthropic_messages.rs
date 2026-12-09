@@ -277,7 +277,9 @@ impl ProtocolAdapter for AnthropicMessagesAdapter {
         context: &AdapterContext,
     ) -> Result<Value, AdapterError> {
         ensure_encoding_plan(plan, ProtocolKind::AnthropicMessages)?;
-        if let Some(error) = &response.error {
+        if let Some(error) =
+            super::buffered_response_error(ProtocolKind::AnthropicMessages, response)?
+        {
             return Ok(json!({
                 "type":"error",
                 "error":{
@@ -1387,8 +1389,8 @@ fn decode_generation(body: &Value) -> GenerationConfig {
 
 fn decode_extensions(
     body: &Value,
-    _context: &AdapterContext,
-    _model: &str,
+    context: &AdapterContext,
+    model: &str,
 ) -> Vec<ProviderExtension> {
     let recognized = [
         "model",
@@ -1416,8 +1418,18 @@ fn decode_extensions(
             namespace: "anthropic_messages".to_string(),
             name: name.clone(),
             value: value.clone(),
-            affinity: protocol_affinity(ProtocolKind::AnthropicMessages),
-            criticality: ExtensionCriticality::Advisory,
+            affinity: if name == "container" && !value.is_null() {
+                super::exact_issuer_affinity(context, model)
+            } else {
+                protocol_affinity(ProtocolKind::AnthropicMessages)
+            },
+            criticality: if matches!(name.as_str(), "container" | "inference_geo")
+                && !value.is_null()
+            {
+                ExtensionCriticality::Required
+            } else {
+                ExtensionCriticality::Advisory
+            },
         })
         .collect()
 }
@@ -2285,23 +2297,24 @@ fn encode_extensions(body: &mut Value, extensions: &[ProviderExtension], plan: &
     }
 }
 
-fn decode_stop_reason(reason: Option<&str>) -> FinishReason {
+pub(crate) fn decode_stop_reason(reason: Option<&str>) -> FinishReason {
     match reason {
         Some("tool_use") => FinishReason::ToolCalls,
-        Some("max_tokens") => FinishReason::Length,
+        Some("max_tokens" | "model_context_window_exceeded") => FinishReason::Length,
         Some("refusal") => FinishReason::Refusal,
         Some("pause_turn") => FinishReason::PauseTurn,
         _ => FinishReason::Stop,
     }
 }
 
-fn encode_stop_reason(finish: &FinishDetail) -> &str {
+pub(crate) fn encode_stop_reason(finish: &FinishDetail) -> &str {
     if let Some(reason) = finish.original_reason.as_deref().filter(|reason| {
         matches!(
             *reason,
             "end_turn"
                 | "tool_use"
                 | "max_tokens"
+                | "model_context_window_exceeded"
                 | "stop_sequence"
                 | "refusal"
                 | "pause_turn"

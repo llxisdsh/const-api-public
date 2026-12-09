@@ -2970,7 +2970,7 @@ fn remove_named_json_tool_provider(
         _ => return Err(anyhow!("unknown named provider tool: {tool}")),
     };
     let id = ADDITIONAL_CONST_API_PROVIDER_ID;
-    remove_tool_config_with_json_cleanup(tool, &path, None, |root, live| {
+    remove_provider_tool_config(tool, &path, |root, live| {
         let provider = &root[collection][id];
         let (Some(protocol), Some(url), Some(key)) = (
             provider
@@ -3005,15 +3005,6 @@ fn remove_named_json_tool_provider(
             .and_then(serde_json::Value::as_object_mut)
         {
             providers.remove(id);
-        }
-        if tool != "pi"
-            && root["model"]
-                .as_str()
-                .and_then(|model| model.split_once('/'))
-                .is_some_and(|(provider, _)| provider == id)
-            && let Some(settings) = root.as_object_mut()
-        {
-            settings.remove("model");
         }
         Ok(true)
     })

@@ -927,10 +927,6 @@ pre {
 }
 
 @media (max-width: 1260px) {
-  .supplier-channel-table {
-    --supplier-channel-columns: minmax(0, 1fr) 52px 52px 76px 52px 62px 64px 24px;
-  }
-
   .supplier-channel-header,
   .supplier-channel-table .supplier-channel-row {
     gap: 8px;

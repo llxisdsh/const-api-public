@@ -364,7 +364,12 @@ impl ProtocolAdapter for OpenAiChatAdapter {
                 metadata.annotations = annotations.clone();
             }
         }
-        let finish_reason = finish_reason(choice.get("finish_reason").and_then(Value::as_str));
+        let finish_reason = decode_finish_reason(
+            choice.get("finish_reason").and_then(Value::as_str),
+            blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Refusal(_))),
+        );
         Ok(CanonicalResponseV2 {
             id: body.get("id").and_then(Value::as_str).map(str::to_string),
             model: body
@@ -394,7 +399,7 @@ impl ProtocolAdapter for OpenAiChatAdapter {
         _context: &AdapterContext,
     ) -> Result<Value, AdapterError> {
         ensure_encoding_plan(plan, ProtocolKind::OpenAiChat)?;
-        if let Some(error) = &response.error {
+        if let Some(error) = super::buffered_response_error(ProtocolKind::OpenAiChat, response)? {
             let mut value = json!({
                 "error": {
                     "message": error.message,
@@ -450,11 +455,12 @@ impl ProtocolAdapter for OpenAiChatAdapter {
         if let Some(annotations) = annotations_from_blocks(&response.blocks) {
             message["annotations"] = json!(annotations);
         }
+        let finish = encode_finish_reason(response.finish.reason, message["refusal"].is_string());
         Ok(json!({
             "id": response.id.clone().unwrap_or_else(|| "chatcmpl_const_api".to_string()),
             "object":"chat.completion",
             "model": response.model.clone().unwrap_or_default(),
-            "choices":[{"index":0,"message":message,"finish_reason":encode_finish_reason(response.finish.reason)}],
+            "choices":[{"index":0,"message":message,"finish_reason":finish}],
             "usage": encode_usage(&response.usage),
         }))
     }
@@ -1171,7 +1177,11 @@ fn decode_extensions(
             name: name.clone(),
             value: value.clone(),
             affinity: protocol_affinity(ProtocolKind::OpenAiChat),
-            criticality: ExtensionCriticality::Advisory,
+            criticality: if name == "moderation" && !value.is_null() {
+                ExtensionCriticality::Required
+            } else {
+                ExtensionCriticality::Advisory
+            },
         })
         .collect()
 }
@@ -2505,8 +2515,9 @@ fn encode_generation(body: &mut Value, g: &GenerationConfig, context: &AdapterCo
     }
 }
 
-fn finish_reason(value: Option<&str>) -> FinishReason {
+pub(crate) fn decode_finish_reason(value: Option<&str>, has_refusal: bool) -> FinishReason {
     match value {
+        Some("stop") if has_refusal => FinishReason::Refusal,
         Some("stop") => FinishReason::Stop,
         Some("length") => FinishReason::Length,
         Some("tool_calls") | Some("function_call") => FinishReason::ToolCalls,
@@ -2517,16 +2528,15 @@ fn finish_reason(value: Option<&str>) -> FinishReason {
         _ => FinishReason::Unknown,
     }
 }
-fn encode_finish_reason(value: FinishReason) -> &'static str {
+pub(crate) fn encode_finish_reason(value: FinishReason, has_refusal: bool) -> &'static str {
     match value {
         FinishReason::Stop => "stop",
         FinishReason::Length => "length",
         FinishReason::ToolCalls => "tool_calls",
         FinishReason::PauseTurn => "stop",
-        FinishReason::ContentFilter => "content_filter",
-        FinishReason::Refusal => "refusal",
-        FinishReason::Error => "error",
-        FinishReason::Cancelled => "cancelled",
+        FinishReason::Refusal if has_refusal => "stop",
+        FinishReason::ContentFilter | FinishReason::Refusal => "content_filter",
+        FinishReason::Error | FinishReason::Cancelled => unreachable!("encoded as a Chat error"),
         FinishReason::Unknown => "stop",
     }
 }

@@ -106,7 +106,7 @@ fn image_probe_request(
         (
             ApiSurface::Gemini,
             ApiOperation::GenerateContent,
-            format!("/v1beta/models/{model}:generateContent"),
+            format!("/v1/models/{model}:generateContent"),
             serde_json::json!({"contents":[{"role":"user","parts":[{"text":prompt}]}],
                 "generationConfig":{"responseModalities":["IMAGE"]}}),
         )
@@ -208,7 +208,7 @@ mod media_probe_tests {
         let request = image_probe_request(&channel, "gemini-fixture-image", "blue dot").unwrap();
         assert_eq!(
             request.path,
-            "/v1beta/models/gemini-fixture-image:generateContent"
+            "/v1/models/gemini-fixture-image:generateContent"
         );
         let body: serde_json::Value = serde_json::from_str(request.body.utf8().unwrap()).unwrap();
         assert_eq!(body["generationConfig"]["responseModalities"][0], "IMAGE");

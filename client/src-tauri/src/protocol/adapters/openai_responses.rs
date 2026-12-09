@@ -184,8 +184,8 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
             .get("model")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let blocks = decode_output_items(output, context, model)?;
         let status = response_status(body.get("status").and_then(Value::as_str));
+        let blocks = decode_output_items(output, context, model, status)?;
         let error = decode_error(body.get("error"));
         let incomplete_reason = body
             .pointer("/incomplete_details/reason")
@@ -505,6 +505,7 @@ fn decode_output_items(
     items: &[Value],
     context: &AdapterContext,
     model: &str,
+    status: ResponseStatus,
 ) -> Result<Vec<ContentBlock>, AdapterError> {
     let mut blocks = Vec::new();
     let mut pending_tool_artifacts = HashMap::<String, Vec<OpaqueArtifact>>::new();
@@ -528,6 +529,12 @@ fn decode_output_items(
             continue;
         }
         let mut decoded = decode_output_item(item, index, context, model)?;
+        if let [ContentBlock::ToolCall(call)] = decoded.as_mut_slice() {
+            call.metadata.status = item_status(item.get("status").and_then(Value::as_str));
+            if status.is_interrupted() && call.metadata.status.is_none() {
+                call.status = ItemStatus::Incomplete;
+            }
+        }
         attach_pending_tool_artifacts(&mut decoded, &mut pending_tool_artifacts);
         blocks.extend(decoded);
     }
@@ -1550,7 +1557,22 @@ fn decode_extensions(
         .flat_map(|object| object.iter())
         .filter(|(name, _)| !recognized.contains(&name.as_str()))
         .map(|(name, value)| {
-            provider_extension(name, value, context, model, name == "previous_response_id")
+            let issuer_bound = !value.is_null()
+                && matches!(
+                    name.as_str(),
+                    "previous_response_id"
+                        | "conversation"
+                        | "prompt"
+                        | "storage_routing"
+                        | "background_options"
+                );
+            let mut extension = provider_extension(name, value, context, model, issuer_bound);
+            if (name == "background" && value.as_bool() == Some(true))
+                || (name == "moderation" && !value.is_null())
+            {
+                extension.criticality = ExtensionCriticality::Required;
+            }
+            extension
         })
         .collect()
 }
@@ -2016,7 +2038,7 @@ fn provider_extension(
             protocol_affinity(ProtocolKind::OpenAiResponses)
         },
         criticality: if critical {
-            ExtensionCriticality::Critical
+            ExtensionCriticality::Required
         } else {
             ExtensionCriticality::Advisory
         },
@@ -2766,6 +2788,14 @@ pub(crate) fn responses_finish_fields(
     (status, reason.map(|reason| json!({"reason": reason})))
 }
 
+pub(crate) fn responses_incomplete_reason(reason: Option<&str>) -> FinishReason {
+    match reason {
+        Some("content_filter") => FinishReason::ContentFilter,
+        Some("steered" | "interrupted") => FinishReason::Cancelled,
+        _ => FinishReason::Length,
+    }
+}
+
 fn response_finish_reason(
     status: ResponseStatus,
     blocks: &[ContentBlock],
@@ -2779,11 +2809,7 @@ fn response_finish_reason(
         return FinishReason::Cancelled;
     }
     if status == ResponseStatus::Incomplete {
-        return match incomplete_reason {
-            Some("content_filter") => FinishReason::ContentFilter,
-            Some("interrupted") => FinishReason::Cancelled,
-            _ => FinishReason::Length,
-        };
+        return responses_incomplete_reason(incomplete_reason);
     }
     if status == ResponseStatus::Refused
         || (status == ResponseStatus::Completed

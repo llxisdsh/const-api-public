@@ -45,7 +45,7 @@ pub(crate) async fn fetch_gemini_native_catalog(
     if crate::coding_gateway::is_opencode(channel.source_driver()) {
         return fetch_openai_compatible_catalog(client, channel, base_url, api_key).await;
     }
-    let url = Url::parse(&join_gemini_native_url(base_url, "/v1beta/models")?)?;
+    let url = Url::parse(&join_gemini_native_url(base_url, "/v1/models")?)?;
     let mut headers = HeaderMap::new();
     crate::channel_user_agent::apply_to_headers(channel, &mut headers);
     if !api_key.trim().is_empty() {
@@ -427,7 +427,7 @@ pub(crate) async fn probe_gemini_native(
     channel: &ChannelConfig,
     model: &str,
 ) -> Result<()> {
-    let path = format!("/v1beta/models/{model}:generateContent");
+    let path = format!("/v1/models/{model}:generateContent");
     let url = crate::coding_gateway::gemini_url(
         channel.source_driver(),
         &channel.upstream_base_url,
@@ -459,7 +459,7 @@ pub(crate) async fn probe_gemini_native_stream(
     channel: &ChannelConfig,
     model: &str,
 ) -> Result<()> {
-    let path = format!("/v1beta/models/{model}:streamGenerateContent?alt=sse");
+    let path = format!("/v1/models/{model}:streamGenerateContent?alt=sse");
     let body = serde_json::json!({
         "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
         "generationConfig": {"maxOutputTokens": 4}
@@ -476,7 +476,7 @@ pub(crate) async fn probe_gemini_native_json_schema(
     channel: &ChannelConfig,
     model: &str,
 ) -> Result<()> {
-    let path = format!("/v1beta/models/{model}:generateContent");
+    let path = format!("/v1/models/{model}:generateContent");
     let body = serde_json::json!({
         "contents": [{"role": "user", "parts": [{"text": "Return {\"ok\":true}."}]}],
         "generationConfig": {
@@ -765,28 +765,30 @@ pub(crate) fn should_try_ollama_tags(channel: &ChannelConfig) -> bool {
 
 pub(crate) fn gemini_openai_base(base_url: &str) -> String {
     let base = base_url.trim().trim_end_matches('/');
-    if base.ends_with("/v1beta/openai") || base.ends_with("/v1beta/openai/") {
-        return base.trim_end_matches('/').to_string();
+    if base.ends_with("/v1beta/openai") {
+        return base.to_owned();
     }
-    if base.contains("generativelanguage.googleapis.com") {
-        return "https://generativelanguage.googleapis.com/v1beta/openai".to_string();
-    }
-    format!("{base}/v1beta/openai")
+    let root = base.strip_suffix("/v1beta").or_else(|| base.strip_suffix("/v1")).unwrap_or(base);
+    format!("{root}/v1beta/openai")
 }
 
 pub(crate) fn join_gemini_native_url(base_url: &str, path: &str) -> Result<String> {
-    let parsed = reqwest::Url::parse(base_url.trim())?;
-    let mut root = format!(
-        "{}://{}",
-        parsed.scheme(),
-        parsed
-            .host_str()
-            .ok_or_else(|| anyhow!("missing Gemini upstream host"))?
-    );
-    if let Some(port) = parsed.port() {
-        root.push_str(&format!(":{port}"));
-    }
-    Ok(format!("{}{}", root.trim_end_matches('/'), path))
+    let parsed = crate::channel_surface::parse_http_surface_base(base_url)?;
+    let base_path = parsed.path().trim_end_matches('/');
+    let mount = ["/v1beta/openai", "/v1beta", "/v1"]
+        .iter()
+        .find_map(|suffix| base_path.strip_suffix(suffix))
+        .unwrap_or(base_path);
+    // A native beta root is an explicit upstream choice, including for discovery.
+    // An unversioned root forwards the caller's version.
+    let wire_path = if base_path.ends_with("/v1beta")
+        && (path.starts_with("/v1/") || path.starts_with("/upload/v1/"))
+    {
+        std::borrow::Cow::Owned(path.replacen("/v1/", "/v1beta/", 1))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    Ok(format!("{}{mount}{wire_path}", parsed.origin().ascii_serialization()))
 }
 
 pub(crate) fn ollama_tags_url(base_url: &str) -> Result<String> {

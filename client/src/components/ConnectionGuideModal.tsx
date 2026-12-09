@@ -150,17 +150,17 @@ export function ConnectionGuideModal({
         {
           field: "guide-gemini-generate-url",
           label: t("access.guide.requestUrl"),
-          url: geminiBaseUrl ? `${geminiBaseUrl}/v1beta/models/{model}:generateContent` : "",
+          url: geminiBaseUrl ? `${geminiBaseUrl}/v1/models/{model}:generateContent` : "",
         },
         {
           field: "guide-gemini-stream-url",
           label: t("access.guide.streamUrl"),
-          url: geminiBaseUrl ? `${geminiBaseUrl}/v1beta/models/{model}:streamGenerateContent?alt=sse` : "",
+          url: geminiBaseUrl ? `${geminiBaseUrl}/v1/models/{model}:streamGenerateContent?alt=sse` : "",
         },
         {
           field: "guide-gemini-models-url",
           label: t("access.guide.modelsUrl"),
-          url: geminiBaseUrl ? `${geminiBaseUrl}/v1beta/models` : "",
+          url: geminiBaseUrl ? `${geminiBaseUrl}/v1/models` : "",
         },
       ],
     },

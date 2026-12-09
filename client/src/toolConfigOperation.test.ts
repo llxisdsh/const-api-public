@@ -96,7 +96,7 @@ type ToolOperationExports = {
       ) => Promise<ProgressStatus>;
     },
   ) => () => void;
-  toolConfigSuccessNotice: (message: string) => string;
+  toolConfigSuccessNotice: (message: string, tool: string) => string;
 };
 
 let toolOperationExports: ToolOperationExports;
@@ -221,9 +221,10 @@ describe("tool config operation IPC", () => {
   });
 
   it("explains how to disconnect after successful configuration from either entry point", () => {
-    expect(toolOperationExports.toolConfigSuccessNotice("Codex 配置完成。")).toBe(
-      "Codex 配置完成。 如需清理 CONST API 接入，右键该工具选择“取消配置”即可。",
-    );
+    for (const tool of ["codex", "claude", "claude-desktop", "gemini"]) {
+      expect(toolOperationExports.toolConfigSuccessNotice("配置完成。", tool)).toContain("恢复官方默认");
+    }
+    expect(toolOperationExports.toolConfigSuccessNotice("配置完成。", "vscode")).toContain("取消配置");
     expect(sharedUseSource).toContain("launchToolConfig(tool, title)");
     expect(mainSource).toContain("applyToolConfig(card.tool, card.title)");
     expect(controllerSource).toMatch(

@@ -238,6 +238,7 @@ struct Account {
     home: Home,
     path: PathBuf,
     initial_token: Value,
+    token_parked: bool,
 }
 
 impl Account {
@@ -245,11 +246,8 @@ impl Account {
         Ok(Self::for_session(path, None)?.0)
     }
 
-    fn for_session(
-        path: PathBuf,
-        saved: Option<continuation::Snapshot>,
-    ) -> Result<(Self, Option<String>)> {
-        let value = crate::detection::read_subscription_credential(&path)?;
+    fn cli_credential(path: &Path) -> Result<Value> {
+        let value = crate::detection::read_subscription_credential(path)?;
         ensure!(
             value
                 .get("auth_method")
@@ -266,21 +264,34 @@ impl Account {
             crate::detection::token_expiry_unix(&credential).unwrap_or(0),
         )?
         .format(&time::format_description::well_known::Rfc3339)?;
+        Ok(
+            json!({"auth_method":"consumer","id_token_email":credential["email"].as_str().unwrap_or(""),
+            "token":{"access_token":credential["access_token"].as_str().unwrap_or(""),
+                "refresh_token":refresh,"token_type":"Bearer","expiry":expiry}}),
+        )
+    }
+
+    fn for_session(
+        path: PathBuf,
+        saved: Option<continuation::Snapshot>,
+    ) -> Result<(Self, Option<String>)> {
+        let file = Self::cli_credential(&path)?;
+        let refresh = file["token"]["refresh_token"]
+            .as_str()
+            .expect("validated agy credential");
         let (home, resume_id) = match saved {
             Some(saved) if saved.credential == <[u8; 32]>::from(Sha256::digest(refresh)) => {
                 (saved.home, Some(saved.session_id))
             }
             _ => (Home::new()?, None),
         };
-        let initial_token = json!({"access_token":credential["access_token"].as_str().unwrap_or(""),
-            "refresh_token":refresh,"token_type":"Bearer","expiry":expiry});
-        let file = json!({"auth_method":"consumer","id_token_email":credential["email"].as_str().unwrap_or(""),"token":initial_token});
         crate::detection::write_subscription_credential_atomically(&home.token_file(), &file)?;
         Ok((
             Self {
                 home,
                 path,
-                initial_token,
+                initial_token: file["token"].clone(),
+                token_parked: false,
             },
             resume_id,
         ))
@@ -289,7 +300,11 @@ impl Account {
     // Only apply a rotation to the credential this process started with. A late
     // request must never replace a newer login or restore a deleted credential.
     fn save_rotation(&mut self) -> Result<()> {
-        let file = crate::detection::read_subscription_credential(&self.home.token_file())?;
+        let path = self.home.token_file();
+        if self.token_parked && !path.try_exists()? {
+            return Ok(());
+        }
+        let file = crate::detection::read_subscription_credential(&path)?;
         let token = &file["token"];
         if token == &self.initial_token {
             return Ok(());
@@ -324,6 +339,16 @@ impl Account {
             crate::detection::write_subscription_credential_atomically(&self.path, &current)?;
         }
         self.initial_token = token.clone();
+        Ok(())
+    }
+
+    fn remove_cli_token(&mut self) -> Result<()> {
+        match std::fs::remove_file(self.home.token_file()) {
+            Ok(()) => {}
+            Err(e) if self.token_parked && e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("could not remove the agy session credential"),
+        }
+        self.token_parked = true;
         Ok(())
     }
 }
@@ -397,11 +422,29 @@ pub(crate) struct Session {
     pub(crate) info: Value,
     pub(crate) images: bool,
     resumable: bool,
-    pub(crate) resumed: bool,
+    can_list_sessions: bool,
+    pub(crate) mode: SessionMode,
     pub(crate) prompt_dispatched: bool,
     tools: Vec<String>,
     next_id: u64,
     line: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionMode {
+    New,
+    Restored,
+    Live,
+}
+
+impl SessionMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Restored => "resume",
+            Self::Live => "live",
+        }
+    }
 }
 
 pub(crate) enum Frame {
@@ -506,7 +549,8 @@ impl Session {
             info: Value::Null,
             images: false,
             resumable: false,
-            resumed: false,
+            can_list_sessions: false,
+            mode: SessionMode::New,
             prompt_dispatched: false,
             tools: bridge.map(|b| b.names.clone()).unwrap_or_default(),
             next_id: 0,
@@ -555,6 +599,10 @@ impl Session {
             .pointer("/sessionCapabilities/resume")
             .or_else(|| capabilities.pointer("/session_capabilities/resume"))
             .is_some_and(|cap| cap.is_object() || cap.as_bool() == Some(true));
+        self.can_list_sessions = capabilities
+            .pointer("/sessionCapabilities/list")
+            .or_else(|| capabilities.pointer("/session_capabilities/list"))
+            .is_some_and(|cap| cap.is_object() || cap.as_bool() == Some(true));
         let servers: Vec<_> = bridge
             .into_iter()
             .map(tools::ToolBridge::descriptor)
@@ -571,7 +619,7 @@ impl Session {
                     );
                     self.id = id;
                     self.info = info;
-                    self.resumed = true;
+                    self.mode = SessionMode::Restored;
                     return Ok(());
                 }
                 // An explicit pre-prompt refusal to restore local state can
@@ -646,19 +694,21 @@ impl Session {
     // read_until preserves partial lines across a cancellation tick. Dispatch
     // completes separately so the tick cannot interrupt a JSON-RPC reply write.
     async fn read_message(&mut self) -> Result<Value> {
+        self.read_message_or_eof().await?.with_context(|| native_text(
+            "agy 在 ACP 请求完成前退出。请运行 agy acp --help 确认命令可用，再检查此渠道的账号和代理设置后重试。",
+            "agy exited before completing the ACP request. Run agy acp --help, then check this channel’s account and proxy settings before retrying.",
+        ))
+    }
+
+    async fn read_message_or_eof(&mut self) -> Result<Option<Value>> {
         let remaining = MAX_RPC_LINE + 1 - self.line.len();
         let n = (&mut self.output)
             .take(remaining as u64)
             .read_until(b'\n', &mut self.line)
             .await?;
-        ensure!(
-            n > 0,
-            "{}",
-            native_text(
-                "agy 在 ACP 请求完成前退出。请运行 agy acp --help 确认命令可用，再检查此渠道的账号和代理设置后重试。",
-                "agy exited before completing the ACP request. Run agy acp --help, then check this channel’s account and proxy settings before retrying.",
-            )
-        );
+        if n == 0 && self.line.is_empty() {
+            return Ok(None);
+        }
         ensure!(
             self.line.len() <= MAX_RPC_LINE && self.line.ends_with(b"\n"),
             "invalid or oversized ACP frame"
@@ -666,7 +716,7 @@ impl Session {
         let msg: Value = serde_json::from_slice(&self.line).context("invalid JSON from agy ACP")?;
         self.line.clear();
         ensure!(msg["jsonrpc"] == "2.0", "invalid ACP envelope");
-        Ok(msg)
+        Ok(Some(msg))
     }
 
     async fn dispatch(&mut self, mut msg: Value, id: u64) -> Result<Option<Frame>> {
@@ -687,7 +737,16 @@ impl Session {
             } else if method == "session/update"
                 && msg["params"]["sessionId"].as_str() == Some(&self.id)
             {
-                return Ok(Some(Frame::Update(msg["params"]["update"].take())));
+                let update = msg["params"]["update"].take();
+                if update["sessionUpdate"] == "config_option_update" {
+                    // The live process can change its selected model/effort during
+                    // a turn. A malformed menu must not poison the next checkout.
+                    if !self.apply_config_options(&update) {
+                        self.resumable = false;
+                    }
+                } else {
+                    return Ok(Some(Frame::Update(update)));
+                }
             }
             return Ok(None);
         }
@@ -715,6 +774,142 @@ impl Session {
         self.close(false).await.map(drop)
     }
 
+    async fn park_token(&mut self) -> Result<()> {
+        self.prompt_dispatched = false;
+        self.line = Vec::new();
+        let lock = crate::detection::subscription_refresh_lock(&self.account.path)?;
+        let _guard = lock.lock().await;
+        self.account.save_rotation()?;
+        self.account.remove_cli_token()
+    }
+
+    async fn reactivate(&mut self, channel: &ChannelConfig) -> Result<bool> {
+        let path = crate::detection::managed_subscription_credential_path(channel)?;
+        if path != self.account.path || self.child.try_wait()?.is_some() {
+            return Ok(false);
+        }
+        let lock = crate::detection::subscription_refresh_lock(&path)?;
+        {
+            let _guard = lock.lock().await;
+            self.account.save_rotation()?;
+            let file = Account::cli_credential(&path)?;
+            if ["access_token", "refresh_token"]
+                .iter()
+                .any(|key| file["token"][*key] != self.account.initial_token[*key])
+            {
+                return Ok(false);
+            }
+            crate::detection::write_subscription_credential_atomically(
+                &self.account.home.token_file(),
+                &file,
+            )?;
+            self.account.initial_token = file["token"].clone();
+            self.account.token_parked = false;
+        }
+        // An exiting process can still accept a pipe write. A read-only local
+        // RPC fences off the previous turn before we risk sending billable input.
+        match tokio::time::timeout(Duration::from_secs(2), self.confirm_session()).await {
+            Ok(result) => {
+                if !result? {
+                    return Ok(false);
+                }
+            }
+            Err(_) => {
+                // No prompt was sent. Stop the unresponsive process immediately
+                // instead of waiting a second grace period or restoring its files.
+                self.resumable = false;
+                self.child.start_kill()?;
+                return Ok(false);
+            }
+        }
+        self.mode = SessionMode::Live;
+        Ok(true)
+    }
+
+    async fn confirm_session(&mut self) -> Result<bool> {
+        let id = self
+            .begin("session/list", json!({"cwd": self.account.home.workspace}))
+            .await?;
+        loop {
+            let msg = match self.read_message_or_eof().await {
+                Ok(Some(msg)) => msg,
+                Ok(None) => return Ok(false),
+                Err(error) => {
+                    self.resumable = false;
+                    return Err(error);
+                }
+            };
+            if msg.get("method").is_some() {
+                if !self.accept_idle_update(&msg) {
+                    // Its private history may now extend past the confirmed
+                    // transcript, even if the CLI still has the directory.
+                    self.resumable = false;
+                    return Ok(false);
+                }
+                continue;
+            }
+            if msg["id"].as_u64() != Some(id) {
+                self.resumable = false;
+                return Ok(false);
+            }
+            let result = &msg["result"];
+            if let Some(rows) = result["sessions"].as_array() {
+                if rows.iter().any(|row| row["sessionId"] == self.id) {
+                    return Ok(true);
+                }
+                // A rule-out needs the complete list. A paginated response or
+                // a refused list still leaves disk restore available.
+                if result["nextCursor"].as_str().is_none_or(str::is_empty) {
+                    self.resumable = false;
+                }
+            }
+            return Ok(false);
+        }
+    }
+
+    fn apply_config_options(&mut self, update: &Value) -> bool {
+        let Some(options) = update.get("configOptions").filter(|v| v.is_array()) else {
+            return false;
+        };
+        self.info["configOptions"] = options.clone();
+        true
+    }
+
+    fn accept_idle_update(&mut self, msg: &Value) -> bool {
+        if msg["method"] != "session/update"
+            || msg.get("id").is_some()
+            || msg["params"]["sessionId"] != self.id
+        {
+            return false;
+        }
+        match msg
+            .pointer("/params/update/sessionUpdate")
+            .and_then(Value::as_str)
+        {
+            Some("config_option_update") => self.apply_config_options(&msg["params"]["update"]),
+            Some(
+                "available_commands_update"
+                | "usage_update"
+                | "session_info_update"
+                | "current_mode_update",
+            ) => true,
+            _ => false,
+        }
+    }
+
+    // ACP can publish metadata after a completed turn. Consume it while idle
+    // so late output or a permission request is never attributed to a new turn.
+    // A closed pipe may still have a usable on-disk session.
+    async fn monitor_idle(&mut self) -> bool {
+        loop {
+            match self.read_message_or_eof().await {
+                Ok(Some(msg)) if self.accept_idle_update(&msg) => {}
+                Ok(None) => return true,
+                _ => return false,
+            }
+        }
+    }
+
     // Prompt completion is authoritative. A failed cleanup discards the
     // workspace (Home::drop also retries credential removal on Windows).
     pub(crate) async fn close_after_turn(self, keep: bool) -> Option<continuation::Snapshot> {
@@ -738,6 +933,7 @@ impl Session {
                 status.context("could not wait for the agy process")?;
             }
             Err(_) => {
+                self.resumable = false;
                 if let Err(error) = self.child.kill().await
                     && self.child.try_wait().ok().flatten().is_none()
                 {
@@ -754,12 +950,11 @@ impl Session {
         if !keep || !self.resumable {
             return Ok(None);
         }
+        self.account.remove_cli_token()?;
         let refresh = self.account.initial_token["refresh_token"]
             .as_str()
             .context("missing agy refresh credential")?;
         let credential = Sha256::digest(refresh).into();
-        std::fs::remove_file(self.account.home.token_file())
-            .context("could not remove the agy session credential")?;
         Ok(Some(continuation::Snapshot {
             home: self.account.home,
             session_id: self.id,

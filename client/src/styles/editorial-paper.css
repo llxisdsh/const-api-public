@@ -492,13 +492,6 @@ th {
   font-weight: 400;
 }
 
-/* Disabled channels keep their name, icon and priority handle at full ink;
- * their figures are historical, so they step back to the metadata colour. */
-.supplier-channel-row:has(.channel-stat.pool .channel-value-chip.muted)
-  .channel-stat:is(.models, .latency, .active-requests) span {
-  color: var(--muted);
-}
-
 .call-record-row.active,
 .debug-target-row.selected,
 .route-candidate-row.selected {

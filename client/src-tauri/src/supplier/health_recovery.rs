@@ -1,4 +1,4 @@
-//! Recovery uses evidence from existing user checks, not extra inference or polling.
+//! Recovery uses evidence from existing user checks and scheduled quota reads.
 use super::*;
 use std::cell::RefCell;
 
@@ -8,7 +8,7 @@ pub(crate) struct HealthObservation {
     pub(crate) reachable: bool,
     pub(crate) models: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    quota_windows: Vec<QuotaWindow>,
+    pub(super) quota_windows: Vec<QuotaWindow>,
 }
 
 tokio::task_local! {
@@ -38,6 +38,59 @@ pub(crate) fn record_model_success(model: &str) {
             check.models.push(model.to_string());
         }
     });
+}
+
+fn recovery_token(transport: &SupplierTransportSnapshot, channel_id: &str) -> String {
+    transport
+        .nodes
+        .values()
+        .filter_map(|node| node.route_status.as_ref())
+        .find(|route| route.channel_id == channel_id)
+        .map(|route| route.recovery_token.clone())
+        .unwrap_or_default()
+}
+
+async fn observe_check<T>(
+    token: String,
+    check: impl std::future::Future<Output = T>,
+) -> (T, HealthObservation) {
+    let observation = RefCell::new(HealthObservation {
+        token,
+        ..Default::default()
+    });
+    CHECK
+        .scope(observation, async {
+            let result = check.await;
+            (result, CHECK.with(RefCell::take))
+        })
+        .await
+}
+
+pub(super) async fn monitor_quota<T>(
+    transport: &StdMutex<SupplierTransportSnapshot>,
+    channel: &ChannelConfig,
+    check: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let token = transport
+        .lock()
+        .map(|snapshot| recovery_token(&snapshot, &channel.id))
+        .unwrap_or_default();
+    if token.is_empty() {
+        return check.await;
+    }
+    let (result, mut observation) = observe_check(token, check).await;
+    // Only a real quota fetch fills these windows. A cache hit or a catalog
+    // refresh is deliberately silent, even if the cached balance is positive.
+    if result.is_ok()
+        && !observation.quota_windows.is_empty()
+        && let Ok(snapshot) = transport.lock()
+        && recovery_token(&snapshot, &channel.id) == observation.token
+    {
+        observation.reachable = false;
+        observation.models.clear();
+        availability::record_health_observation(channel, observation);
+    }
+    result
 }
 
 pub(crate) fn check_channel<T>(
@@ -99,31 +152,14 @@ async fn check_channel_inner<T>(
     let token = {
         let runtime = state.supplier.lock().await;
         let snapshot = runtime.transport_state.lock().map_err(|e| e.to_string())?;
-        snapshot
-            .nodes
-            .values()
-            .filter_map(|node| node.route_status.as_ref())
-            .find(|route| route.channel_id == channel.id)
-            .map(|route| route.recovery_token.clone())
-            .unwrap_or_default()
+        recovery_token(&snapshot, &channel.id)
     };
     let config = state
         .proxy_config
         .snapshot()
         .map_err(|error| error.to_string())?;
     let order = availability::ProbeModelOrder::from_config(Some(&config));
-    let (result, observation) = CHECK
-        .scope(
-            RefCell::new(HealthObservation {
-                token,
-                ..Default::default()
-            }),
-            async {
-                let result = order.scope(check).await;
-                (result, CHECK.with(|check| check.borrow().clone()))
-            },
-        )
-        .await;
+    let (result, observation) = observe_check(token, order.scope(check)).await;
     // A failed action is not recovery, even if an earlier metadata substep worked.
     if result.is_ok() && observation.reachable {
         apply_observation(
@@ -168,15 +204,21 @@ async fn apply_observation(
         )
         .map_err(|e| e.to_string())?;
     }
-    if let Ok(mut routes) = state.local_model_quota_routes.lock() {
-        recover_local_models(&mut routes, &channel.id, generation, &observation);
-    }
-    availability::record_health_observation(channel, observation);
     // Cached validation is free: retain group, authentication, reserve and quota
     // gates instead of marking the whole channel ready after one model succeeds.
     let (_, health) = validate_supplier_channel(current.clone(), SupplierCheckMode::Cached)
         .await
         .map_err(|e| e.to_string())?;
+    if let Ok(mut routes) = state.local_model_quota_routes.lock() {
+        recover_local_models(
+            &mut routes,
+            &channel.id,
+            generation,
+            &observation,
+            &health.quota_windows,
+        );
+    }
+    availability::record_health_observation(channel, observation);
     update_local_channel_readiness(
         &state.local_channel_readiness,
         &state.local_model_quota_routes,
@@ -216,6 +258,7 @@ fn recover_local_models(
     channel_id: &str,
     generation: u64,
     observation: &HealthObservation,
+    known_windows: &[QuotaWindow],
 ) {
     for (key, route) in routes.iter_mut() {
         let Some((id, model)) = key.split_once('\0') else {
@@ -228,15 +271,21 @@ fn recover_local_models(
             .models
             .iter()
             .any(|tested| normalize_model_name(tested) == model);
-        let windows = observation.quota_windows.iter().filter(|window| {
+        let matches_model = |window: &&QuotaWindow| {
             window
                 .model
                 .as_deref()
                 .is_some_and(|name| normalize_model_name(name) == model)
-        });
+        };
+        let windows = observation.quota_windows.iter().filter(matches_model);
         let quota_recovered = route.runtime_quota_failure
             && scoped_quota_summary(windows)
-                .is_some_and(|summary| matches!(summary.status.as_str(), "available" | "low"));
+                .is_some_and(|summary| matches!(summary.status.as_str(), "available" | "low"))
+            && known_windows
+                .iter()
+                .filter(matches_model)
+                .filter(|w| quota_window_limits_supply(w))
+                .all(|w| observation.quota_windows.contains(w));
         if tested || quota_recovered || (observation.reachable && route.runtime_network_failure) {
             route.record_success();
         }
@@ -276,6 +325,7 @@ mod tests {
                 reachable: true,
                 ..Default::default()
             },
+            &[],
         );
         let recovered = routes[&model_quota_route_key("a", "network")];
         assert!(!recovered.has_runtime_failure());
@@ -303,6 +353,7 @@ mod tests {
                 models: vec!["model-a".into()],
                 ..Default::default()
             },
+            &[],
         );
         assert_eq!(
             routes[&model_quota_route_key("a", "model-a")],
@@ -328,10 +379,10 @@ mod tests {
             checked_at_unix: 100,
             ..Default::default()
         };
-        for exhausted in [false, true] {
+        for mode in ["positive", "exhausted", "partial"] {
             let mut routes = HashMap::from([(key_a.clone(), failed), (key_b.clone(), failed)]);
             let mut windows = vec![window.clone()];
-            if exhausted {
+            if mode != "positive" {
                 windows.push(QuotaWindow {
                     window: "weekly".into(),
                     remaining_ratio: 0.0,
@@ -339,17 +390,23 @@ mod tests {
                     ..window.clone()
                 });
             }
+            let checked = if mode == "partial" {
+                &windows[..1]
+            } else {
+                &windows
+            };
             recover_local_models(
                 &mut routes,
                 "a",
                 generation,
                 &HealthObservation {
                     reachable: true,
-                    quota_windows: windows,
+                    quota_windows: checked.to_vec(),
                     ..Default::default()
                 },
+                &windows,
             );
-            assert_eq!(routes[&key_a].has_runtime_failure(), exhausted);
+            assert_eq!(routes[&key_a].has_runtime_failure(), mode != "positive");
             assert_eq!(routes[&key_b], failed);
         }
     }
@@ -398,5 +455,74 @@ mod tests {
         assert_eq!(payload["health_observation"]["token"], "failure-1");
         channel.upstream_api_key = "changed-fixture-key".into();
         assert!(availability::health_observation(&channel).is_none());
+    }
+
+    #[tokio::test]
+    async fn monitor_reports_unchanged_quota_once_per_fault_and_only_after_a_real_read() {
+        let channel = channel_from_supplier(
+            format!("quota-monitor-{}", rand::random::<u64>()),
+            &default_supplier_config(),
+        );
+        let agent = SupplierAgentConfig::single(supplier_from_channel(&channel));
+        let transport = StdMutex::new(SupplierTransportSnapshot::default());
+        let fault = |token: &str| {
+            transport
+                .lock()
+                .unwrap()
+                .nodes
+                .entry(channel.id.clone())
+                .or_default()
+                .route_status = Some(SupplierNodeRouteStatus {
+                channel_id: channel.id.clone(),
+                recovery_token: token.into(),
+                ..Default::default()
+            });
+        };
+        let read = |time| async move {
+            record_quota_success(&[QuotaWindow {
+                source: "antigravity_agy_usage".into(),
+                window: "current".into(),
+                model: Some("model-a".into()),
+                remaining_ratio: 0.5,
+                used_percent: 50.0,
+                checked_at_unix: time,
+                ..Default::default()
+            }]);
+            Ok(())
+        };
+        let signature = || supplier_register_signature(&agent);
+        let healthy = signature();
+        monitor_quota(&transport, &channel, read(10)).await.unwrap();
+        assert_eq!(signature(), healthy);
+        fault("first");
+        monitor_quota(&transport, &channel, async {
+            record_metadata_success();
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(signature(), healthy);
+        monitor_quota(&transport, &channel, read(11)).await.unwrap();
+        let after_read = signature();
+        assert_ne!(after_read, healthy);
+        let proof = availability::health_observation(&channel).unwrap();
+        assert!(!proof.reachable && proof.models.is_empty());
+        assert_eq!(proof.quota_windows[0].model.as_deref(), Some("model-a"));
+        monitor_quota(&transport, &channel, read(12)).await.unwrap();
+        assert_eq!(signature(), after_read);
+
+        monitor_quota(&transport, &channel, async {
+            fault("second");
+            read(13).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            signature(),
+            after_read,
+            "a check crossing a new fault cannot confirm recovery"
+        );
+        monitor_quota(&transport, &channel, read(14)).await.unwrap();
+        assert_ne!(signature(), after_read);
     }
 }

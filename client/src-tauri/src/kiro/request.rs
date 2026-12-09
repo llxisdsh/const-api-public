@@ -80,7 +80,7 @@ pub(crate) fn prepare(
     );
     for extension in &request.extensions {
         ensure!(
-            extension.criticality != ExtensionCriticality::Critical,
+            extension.criticality == ExtensionCriticality::Advisory,
             "capability_mismatch: Kiro cannot express required request extension {}",
             extension.name
         );

@@ -78,7 +78,9 @@ impl ToolWireMap {
             return Ok(());
         }
         for block in &mut response.blocks {
-            if let ContentBlock::ToolCall(call) = block {
+            if let ContentBlock::ToolCall(call) = block
+                && (!response.status.is_interrupted() || call.has_complete_arguments())
+            {
                 self.restore_call(call)?;
             }
         }

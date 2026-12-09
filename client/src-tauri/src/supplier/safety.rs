@@ -303,7 +303,8 @@ pub(crate) fn subscription_safety_record_result_for_path(
     });
     let invalid_model_scope = declared_model_scoped && !explicitly_model_scoped;
     let model_scoped_failure = explicitly_model_scoped
-        || (status == 429
+        || (declared_failure_scope.is_none_or(str::is_empty)
+            && status == 429
             && matches!(error_kind, "quota_exhausted" | "rate_limited")
             && !request_model.is_empty()
             && state.quota_windows.iter().any(|window| {
@@ -1003,6 +1004,25 @@ fn apply_official_quota_windows_to_state_inner(
     }
     merge_official_quota_windows(&mut state.quota_windows, &windows);
     let now = now_unix();
+    // A headerless Codex rejection supplies a reset deadline but no named meter.
+    // The next account usage reading replaces that estimate. Keep every actual
+    // meter so a depleted or older weekly window still prevents recovery.
+    let error_estimate = |w: &QuotaWindow| {
+        w.source == "official_error" && w.window == "unknown" && account_quota_window(w)
+    };
+    if state.quota_windows.iter().any(error_estimate) {
+        let usage_read_at = |readings: &[QuotaWindow]| {
+            readings.iter()
+                .filter(|w| w.source == "openai_wham_usage" && account_quota_window(w)
+                    && official_quota_window_is_fresh(w, now))
+                .map(|w| w.checked_at_unix)
+                .max()
+        };
+        let newest = usage_read_at(&state.quota_windows);
+        let checked = if checked_after_failure { usage_read_at(&windows) } else { None };
+        let superseded = |at| newest.is_some_and(|t| t > at) || checked.is_some_and(|t| t >= at);
+        state.quota_windows.retain(|w| !error_estimate(w) || !superseded(w.checked_at_unix));
+    }
     let fresh_windows = state
         .quota_windows
         .iter()
@@ -1019,16 +1039,23 @@ fn apply_official_quota_windows_to_state_inner(
     state.quota_reset_at_unix = representative.reset_at_unix;
     state.quota_checked_at_unix = representative.checked_at_unix;
     state.remaining_ratio = summary.remaining_ratio;
-    if state.state == "quota_exhausted" && matches!(summary.status.as_str(), "available" | "low")
-        && (checked_after_failure || summary.oldest_checked_at_unix > state.last_error_at_unix)
-        // Only a newly observed account window can recover an account fault.
-        // A partial model response must not reuse an older positive global window.
-        && windows.iter().any(|window| {
-            window.model.as_deref().is_none_or(|model| model.trim().is_empty())
-                && quota_window_limits_supply(window)
-                && official_quota_window_is_fresh(window, now)
-                && (checked_after_failure || window.checked_at_unix > state.last_error_at_unix)
-        }) {
+    if state.state != "quota_exhausted" {
+        return;
+    }
+    // Model-only updates cannot reopen an account. Every account meter must
+    // be covered, including depleted meters where OpenAI still permits ordinary use.
+    let observed_account = windows.iter().any(|w| account_quota_window(w)
+        && official_quota_window_is_fresh(w, now)
+        && (checked_after_failure || w.checked_at_unix > state.last_error_at_unix));
+    if observed_account && fresh_windows.iter().filter(|w| account_quota_window(w)).all(|w| {
+        let usable = match (w.source.as_str(), w.account_access) {
+            ("openai_wham_usage", Some(crate::model::QuotaAccountAccess::Allowed)) => true,
+            ("openai_wham_usage", Some(crate::model::QuotaAccountAccess::Restricted)) => false,
+            _ => !quota_window_is_exhausted(w),
+        };
+        usable && (w.checked_at_unix > state.last_error_at_unix
+            || (checked_after_failure && windows.contains(w)))
+    }) {
         state.state = "active".to_string();
         if state.last_error_kind == "quota_exhausted" {
             state.last_error_kind.clear();

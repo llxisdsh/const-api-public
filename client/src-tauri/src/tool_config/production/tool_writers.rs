@@ -139,10 +139,9 @@ fn upsert_claude_config(
         "ANTHROPIC_AUTH_TOKEN".to_string(),
         serde_json::json!(api_key),
     );
-    remove_json_string_if_equal(env, "ANTHROPIC_MODEL", "code-cheap");
-    remove_json_string_if_equal(env, "ANTHROPIC_DEFAULT_HAIKU_MODEL", "code-cheap");
-    remove_json_string_if_equal(env, "ANTHROPIC_DEFAULT_SONNET_MODEL", "code-cheap");
-    remove_json_string_if_equal(env, "ANTHROPIC_DEFAULT_OPUS_MODEL", "code-cheap");
+    for path in CLAUDE_MODEL_CONFIG_PATHS {
+        remove_json_string_if_equal(env, path[1], "code-cheap");
+    }
 
     for (field, model) in CLAUDE_MODEL_CONFIG_PATHS
         .iter()
