@@ -2189,6 +2189,12 @@
     "octop": {
       "description": "腾讯云的 Octop 是开源自托管助手，支持多用户与多智能体协作，并连接 Web、终端、聊天平台、连接器和 MCP 工具；适合团队想拥有自己的 AI 工作中枢，而不是把数据交给单一 SaaS。"
     },
+    "antigravity-cli": {
+      "description": "从 CONST 启动官方 agy CLI 后可在终端中选模型。使用 AGY Lab 桌面版时，在「账号与模型连接」中填入 CONST 接入说明里的 OpenAI 地址和本地 API Key。"
+    },
+    "t3-code": {
+      "description": "在 T3 Code 中通过 Claude Code 驱动选择 CONST 模型。运行 T3 的电脑需要安装 Claude Code。"
+    },
     "toonflow": {
       "description": "Toonflow 是开源 AI 短剧与视频工作台，从画布剧本、分镜到素材管理和图片/视频生成，串起从创意到成片的流程；适合想把短剧、动态漫画或视频创作流程集中起来的人。"
     },
@@ -2563,6 +2569,7 @@
       "launchProgram": "正在启动程序"
     },
     "committedNotStarted": "{{tool}} 已配置，但程序未能启动；可稍后手动启动。",
+    "configurationSaved": "{{tool}} 配置已保存。",
     "statusCheckTimeout": "{{tool}} 状态检查超时。",
     "statusRefreshFailed": "{{tool}} 已更新，但状态刷新失败：{{error}}",
     "statusCheckFailed": "无法检查 {{tool}} 的配置：{{error}}",
@@ -3117,6 +3124,10 @@
       "tool_config_process_close_failed": "无法安全关闭程序。",
       "tool_config_process_close_timeout": "程序未能在限定时间内关闭。",
       "tool_config_process_still_running": "仍检测到程序或其后台进程，可能正在退出或被其他程序重新启动。本次尚未写入配置。",
+      "tool_config_codex_turn_active": "Codex 还有正在进行的对话。请等回复完成或手动停止后再试。",
+      "tool_config_codex_turn_check_failed": "无法确认 Codex 是否正在回复。请等待任务完成，退出 Codex 后重试。",
+      "codex_session_index_changed": "Codex 在同步期间刷新了索引。请退出 Codex 后重试。",
+      "codex_session_index_unavailable": "部分本机会话无法匹配 Codex 索引。请打开或更新 Codex，等会话列表加载完毕后退出，再重试。",
       "tool_config_process_force_kill_failed": "无法安全强制关闭程序。",
       "tool_config_process_identity_unavailable": "无法安全确认程序身份。",
       "tool_config_process_probe_failed": "无法检查正在运行的程序。",

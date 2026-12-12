@@ -10,20 +10,17 @@ pub(crate) use installation::installation_id;
 /// It changes together with the adapter; discovering a newer package version
 /// at runtime is not evidence that this binary implements its wire contract.
 /// The models endpoint also gates its catalog on this version's `client_version`.
-pub(crate) const BUNDLED_CODEX_CLIENT_VERSION: &str = "0.174.0";
+pub(crate) const BUNDLED_CODEX_CLIENT_VERSION: &str = "0.177.3";
 /// The subscription adapter presents one official interactive Codex client.
 /// The User-Agent prefix, `originator`, and `version` header must always name
 /// the same client family. This is a compatibility invariant, not evidence
 /// about upstream capacity or risk-control decisions.
 pub(crate) const CODEX_ORIGINATOR: &str = "Codex Desktop";
-// Published Windows Store package OpenAI.Codex 26.1201.5006.0, verified 2026-12-08
-// (Store signature, not a development package). owl-app.ini supplies AppVersion;
-// the packaged codex.exe embeds this Core version. Its `alpha` suffix does NOT
-// mean an unpublished Desktop build. Keep this pair independent of CLI releases
-// and never advance it from upstream main/prerelease tags alone.
+// Store package OpenAI.Codex 26.1209.2770.0, verified 2026-12-12. Pair the
+// packaged codex.exe with owl-app.ini's AppVersion independently of CLI releases.
 // Evidence and Core SHA256: docs/subscription-adapters.md.
-const DESKTOP_CORE_VERSION: &str = "0.174.0-alpha.17";
-const DESKTOP_APP_VERSION: &str = "26.1201.41126";
+const DESKTOP_CORE_VERSION: &str = "0.177.1";
+const DESKTOP_APP_VERSION: &str = "26.1209.22210";
 pub(crate) const LIVE_MODEL: &str = "gpt-live-1.1-codex";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -333,9 +330,8 @@ const CODEX_REQUEST_CONTEXT_HEADERS: &[&str] = &[
 
 // A subscription adapter owns the upstream Codex identity. Keep protocol
 // session/turn context, but do not attach a caller's device identity or
-// attestation to the adapter's account. The native Responses transport carries
-// installation identity in client_metadata when it needs it; it does not use
-// either value as a generic subscription handshake header.
+// attestation to the adapter's account. Responses adds the supplier's own
+// installation identity after filtering the caller's headers.
 const CODEX_SUBSCRIPTION_CONTEXT_HEADERS: &[&str] = &[
     "openai-beta",
     "session-id",
@@ -389,6 +385,24 @@ pub(crate) fn codex_subscription_model_request_context_headers(
         strip_codex_legacy_responses_beta(&mut headers);
     }
     headers
+}
+
+/// Codex 0.177 also identifies the installation on authenticated Responses
+/// requests. Scope this to the adapter's official endpoint on both transports.
+pub(crate) fn subscription_responses_headers(
+    channel: &crate::model::ChannelConfig,
+    responses_url: &str,
+    inbound: Option<&HeaderMap>,
+) -> anyhow::Result<HeaderMap> {
+    let identity = codex_identity_for_channel(channel);
+    let mut headers = codex_subscription_model_request_context_headers(inbound, &identity);
+    apply_response_exclusions(&mut headers, inbound);
+    if responses_url == crate::CODEX_RESPONSES_URL {
+        let mut value = HeaderValue::from_str(&installation_id(&channel.id)?)?;
+        value.set_sensitive(true);
+        headers.insert("x-codex-installation-id", value);
+    }
+    Ok(headers)
 }
 
 fn copy_codex_request_context_headers(inbound: &HeaderMap, headers: &mut HeaderMap) {

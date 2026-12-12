@@ -3019,6 +3019,8 @@ pub(crate) fn apply_additional_tool_config_with_model_info_for_protocol(
 ) -> Result<ToolApplyResult> {
     resolve_tool_protocol(tool, Some(protocol.as_str()))?;
     match tool {
+        "antigravity-cli" => apply_agy_tool_config(models),
+        "t3-code" => configure_t3_code(base_url, api_key, Some(models)),
         "octop" => apply_octop_config(base_url, api_key, models),
         "toonflow" => apply_toonflow_config(base_url, api_key, models, protocol),
         "grok-build" => configure_grok_build(base_url, api_key, Some(models), protocol),
@@ -3069,6 +3071,8 @@ pub(crate) fn check_additional_tool_config(
     api_key: &str,
 ) -> Result<ToolApplyResult> {
     match tool {
+        "antigravity-cli" => check_agy_tool_config(),
+        "t3-code" => configure_t3_code(base_url, api_key, None),
         "octop" => check_octop_config(base_url, api_key),
         "toonflow" => check_toonflow_config(base_url, api_key),
         "muse-code" => configure_muse_code(base_url, api_key, None),
@@ -3115,6 +3119,8 @@ pub(crate) fn check_additional_tool_config(
 
 pub(crate) fn remove_additional_tool_config(tool: &str) -> Result<ToolApplyResult> {
     match tool {
+        "antigravity-cli" => restore_tool_config_from_manifest(tool),
+        "t3-code" => remove_t3_code_config(),
         "octop" => remove_octop_config(),
         "toonflow" => remove_toonflow_config(),
         "copilot-desktop" => copilot_desktop::remove(),

@@ -1526,6 +1526,8 @@ export function useAppController({
       "qoder-cn": { icon: null, customIcon: "qoder", fallback: Bot, tone: "#171717" },
       octop: { icon: null, customIcon: "octop", fallback: Bot, tone: "#ef3340" },
       toonflow: { icon: null, customIcon: "toonflow", fallback: Bot, tone: "#111827" },
+      "antigravity-cli": { icon: null, customIcon: "antigravity", fallback: Terminal, tone: "#4169e1" },
+      "t3-code": { icon: null, customIcon: "t3-code", fallback: Bot, tone: "#111827" },
       "vibe-trading": { icon: null, customIcon: "vibe-trading", fallback: Bot, tone: "#ef5a46" },
       zcode: { icon: null, customIcon: "zcode", fallback: Code2, tone: "#111315" },
     };
@@ -4634,6 +4636,14 @@ export function useAppController({
           result,
           effectiveClaudeSettings,
         );
+        const sessionWarning = toolSessionAttentionReason(result);
+        if (sessionWarning) {
+          if (showNotices) {
+            const saved = operationNotice?.tone === "info" ? operationNotice.text : tr("toolOperations.configurationSaved", { tool: title });
+            showToast(`${saved} ${sessionWarning}`, "error", 9000);
+          }
+          return false;
+        }
         const changedCount = result.files.length;
         const checkedCount = result.file_statuses?.length ?? changedCount;
         const migratedFiles = Number(result.details?.session_migrated_files ?? 0);
@@ -4806,7 +4816,7 @@ export function useAppController({
           const checked = await refreshToolConfigStatusAfterSuccess(card.tool, card.title, applied, undefined, false);
           if (checked.warning) throw new Error(checked.warning);
           if (!checked.status.already_configured) throw new Error("TOOL_MODEL_INJECTION_INCOMPLETE");
-          const warning = toolConfigCapabilityWarning(checked.status) ?? toolConfigCapabilityWarning(applied);
+          const warning = toolSessionAttentionReason(applied) || toolConfigCapabilityWarning(checked.status) || toolConfigCapabilityWarning(applied);
           if (warning) result.errors.push(`${card.title}: ${warning}`);
           result.synced += 1;
         } catch (error) {
@@ -4871,8 +4881,12 @@ export function useAppController({
 
   function toolRemovalAttentionReason(title: string, result: ToolApplyResult, checked: ToolApplyResult) {
     if (toolHasManagedConfig(checked)) return tr("toolOperations.removeStillDetected", { tool: title });
+    return toolSessionAttentionReason(result);
+  }
+
+  function toolSessionAttentionReason(result: ToolApplyResult) {
     const sessionIndexError = result.details?.session_migrated_sqlite_error;
-    if (sessionIndexError) return tr("labels.sessionIndexFailed", { error: sessionIndexError });
+    if (sessionIndexError) return tr("labels.sessionIndexFailed", { error: localizedError(sessionIndexError) });
     const sessionIndexInvalidRows = Number.parseInt(result.details?.session_migrated_sqlite_invalid_rows ?? "0", 10);
     if (sessionIndexInvalidRows > 0) return tr("labels.sessionIndexInvalidRows", { count: sessionIndexInvalidRows });
     const sessionSyncError = result.details?.session_sync_error;

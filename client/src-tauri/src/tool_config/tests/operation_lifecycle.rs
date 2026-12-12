@@ -37,6 +37,50 @@
     }
 
     #[test]
+    fn codex_config_rechecks_active_turns_before_closing_or_continuing() {
+        for action in [ToolConfigAction::Apply, ToolConfigAction::Remove] {
+            with_temp_home(|home| {
+                let root = home.join(".codex");
+                let locks = root.join("thread-writer-locks");
+                fs::create_dir_all(&locks).unwrap();
+                fs::create_dir_all(root.join("sqlite")).unwrap();
+                let db = Connection::open(root.join("sqlite/codex.db")).unwrap();
+                db.execute_batch("CREATE TABLE active_chat_turns (thread_id TEXT)").unwrap();
+                let id = uuid::Uuid::new_v4().to_string();
+                let writer = fs::File::create(locks.join(format!("{id}.lock"))).unwrap();
+                writer.try_lock().unwrap();
+                set_test_tool_runtime("codex", true);
+                let run = |token: Option<&str>| test_atomic_operation(
+                    "codex", action, None, "active-turn", token, false,
+                    || panic!("must not write during a turn"), || unreachable!(),
+                );
+                // An idle window owns a lock. The turn starts while the user
+                // is deciding whether to close the desktop.
+                let token = required_confirmation_token(run(None).unwrap());
+                let start = || db.execute("INSERT INTO active_chat_turns VALUES (?1)", [&id]).unwrap();
+                start();
+                for confirmation in [Some(token.as_str()), None] {
+                    assert_eq!(run(confirmation).unwrap_err().to_string(), "TOOL_CONFIG_CODEX_TURN_ACTIVE");
+                }
+                assert_eq!(test_tool_runtime_snapshot("codex").unwrap().close_calls, 0);
+                assert!(!backup_root().join("codex").exists());
+
+                db.execute("DELETE FROM active_chat_turns", []).unwrap();
+                let token = required_confirmation_token(run(None).unwrap());
+                set_test_tool_runtime_close_timeout("codex");
+                let (force, _) = required_force_continue_token(run(Some(&token)).unwrap());
+                start();
+                assert_eq!(run(Some(&force)).unwrap_err().to_string(), "TOOL_CONFIG_CODEX_TURN_ACTIVE");
+                assert_eq!(test_tool_runtime_snapshot("codex").unwrap().close_calls, 1);
+
+                // A crash can leave both the row and lock file behind.
+                drop(writer);
+                assert!(!codex_has_active_desktop_turn().unwrap());
+            });
+        }
+    }
+
+    #[test]
     fn codex_backup_failure_prevents_close_and_configuration_write() {
         with_temp_home(|home| {
             let config = home.join(".codex/config.toml");

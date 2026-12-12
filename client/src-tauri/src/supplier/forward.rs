@@ -1779,6 +1779,20 @@ mod opaque_subscription_tests {
             ..SurfaceEnvelope::default()
         };
         let resolved = resolve_supplier_wire_route(&wire).expect("resolve valid known route");
+        // Same envelope shape as Go's TestGeminiModelActionsKeepRegisteredRoutesAndMethods.
+        for version in ["v1", "v1beta"] {
+            let stream = SurfaceEnvelope {
+                operation: Some(ApiOperation::StreamGenerateContent),
+                path: format!("/{version}/models/vendor%2Fmodel%3Afree:streamGenerateContent"),
+                raw_query: "alt=sse".into(),
+                ..wire.clone()
+            };
+            let target = resolve_supplier_wire_route(&stream).unwrap().request_target;
+            assert_eq!(requested_model_from_body_or_path("{}", &target).as_deref(), Some("vendor/model:free"));
+            assert_eq!(supplier_upstream_path(&target, "vendor/model:free"), target);
+            let rewritten = supplier_upstream_path(&target, "other/model");
+            assert_eq!(rewritten, format!("/gemini/{version}/models/other%2Fmodel:streamGenerateContent?alt=sse"));
+        }
         assert_eq!(
             resolved.canonical_path,
             "/gemini/v1beta/models/model%2Fpart:generateContent"

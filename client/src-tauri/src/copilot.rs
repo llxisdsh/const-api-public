@@ -138,10 +138,10 @@ fn client_headers(headers: &mut HeaderMap) {
     // This field identifies the caller's Electron/Node fetch implementation.
     headers.remove("x-vscode-user-agent-library-version");
     // Keep this pair aligned with the same stable VS Code release.
-    headers.insert("editor-version", HeaderValue::from_static("vscode/1.149.0"));
+    headers.insert("editor-version", HeaderValue::from_static("vscode/1.150.0"));
     headers.insert(
         "editor-plugin-version",
-        HeaderValue::from_static("copilot-chat/0.77.0"),
+        HeaderValue::from_static("copilot-chat/0.78.0"),
     );
     headers.insert(
         "copilot-integration-id",
@@ -676,10 +676,10 @@ pub(crate) mod tests {
                 .headers()
                 .contains_key("x-vscode-user-agent-library-version")
         );
-        assert_eq!(request.headers()["editor-version"], "vscode/1.149.0");
+        assert_eq!(request.headers()["editor-version"], "vscode/1.150.0");
         assert_eq!(
             request.headers()["editor-plugin-version"],
-            "copilot-chat/0.77.0"
+            "copilot-chat/0.78.0"
         );
         assert_eq!(request.headers()["copilot-integration-id"], "vscode-chat");
         assert_eq!(request.headers()["x-github-api-version"], "2026-01-09");
@@ -961,9 +961,9 @@ pub(crate) mod tests {
                             .unwrap()
                             .starts_with("token github-test-")
                     );
-                    assert_eq!(headers["editor-version"], "vscode/1.149.0");
+                    assert_eq!(headers["editor-version"], "vscode/1.150.0");
                     assert_eq!(headers["user-agent"], USER_AGENT);
-                    assert_eq!(headers["editor-plugin-version"], "copilot-chat/0.77.0");
+                    assert_eq!(headers["editor-plugin-version"], "copilot-chat/0.78.0");
                     assert_eq!(headers["x-github-api-version"], "2025-04-01");
                     seen.fetch_add(1, Ordering::SeqCst);
                     warp::reply::json(

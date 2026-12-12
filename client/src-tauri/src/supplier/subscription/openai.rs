@@ -206,7 +206,7 @@ pub(crate) async fn forward_openai_subscription_stream_request_with_capacity(
         let _ = append_subscription_wire_audit(config, path, body, &payload, started_at.elapsed());
         return Ok(Some(payload));
     }
-    let channel = channel_from_supplier("subscription-runtime".to_string(), config);
+    let channel = channel_from_supplier(config.channel_id.clone(), config);
     let model = channel_upstream_model_for_request(
         &channel,
         requested_model_from_body_or_path(body, path).as_deref(),
@@ -592,7 +592,7 @@ pub(crate) async fn forward_openai_subscription_buffered_request_with_capacity(
         let _ = append_subscription_wire_audit(config, path, body, &payload, started_at.elapsed());
         return Ok(payload);
     }
-    let channel = channel_from_supplier("subscription-runtime".to_string(), config);
+    let channel = channel_from_supplier(config.channel_id.clone(), config);
     let model = channel_upstream_model_for_request(
         &channel,
         requested_model_from_body_or_path(body, path).as_deref(),

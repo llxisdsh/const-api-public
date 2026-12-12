@@ -331,6 +331,25 @@ export const TOOL_CATALOG = {
       { label: "GitHub", url: "https://github.com/TencentCloud/Octop" },
     ],
   },
+  "antigravity-cli": {
+    tool: "antigravity-cli",
+    title: "Antigravity CLI",
+    description: "Launch Google’s agy CLI from CONST to select a gateway model. In AGY Lab for desktop, add the OpenAI URL and local API key from the connection guide.",
+    protocols: ["gemini_native"],
+    defaultProtocol: "gemini_native",
+    modelSyncPolicy: "catalog",
+    officialLinks: [{ label: "Official download", url: "https://antigravity.google/docs/install/?tab=cli" }],
+    fallbackLinks: [{ label: "AGY Lab", url: "https://github.com/Fanch-hui/agy-lab" }],
+  },
+  "t3-code": {
+    tool: "t3-code",
+    title: "T3 Code",
+    description: "Select a CONST model in T3 Code using its Claude Code provider. Requires Claude Code on the machine running T3.",
+    protocols: ["anthropic_messages"],
+    defaultProtocol: "anthropic_messages",
+    modelSyncPolicy: "catalog",
+    officialLinks: [{ label: "GitHub", url: "https://github.com/pingdotgg/t3code" }],
+  },
   toonflow: {
     tool: "toonflow",
     title: "Toonflow",
@@ -545,6 +564,8 @@ export const TOOL_CATALOG_ORDER = [
   "qoder-cn",
   "octop",
   "toonflow",
+  "antigravity-cli",
+  "t3-code",
 ] as const satisfies readonly ToolCatalogId[];
 
 export const DEFAULT_VISIBLE_TOOL_IDS = [

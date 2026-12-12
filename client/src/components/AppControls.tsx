@@ -47,6 +47,7 @@ import openCodeIconUrl from "../assets/tool-icons/opencode.svg";
 import openScienceIconUrl from "../assets/tool-icons/open-science.webp";
 import octopIconUrl from "../assets/tool-icons/octop.svg";
 import toonflowIconUrl from "../assets/tool-icons/toonflow.svg";
+import t3CodeIconUrl from "../assets/tool-icons/t3-code.svg";
 import qwenIconUrl from "../assets/tool-icons/qwen.svg";
 import qoderIconUrl from "../assets/tool-icons/qoder.svg";
 import piIconUrl from "../assets/tool-icons/pi.svg";
@@ -1651,6 +1652,8 @@ export function customBrandIconUrl(icon: CustomBrandIcon) {
       return octopIconUrl;
     case "toonflow":
       return toonflowIconUrl;
+    case "t3-code":
+      return t3CodeIconUrl;
     case "qwen":
       return qwenIconUrl;
     case "qoder":

@@ -547,10 +547,9 @@ async fn production_subscription_http_ws_share_account_cookies_and_custom_ca() {
 
 async fn subscription_cookie_ca_child() {
     let baseline = reqwest::Client::new();
-    let options = crate::openai_transport::TransportOptions {
-        use_system_proxy: true,
-        ..Default::default()
-    };
+    let mut channel = channel_from_supplier("cookie-test".into(), &default_supplier_config());
+    channel.v2.use_system_proxy = true;
+    let options = crate::openai_transport::TransportOptions::for_channel(&channel);
     let credential =
         serde_json::json!({"type":"openai", "account_id":"one", "access_token":"fixture"});
     let url = "https://chatgpt.com/backend-api/codex/responses";
@@ -562,14 +561,20 @@ async fn subscription_cookie_ca_child() {
         "ok"
     );
     for rejected in [true, false] {
-        let request = openai_subscription_websocket_request_with_options(
+        let request = openai_subscription_websocket_request_for_channel(
             url,
             "fixture",
             &credential,
             &Default::default(),
-            options,
+            &channel,
         )
         .unwrap();
+        let id = &request.headers()["x-codex-installation-id"];
+        assert!(id.is_sensitive());
+        assert_eq!(
+            id.to_str().unwrap(),
+            crate::codex_identity::installation_id(&channel.id).unwrap()
+        );
         let result = connect_codex_responses_websocket_request(request).await;
         if rejected {
             assert_eq!(
@@ -687,14 +692,15 @@ async fn subscription_cookie_ca_child() {
             .unwrap_err()
             .is_connect()
     );
-    let request = openai_subscription_websocket_request_with_options(
+    let request = openai_subscription_websocket_request_for_channel(
         wrong_host,
         "fixture",
         &credential,
         &Default::default(),
-        options,
+        &channel,
     )
     .unwrap();
+    assert!(!request.headers().contains_key("x-codex-installation-id"));
     assert_eq!(
         connect_codex_responses_websocket_request(request)
             .await

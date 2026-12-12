@@ -376,7 +376,7 @@ async fn forward_openai_subscription_local_stream_response_with_cache_identity(
         return local_subscription_payload_response(payload);
     }
 
-    let channel = channel_from_supplier("subscription-runtime".to_string(), config);
+    let channel = channel_from_supplier(config.channel_id.clone(), config);
     let model = channel_upstream_model_for_request(
         &channel,
         requested_model_from_body_or_path(body, path).as_deref(),

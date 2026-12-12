@@ -1,6 +1,88 @@
     use super::*;
 
     #[test]
+    fn agy_consumer_catalog_preserves_selection_and_uses_real_wire_ids() {
+        with_temp_home(|home| {
+            let provider_home = home.join(".gemini/antigravity-cli");
+            let path = agy_tool_overlay_path();
+            assert!(!check_agy_tool_config().unwrap().already_configured);
+            assert!(!path.exists());
+            let mut models = workbuddy_test_models();
+            models[0].id = "vendor/a".into();
+            models[1].id = "claude-test".into();
+            let apply = |models: &[ToolModelInfo]| {
+                apply_additional_tool_config_with_model_info_for_protocol(
+                    "antigravity-cli", TOOL_CONFIG_ROOT_URL, "fixture-key", models, ToolProtocol::GeminiNative,
+                ).unwrap()
+            };
+            apply(&models);
+            let mut settings = read_json_or_default(&path, serde_json::Value::Null).unwrap();
+            let row = &settings["customModelsConfig"]["customModels"]["const-vendor/a"];
+            assert_eq!(row["modelName"], "gemini-api://vendor%2Fa");
+            assert_eq!(row["modelFeatures"]["supportsImages"], true);
+            assert_eq!(row["maxTokens"].as_u64(), models[0].history_window_tokens());
+            assert!(!settings.to_string().contains("fixture-key"));
+            settings["model"] = "const-claude-test".into();
+            fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+            apply(&models);
+            assert_eq!(agy_tool_default(&read_json_or_default(&path, Default::default()).unwrap()), Some("const-claude-test"));
+            apply(&models[..1]);
+            let narrowed = read_json_or_default(&path, Default::default()).unwrap();
+            assert_eq!(agy_tool_default(&narrowed), Some("const-vendor/a"));
+            assert_eq!(narrowed["customModelsConfig"]["customModels"].as_object().unwrap().len(), 1);
+            assert!(check_agy_tool_config().unwrap().already_configured);
+            remove_additional_tool_config("antigravity-cli").unwrap();
+            assert!(!check_agy_tool_config().unwrap().already_configured);
+            assert!(!provider_home.exists());
+        });
+    }
+
+    #[test]
+    fn t3_consumer_manages_only_its_provider_and_scoped_claude_home() {
+        with_temp_home(|home| {
+            let path = t3_settings_path();
+            let claude_home = t3_claude_home();
+            let id = t3_instance_id(&claude_home);
+            let key = "router-fixture-key";
+            let check = |key| check_additional_tool_config("t3-code", TOOL_CONFIG_ROOT_URL, key).unwrap().already_configured;
+            let models = workbuddy_test_models();
+            let apply = |models: &[ToolModelInfo]| apply_additional_tool_config_with_model_info_for_protocol(
+                "t3-code", TOOL_CONFIG_OPENAI_BASE_URL, key, models, ToolProtocol::AnthropicMessages,
+            );
+            assert!(!check(key));
+            assert!(!path.exists());
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, r#"{"providerInstances":[]}"#).unwrap();
+            assert!(apply(&models).is_err());
+            let auth_path = claude_home.join("settings.json");
+            assert!(!auth_path.exists());
+            fs::write(&path, r#"{"providerInstances":{"personal":{"driver":"codex"}}}"#).unwrap();
+            apply(&models).unwrap();
+            let read = || read_json_or_default(&path, serde_json::Value::Null).unwrap();
+            let mut shared = read();
+            let instance = &shared["providerInstances"][&id];
+            assert!(t3_owned_instance(instance, &claude_home));
+            assert_eq!(instance["config"]["customModels"].as_array().unwrap().len(), 2);
+            assert!(!shared.to_string().contains(key));
+            assert_eq!(read_json_or_default(&auth_path, Default::default()).unwrap()["env"]["ANTHROPIC_BASE_URL"], tool_surface_url(TOOL_CONFIG_ROOT_URL, "anthropic"));
+            assert!(check(key));
+            assert!(!check("another-key"));
+            shared["theme"] = "dark".into();
+            fs::write(&path, serde_json::to_vec(&shared).unwrap()).unwrap();
+            apply(&models[1..]).unwrap();
+            assert_eq!(read()["providerInstances"][&id]["config"]["customModels"][0]["slug"], models[1].id);
+            remove_additional_tool_config("t3-code").unwrap();
+            let after = read();
+            assert_eq!(after["theme"], "dark");
+            assert_eq!(after["providerInstances"]["personal"]["driver"], "codex");
+            assert!(after["providerInstances"].get(&id).is_none());
+            assert!(!auth_path.exists());
+            assert!(!home.join(".claude").exists());
+            assert!(!check(key));
+        });
+    }
+
+    #[test]
     fn claude_offline_check_distinguishes_native_and_explicit_million_windows() {
         with_temp_home(|_| {
             let mut cfg = crate::default_config();
@@ -5595,6 +5677,8 @@
             "qoder",
             "qoder-cn",
             "toonflow",
+            "antigravity-cli",
+            "t3-code",
             "zcode",
         ] {
             assert_eq!(
@@ -5615,7 +5699,7 @@
     #[test]
     fn tool_profiles_are_unique_and_self_consistent() {
         let mut ids = std::collections::BTreeSet::new();
-        assert_eq!(TOOL_PROFILES.len(), 40);
+        assert_eq!(TOOL_PROFILES.len(), 42);
         for profile in TOOL_PROFILES {
             assert!(ids.insert(profile.id), "duplicate tool={}", profile.id);
             assert!(

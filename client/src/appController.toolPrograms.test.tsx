@@ -208,6 +208,32 @@ describe("shared tool program selection", () => {
     expect(result.current.codexModelSource).toBe("const");
   });
 
+  it.each([
+    "CODEX_SESSION_INDEX_CHANGED",
+    "CODEX_SESSION_INDEX_UNAVAILABLE",
+  ])("reports %s even when the Codex configuration is current", async (code) => {
+    setVisibleTools(["codex"]);
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "check_tool_config") return configStatus("codex", true);
+      if (command === "execute_tool_config_operation") {
+        return { result: configStatus("codex", true, {
+          session_migrated_sqlite_error: `${code}: fixture`,
+        }) };
+      }
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.toolConfigStatuses.codex?.already_configured).toBe(true));
+    await act(() => result.current.applyToolConfig("codex", "Codex"));
+    expect(result.current.toast).toMatchObject({
+      tone: "error",
+      text: expect.stringContaining(i18n.t(`errors.codes.${code.toLowerCase()}`)),
+    });
+    expect(result.current.toast?.text).toContain(i18n.t("toolOperations.configurationSaved", { tool: "Codex" }));
+    expect(result.current.toolConfigStatuses.codex?.already_configured).toBe(true);
+  });
+
   it("continues batch configuration after one located tool fails", async () => {
     setVisibleTools([]);
     const base = vi.mocked(invoke).getMockImplementation()!;

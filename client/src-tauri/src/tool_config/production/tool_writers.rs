@@ -2366,7 +2366,7 @@ pub(crate) fn apply_tool_config_by_name_for_protocol(
         "copilot" | "copilot-desktop" | "raven" | "pi" | "cline" | "reasonix"
         | "deepseek-harness" | "open-interpreter" | "goose" | "mistral-vibe" | "open-design"
         | "kimicode" | "mimocode" | "qwencode" | "openscience" | "vibe-trading" | "zcode"
-        | "qoder" | "qoder-cn" | "toonflow"
+        | "qoder" | "qoder-cn" | "toonflow" | "antigravity-cli" | "t3-code"
         | "anythingllm" | "grok-build" | "minimax-code" | "muse-code" => {
             apply_additional_tool_config_with_model_info_for_protocol(
                 tool,
@@ -2435,7 +2435,7 @@ pub(crate) fn check_tool_config_by_name(
         "copilot" | "copilot-desktop" | "raven" | "pi" | "cline" | "reasonix"
         | "deepseek-harness" | "open-interpreter" | "goose" | "mistral-vibe" | "open-design"
         | "kimicode" | "mimocode" | "qwencode" | "openscience" | "vibe-trading" | "zcode"
-        | "qoder" | "qoder-cn" | "toonflow"
+        | "qoder" | "qoder-cn" | "toonflow" | "antigravity-cli" | "t3-code"
         | "anythingllm" | "grok-build" | "minimax-code" | "muse-code" => {
             check_additional_tool_config(tool, base_url, api_key)
         }
@@ -2499,7 +2499,8 @@ pub(crate) fn remove_tool_config_by_name_with_mode(
         "octop" => remove_octop_config(),
         "copilot-desktop" | "raven" | "cline" | "reasonix" | "deepseek-harness"
         | "open-interpreter" | "goose" | "mistral-vibe" | "open-design" | "kimicode"
-        | "qwencode" | "zcode" | "toonflow" | "grok-build" | "minimax-code" | "muse-code" => {
+        | "qwencode" | "zcode" | "toonflow" | "grok-build" | "minimax-code" | "muse-code"
+        | "antigravity-cli" | "t3-code" => {
             remove_additional_tool_config(tool)
         }
         _ => Err(anyhow!("unknown tool: {tool}")),

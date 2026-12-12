@@ -230,6 +230,41 @@ fn backup_codex_config_before_close() -> Result<Vec<String>> {
     Ok(backups)
 }
 
+fn codex_has_active_desktop_turn() -> Result<bool> {
+    let root = codex_home();
+    let locks = root.join("thread-writer-locks");
+    let Some(path) = codex_desktop_db(&root) else {
+        return Ok(false);
+    };
+    if !locks.is_dir() {
+        return Ok(false);
+    }
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_millis(1500))?;
+    if !codex_table_exists(&conn, "active_chat_turns")? {
+        return Ok(false);
+    }
+    // A desktop row can survive a crash, and an idle, open thread can still
+    // own its writer lock. Only the combination identifies an active turn.
+    let mut stmt = conn.prepare("SELECT DISTINCT thread_id FROM active_chat_turns")?;
+    for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+        let Ok(id) = uuid::Uuid::parse_str(&row?) else {
+            continue;
+        };
+        let file = match fs::File::open(locks.join(format!("{id}.lock"))) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => continue,
+            Err(fs::TryLockError::WouldBlock) => return Ok(true),
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn apply_codex_config_with_progress(
     base_url: &str,
     api_key: &str,
@@ -550,30 +585,68 @@ fn codex_account_status_from_auth(auth: &serde_json::Value) -> &'static str {
 
 pub(crate) fn scan_codex_sessions() -> Result<CodexSessionScanResult> {
     let mut result = CodexSessionScanResult::default();
-    let mut catalog_providers = None;
-    for sessions_root in codex_session_roots() {
-        for path in collect_jsonl_files(&sessions_root)? {
+    let roots = codex_session_roots();
+    let catalog = read_codex_session_index()?;
+    let mut seen = HashSet::new();
+    for sessions_root in &roots {
+        for path in collect_jsonl_files(sessions_root)? {
             let Some(meta) = read_codex_session_meta(&path, false)? else {
                 continue;
             };
-            let provider = if meta.metadata_in_sqlite {
-                if catalog_providers.is_none() {
-                    catalog_providers = Some(read_codex_catalog_providers()?);
+            let mut provider = meta.provider;
+            if meta.metadata_in_sqlite
+                && let Some(id) = meta.thread_id
+            {
+                if let Some(entry) = catalog.get(&id) {
+                    // Reverting a thread retains earlier segments under the same
+                    // ID. Only its current rollout belongs in the thread list.
+                    if entry
+                        .rollout_path
+                        .as_ref()
+                        .is_some_and(|current| current.file_name() != path.file_name())
+                    {
+                        continue;
+                    }
+                    provider = entry.provider.clone();
                 }
-                meta.thread_id
-                    .as_ref()
-                    .and_then(|id| catalog_providers.as_ref().and_then(|providers| providers.get(id)))
-                    .cloned()
-                    .unwrap_or(meta.provider)
-            } else {
-                meta.provider
-            };
-            *result.provider_counts.entry(provider.clone()).or_insert(0) += 1;
+                if !seen.insert(id) {
+                    continue;
+                }
+            }
             result.files.push(CodexSessionFileSummary {
                 path: path.display().to_string(),
                 provider,
             });
         }
+    }
+    // Codex keeps the logical .jsonl path in SQLite after compressing a cold
+    // rollout. Resolve only the current segment, without reading its contents.
+    for (id, entry) in catalog {
+        let Some(path) = entry.rollout_path else {
+            continue;
+        };
+        if seen.contains(&id)
+            || !roots.iter().any(|root| path.starts_with(root))
+            || path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            continue;
+        }
+        let compressed = path.with_added_extension("zst");
+        if compressed.is_file() {
+            result.files.push(CodexSessionFileSummary {
+                path: compressed.display().to_string(),
+                provider: entry.provider,
+            });
+        }
+    }
+    result.files.sort_by(|a, b| a.path.cmp(&b.path));
+    for file in &result.files {
+        *result
+            .provider_counts
+            .entry(file.provider.clone())
+            .or_default() += 1;
     }
     Ok(result)
 }
@@ -788,10 +861,14 @@ fn sync_codex_sessions_to_provider_inner(
     if result.sqlite_error.is_none() && !indexed_sessions.is_empty() {
         // Never silently fall back to rewriting an indexed rollout when its mutable
         // metadata is unavailable. Surface the existing session-index diagnostic.
-        let validation = read_codex_catalog_providers().and_then(|providers| {
+        let validation = read_codex_session_index().and_then(|index| {
             let missing = indexed_sessions
                 .iter()
-                .filter(|id| !id.as_ref().is_some_and(|id| providers.contains_key(id)))
+                .filter(|id| {
+                    id.as_ref()
+                        .and_then(|id| index.get(id))
+                        .is_none_or(|entry| entry.provider != target_provider)
+                })
                 .count();
             if missing > 0 {
                 Err(anyhow!(
@@ -947,7 +1024,7 @@ fn plan_codex_state_db_provider_updates(
         let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("open Codex state db {}", path.display()))?;
         conn.busy_timeout(Duration::from_millis(1500))?;
-        for table in codex_state_provider_tables(&conn)? {
+        for table in codex_state_provider_tables(&conn, &path)? {
             let columns = codex_state_table_columns(&conn, table.name())?;
             if table == CodexStateProviderTable::LocalThreadCatalog && !columns.contains("host_id") {
                 return Err(anyhow!(
@@ -1044,8 +1121,9 @@ fn apply_codex_state_db_provider_updates(planned: &[CodexStateProviderUpdate]) -
         if rows.is_empty() {
             continue;
         }
-        let mut conn = Connection::open(&path)
-            .with_context(|| format!("open Codex state db {}", path.display()))?;
+        let mut conn =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .with_context(|| format!("open Codex state db {}", path.display()))?;
         conn.busy_timeout(Duration::from_millis(1500))?;
         // Only provider/index fields change. SQLite rolls this transaction back on failure;
         // cancellation switches those fields to the restored provider, not an old whole DB.
@@ -1054,34 +1132,29 @@ fn apply_codex_state_db_provider_updates(planned: &[CodexStateProviderUpdate]) -
         for row in rows {
             let columns = codex_state_table_columns(&tx, row.table.name())?;
             if row.provider.as_deref() != Some(row.target_provider.as_str()) {
-                let changed = if let Some(provider) = row.provider.as_deref() {
-                    let update_provider = format!(
-                        "UPDATE {} SET model_provider = ?1 WHERE {} = ?2 AND model_provider = ?3 AND {}",
-                        row.table.name(),
-                        row.table.id_column(),
-                        row.table.local_scope()
-                    );
-                    tx.execute(
-                        &update_provider,
-                        (
-                            row.target_provider.as_str(),
-                            row.thread_id.as_str(),
-                            provider,
-                        ),
-                    )
-                } else {
-                    let update_provider = format!(
-                        "UPDATE {} SET model_provider = ?1 WHERE {} = ?2 AND model_provider IS NULL AND {}",
-                        row.table.name(),
-                        row.table.id_column(),
-                        row.table.local_scope()
-                    );
-                    tx.execute(
-                        &update_provider,
-                        (row.target_provider.as_str(), row.thread_id.as_str()),
-                    )
+                let table = row.table.name();
+                let scope = format!(
+                    "{} = ?2 AND {}",
+                    row.table.id_column(),
+                    row.table.local_scope()
+                );
+                let target = row.target_provider.as_str();
+                let id = row.thread_id.as_str();
+                // SQLite IS also matches a NULL provider. A concurrent catalog
+                // refresh can change it between planning and this transaction.
+                let changed = tx.execute(
+                    &format!("UPDATE {table} SET model_provider = ?1 WHERE {scope} AND model_provider IS ?3"),
+                    (target, id, row.provider.as_deref()),
+                ).with_context(|| format!("update Codex state db {}", path.display()))?;
+                if changed == 0 && !tx.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {scope} AND model_provider = ?1)"),
+                    (target, id),
+                    |row| row.get::<_, bool>(0),
+                )? {
+                    return Err(anyhow!(
+                        "CODEX_SESSION_INDEX_CHANGED: Codex refreshed its session index during configuration. Close Codex and retry."
+                    ));
                 }
-                .with_context(|| format!("update Codex state db {}", path.display()))?;
                 migrated += changed;
                 changed_catalog |=
                     changed > 0 && row.table == CodexStateProviderTable::LocalThreadCatalog;
@@ -1122,9 +1195,16 @@ fn apply_codex_state_db_provider_updates(planned: &[CodexStateProviderUpdate]) -
     Ok(migrated)
 }
 
-fn codex_state_provider_tables(conn: &Connection) -> Result<Vec<CodexStateProviderTable>> {
+fn codex_state_provider_tables(
+    conn: &Connection,
+    path: &Path,
+) -> Result<Vec<CodexStateProviderTable>> {
     let mut tables = Vec::new();
-    if codex_state_table_has_model_provider(conn, "threads")? {
+    // Only state_5.sqlite and the legacy desktop schema own a local-only
+    // threads table. The released desktop catalog always needs a host filter.
+    if path.file_name() != Some(OsStr::new("codex.db"))
+        && codex_state_table_has_model_provider(conn, "threads")?
+    {
         tables.push(CodexStateProviderTable::Threads);
     }
     if codex_state_table_has_model_provider(conn, "local_thread_catalog")? {
@@ -1134,15 +1214,7 @@ fn codex_state_provider_tables(conn: &Connection) -> Result<Vec<CodexStateProvid
 }
 
 fn bump_codex_local_thread_catalog_revision(conn: &Connection) -> Result<()> {
-    let has_metadata = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'local_thread_catalog_metadata'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        > 0;
-    if !has_metadata {
+    if !codex_table_exists(conn, "local_thread_catalog_metadata")? {
         return Ok(());
     }
     conn.execute(
@@ -1152,6 +1224,16 @@ fn bump_codex_local_thread_catalog_revision(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn codex_desktop_db(root: &Path) -> Option<PathBuf> {
+    // Released desktops use codex.db. An upgrade can leave the previous
+    // codex-dev.db alongside it, with a stale copy of the local catalog.
+    let sqlite = root.join("sqlite");
+    ["codex.db", "codex-dev.db"]
+        .into_iter()
+        .map(|name| sqlite.join(name))
+        .find(|path| path.is_file())
+}
+
 fn collect_codex_state_db_paths() -> Result<Vec<PathBuf>> {
     let root = codex_home();
     let mut files = Vec::new();
@@ -1159,8 +1241,7 @@ fn collect_codex_state_db_paths() -> Result<Vec<PathBuf>> {
     if state_db.is_file() {
         files.push(state_db);
     }
-    let desktop_catalog = root.join("sqlite").join("codex-dev.db");
-    if desktop_catalog.is_file() {
+    if let Some(desktop_catalog) = codex_desktop_db(&root) {
         files.push(desktop_catalog);
     }
     files.sort();
@@ -1168,7 +1249,12 @@ fn collect_codex_state_db_paths() -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn read_codex_catalog_providers() -> Result<HashMap<String, String>> {
+struct CodexSessionIndexEntry {
+    provider: String,
+    rollout_path: Option<PathBuf>,
+}
+
+fn read_codex_session_index() -> Result<HashMap<String, CodexSessionIndexEntry>> {
     let root = codex_home();
     let path = codex_active_sqlite_home(&root)?.join("state_5.sqlite");
     if !path.is_file() {
@@ -1177,25 +1263,41 @@ fn read_codex_catalog_providers() -> Result<HashMap<String, String>> {
     let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("open Codex state db {}", path.display()))?;
     conn.busy_timeout(Duration::from_millis(1500))?;
-    if !codex_state_table_has_model_provider(&conn, "threads")? {
+    let columns = codex_state_table_columns(&conn, "threads")?;
+    if !columns.contains("model_provider") {
         return Ok(HashMap::new());
     }
-    let mut stmt = conn.prepare("SELECT id, model_provider FROM threads")?;
+    let query = if columns.contains("rollout_path") {
+        "SELECT id, model_provider, rollout_path FROM threads"
+    } else {
+        "SELECT id, model_provider, NULL FROM threads"
+    };
+    let mut stmt = conn.prepare(query)?;
     let rows = stmt.query_map([], |row| {
         Ok((
             row.get::<_, Option<String>>(0)?,
             row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
         ))
     })?;
-    let mut providers = HashMap::new();
+    let mut index = HashMap::new();
     for row in rows {
-        if let (Some(id), Some(provider)) = row? {
+        if let (Some(id), Some(provider), rollout_path) = row? {
             if !id.trim().is_empty() && !provider.trim().is_empty() {
-                providers.insert(id, provider);
+                let rollout_path = rollout_path
+                    .map(|path| PathBuf::from(normalize_codex_session_cwd(&path)))
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"));
+                index.insert(
+                    id,
+                    CodexSessionIndexEntry {
+                        provider,
+                        rollout_path,
+                    },
+                );
             }
         }
     }
-    Ok(providers)
+    Ok(index)
 }
 
 fn codex_active_sqlite_home(codex_home: &Path) -> Result<PathBuf> {
@@ -1228,18 +1330,17 @@ fn codex_absolute_sqlite_home(value: &str, source: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn codex_table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )?)
+}
+
 fn codex_state_table_has_model_provider(conn: &Connection, table: &str) -> Result<bool> {
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            [table],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    if count == 0 {
-        return Ok(false);
-    }
-    Ok(codex_state_table_columns(conn, table)?.contains("model_provider"))
+    Ok(codex_table_exists(conn, table)?
+        && codex_state_table_columns(conn, table)?.contains("model_provider"))
 }
 
 fn codex_state_table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {

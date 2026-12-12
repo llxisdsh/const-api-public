@@ -1,7 +1,7 @@
 {
-  "sequence": 60,
-  "release_id": "catalog-v60-2026-12-10",
-  "model_version_id": "models-v46-2026-12-10",
-  "compatibility_version_id": "compat-v35-2026-12-10",
-  "pricing_version_id": "pricing-20261210-litellm-1209-v28"
+  "sequence": 61,
+  "release_id": "catalog-v61-2026-12-12",
+  "model_version_id": "models-v47-2026-12-12",
+  "compatibility_version_id": "compat-v36-2026-12-12",
+  "pricing_version_id": "pricing-20261212-litellm-1212-v29"
 }

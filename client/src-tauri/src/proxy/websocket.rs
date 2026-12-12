@@ -1588,12 +1588,12 @@ async fn connect_responses_websocket_native_route(
         ResponsesWebsocketNativeRoute::OpenAiSubscription { channel } => {
             let (token, credential, _) =
                 ensure_openai_subscription_access_token(client, channel).await?;
-            let request = openai_subscription_websocket_request_with_options(
+            let request = openai_subscription_websocket_request_for_channel(
                 &codex_responses_url(),
                 &token,
                 &credential,
                 client_headers,
-                crate::openai_transport::TransportOptions::for_channel(channel),
+                channel,
             )?;
             match connect_codex_responses_websocket_request(request).await {
                 Ok(socket) => Ok(socket),
@@ -1606,12 +1606,12 @@ async fn connect_responses_websocket_native_route(
                             OPENAI_OAUTH_TOKEN_URL,
                         )
                         .await?;
-                    let request = openai_subscription_websocket_request_with_options(
+                    let request = openai_subscription_websocket_request_for_channel(
                         &codex_responses_url(),
                         &token,
                         &credential,
                         client_headers,
-                        crate::openai_transport::TransportOptions::for_channel(channel),
+                        channel,
                     )?;
                     connect_codex_responses_websocket_request(request).await
                 }
@@ -6140,29 +6140,27 @@ fn openai_subscription_websocket_request(
     credential: &serde_json::Value,
     client_headers: &warp::http::HeaderMap,
 ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
-    openai_subscription_websocket_request_with_options(responses_url, token, credential, client_headers, Default::default())
+    let config = crate::default_supplier_config();
+    openai_subscription_websocket_request_for_channel(
+        responses_url, token, credential, client_headers,
+        &channel_from_supplier(config.channel_id.clone(), &config),
+    )
 }
 
-fn openai_subscription_websocket_request_with_options(
+fn openai_subscription_websocket_request_for_channel(
     responses_url: &str,
     token: &str,
     credential: &serde_json::Value,
     client_headers: &warp::http::HeaderMap,
-    options: crate::openai_transport::TransportOptions,
+    channel: &ChannelConfig,
 ) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
     let url = responses_websocket_url(responses_url)?;
     let mut request = url.as_str().into_client_request()?;
-    let identity = options.profile.identity();
-    let context_headers =
-        codex_subscription_model_request_context_headers(Some(client_headers), &identity);
-    crate::codex_identity::apply_response_exclusions(request.headers_mut(), Some(client_headers));
-    for (name, value) in context_headers {
-        if let Some(name) = name {
-            request.headers_mut().insert(name, value);
-        }
-    }
+    request.headers_mut().extend(crate::codex_identity::subscription_responses_headers(
+        channel, responses_url, Some(client_headers),
+    )?);
     request.headers_mut().insert(
         reqwest::header::AUTHORIZATION,
         reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))?,
@@ -6190,6 +6188,7 @@ fn openai_subscription_websocket_request_with_options(
         crate::subscription_transport_policy::HeaderOperation::ResponsesWebsocket,
         request.headers_mut(),
     );
+    let options = crate::openai_transport::TransportOptions::for_channel(channel);
     crate::openai_transport::attach_websocket_cookies(&mut request, credential, options);
     Ok(request)
 }
@@ -7477,6 +7476,7 @@ mod responses_websocket_tests {
     #[test]
     fn openai_subscription_websocket_request_uses_adapter_identity_and_native_context() {
         let mut headers = warp::http::HeaderMap::new();
+        headers.insert("x-codex-installation-id", "caller-device".parse().unwrap());
         headers.insert("originator", "codex_vscode".parse().unwrap());
         headers.insert("user-agent", "codex_vscode/1.2.3".parse().unwrap());
         headers.insert("session-id", "session-1".parse().unwrap());
@@ -7493,6 +7493,7 @@ mod responses_websocket_tests {
         .expect("subscription WebSocket request");
 
         assert_eq!(request.uri().scheme_str(), Some("ws"));
+        assert!(!request.headers().contains_key("x-codex-installation-id"));
         assert_eq!(request.headers()["authorization"], "Bearer subscription-token");
         assert_eq!(request.headers()["chatgpt-account-id"], "account-1");
         let identity = active_codex_identity();

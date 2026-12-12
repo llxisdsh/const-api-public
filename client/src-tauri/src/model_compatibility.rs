@@ -1867,6 +1867,7 @@ mod tests {
             model_compatibility_candidates(&config, "claude-opus-5-5"),
             vec![
                 "claude-fable-5-2",
+                "gpt-6.3-astra",
                 "gpt-6.2-astra",
                 "gpt-6-astra",
                 "gemini-4-carbon"

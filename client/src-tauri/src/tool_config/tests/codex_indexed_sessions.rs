@@ -123,6 +123,147 @@ fn codex_indexed_apply_remove_preserves_every_history_byte_and_offset() {
 }
 
 #[test]
+fn codex_indexed_reapply_repairs_only_the_released_desktop_local_catalog() {
+    with_temp_home(|home| {
+        let (path, history, raw) = indexed_codex_fixture(home, "\"ordinal\":0,");
+        let history_before = fs::read(&history).unwrap();
+        let root = home.join(".codex/sqlite");
+        let old = root.join("codex-dev.db");
+        let released = root.join("codex.db");
+        let pending = root.join("pending.db");
+        fs::copy(&old, &pending).unwrap();
+        // The old release synchronized state and codex-dev.db before the
+        // desktop moved to codex.db. Reapplying an unchanged config must repair it.
+        apply_codex_config(TOOL_CONFIG_OPENAI_BASE_URL, "sk-test").unwrap();
+        fs::rename(pending, &released).unwrap();
+        let old_before = fs::read(&old).unwrap();
+        let desktop = Connection::open(&released).unwrap();
+        desktop.execute_batch(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT);
+             INSERT INTO threads VALUES ('other', 'untouched');
+             CREATE TABLE local_thread_catalog_metadata (id INTEGER PRIMARY KEY, catalog_revision INTEGER);
+             INSERT INTO local_thread_catalog_metadata VALUES (1, 40);",
+        ).unwrap();
+        let assert_catalog = |expected: &str, revision: i64| {
+            let rows = desktop
+                .prepare("SELECT model_provider FROM local_thread_catalog ORDER BY host_id")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(rows, [expected, "remote-provider"]);
+            let actual: i64 = desktop
+                .query_row(
+                    "SELECT catalog_revision FROM local_thread_catalog_metadata",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(actual, revision);
+            let other: String = desktop
+                .query_row("SELECT model_provider FROM threads", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(other, "untouched");
+        };
+        for expected_rows in ["1", "0"] {
+            let result = apply_codex_config(TOOL_CONFIG_OPENAI_BASE_URL, "sk-test").unwrap();
+            assert_eq!(
+                result.details["session_migrated_sqlite_rows"],
+                expected_rows
+            );
+            assert_catalog(CODEX_CONST_API_PROVIDER_ID, 41);
+        }
+        let removed = remove_codex_config_with_progress_and_mode(
+            TOOL_CONFIG_OPENAI_BASE_URL,
+            "sk-test",
+            ToolConfigRemoveMode::NativeRoute,
+            &mut |_, _, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(removed.details["session_migrated_sqlite_rows"], "2");
+        assert_catalog("openai", 42);
+        assert_eq!(fs::read(old).unwrap(), old_before);
+        assert_eq!(fs::read(path).unwrap(), raw);
+        assert_eq!(fs::read(history).unwrap(), history_before);
+    });
+}
+
+#[test]
+fn codex_indexed_sync_checks_a_concurrent_provider_refresh() {
+    with_temp_home(|home| {
+        indexed_codex_fixture(home, "\"ordinal\":0,");
+        let plan =
+            plan_codex_state_db_provider_updates(CODEX_CONST_API_PROVIDER_ID, &HashMap::new())
+                .unwrap();
+        let db = Connection::open(home.join(".codex/sqlite/codex-dev.db")).unwrap();
+        db.execute(
+            "UPDATE local_thread_catalog SET model_provider='other' WHERE host_id='local'",
+            [],
+        )
+        .unwrap();
+        let err = apply_codex_state_db_provider_updates(&plan.updates).unwrap_err();
+        assert!(err.to_string().contains("CODEX_SESSION_INDEX_CHANGED"));
+        let changed = db.execute(
+            "UPDATE local_thread_catalog SET model_provider=?1 WHERE host_id='local' AND model_provider='other'",
+            [CODEX_CONST_API_PROVIDER_ID],
+        ).unwrap();
+        assert_eq!(changed, 1, "the concurrent change must survive");
+        apply_codex_state_db_provider_updates(&plan.updates).unwrap();
+        assert_eq!(
+            apply_codex_state_db_provider_updates(&plan.updates).unwrap(),
+            0
+        );
+    });
+}
+
+#[test]
+fn codex_indexed_scan_counts_compressed_and_reverted_threads_once() {
+    with_temp_home(|home| {
+        let (path, history, raw) = indexed_codex_fixture(home, "\"ordinal\":0,");
+        let history_before = fs::read(&history).unwrap();
+        let root = home.join(".codex");
+        let archived = root.join("archived_sessions/indexed_segment.jsonl");
+        fs::create_dir_all(archived.parent().unwrap()).unwrap();
+        let compressed = archived.with_added_extension("zst");
+        let bytes = zstd::encode_all(raw.as_slice(), 1).unwrap();
+        fs::write(&compressed, &bytes).unwrap();
+        let state = Connection::open(root.join("state_5.sqlite")).unwrap();
+        state
+            .execute_batch("ALTER TABLE threads ADD COLUMN rollout_path TEXT")
+            .unwrap();
+        state
+            .execute(
+                "UPDATE threads SET rollout_path=?1",
+                [archived.to_string_lossy()],
+            )
+            .unwrap();
+        drop(state);
+        // The old segment and the current compressed segment share a thread.
+        let scan = scan_codex_sessions().unwrap();
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(Path::new(&scan.files[0].path), compressed);
+        fs::remove_file(path).unwrap();
+        let scan = scan_codex_sessions().unwrap();
+        assert_eq!(scan.files.len(), 1);
+        assert_eq!(Path::new(&scan.files[0].path), compressed);
+        assert_eq!(scan.provider_counts["openai"], 1);
+        let result = apply_codex_config(TOOL_CONFIG_OPENAI_BASE_URL, "sk-test").unwrap();
+        assert_eq!(result.details["session_migrated_files"], "0");
+        assert_eq!(
+            scan_codex_sessions().unwrap().provider_counts[CODEX_CONST_API_PROVIDER_ID],
+            1
+        );
+        remove_codex_config(TOOL_CONFIG_OPENAI_BASE_URL, "sk-test").unwrap();
+        assert_eq!(scan_codex_sessions().unwrap().provider_counts["openai"], 1);
+        assert_eq!(fs::read(&compressed).unwrap(), bytes);
+        assert_eq!(fs::read(history).unwrap(), history_before);
+        fs::remove_file(compressed).unwrap();
+        assert!(scan_codex_sessions().unwrap().files.is_empty());
+    });
+}
+
+#[test]
 fn codex_indexed_removal_uses_catalog_provider_not_historical_provider() {
     with_temp_home(|home| {
         let (path, history_path, raw) = indexed_codex_fixture(home, "\"ordinal\":0,");

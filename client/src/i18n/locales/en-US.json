@@ -2189,6 +2189,12 @@
     "octop": {
       "description": "Tencent Cloud’s Octop is an open-source, self-hosted assistant that lets multiple users and agents collaborate across web, terminal, chat platforms, connectors, and MCP tools; it is for teams that want their own AI hub instead of another single-vendor SaaS."
     },
+    "antigravity-cli": {
+      "description": "Launch Google’s agy CLI from CONST to select a gateway model. In AGY Lab for desktop, add the OpenAI URL and local API key from the connection guide."
+    },
+    "t3-code": {
+      "description": "Select a CONST model in T3 Code using its Claude Code provider. Requires Claude Code on the machine running T3."
+    },
     "toonflow": {
       "description": "Toonflow is an open-source AI short-drama and video workspace that connects canvas scripts, storyboards, asset management, and image or video generation; it is aimed at keeping a short-film, motion-comic, or video pipeline in one place."
     },
@@ -2563,6 +2569,7 @@
       "launchProgram": "Launching program"
     },
     "committedNotStarted": "{{tool}} was configured, but the program did not start. Launch it manually when ready.",
+    "configurationSaved": "{{tool}} settings were saved.",
     "statusCheckTimeout": "{{tool}} status check timed out.",
     "statusRefreshFailed": "{{tool}} was updated, but its status could not be refreshed: {{error}}",
     "statusCheckFailed": "Could not check {{tool}} configuration: {{error}}",
@@ -3117,6 +3124,10 @@
       "tool_config_process_close_failed": "The program could not be closed safely.",
       "tool_config_process_close_timeout": "The program did not close before the timeout.",
       "tool_config_process_still_running": "The program or a background process is still running. It may be shutting down or have been restarted by another program. No configuration has been written.",
+      "tool_config_codex_turn_active": "Codex is still working. Wait for the reply to finish or stop it before trying again.",
+      "tool_config_codex_turn_check_failed": "Could not check whether Codex is still working. Wait for it to finish, then quit Codex and try again.",
+      "codex_session_index_changed": "Codex refreshed the index during sync. Quit Codex and try again.",
+      "codex_session_index_unavailable": "CONST couldn't match all local sessions to the Codex index. Open or update Codex, wait for the session list to load, then quit and try again.",
       "tool_config_process_force_kill_failed": "The program could not be force-closed safely.",
       "tool_config_process_identity_unavailable": "The program identity could not be verified safely.",
       "tool_config_process_probe_failed": "The running program could not be checked.",

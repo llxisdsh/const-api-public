@@ -1218,7 +1218,11 @@ where
     let force_continue = capability
         .as_ref()
         .is_some_and(|value| value.mode == ToolConfigConfirmationMode::ForceContinue);
-    let process_snapshot = if force_continue {
+    // agy reads a per-launch overlay; other agy processes can be active ACP
+    // suppliers. T3 watches its settings and uses the instance on new threads.
+    let process_snapshot = if matches!(tool, "antigravity-cli" | "t3-code") {
+        ToolProcessSnapshot::default()
+    } else if force_continue {
         capability
             .as_ref()
             .map(|capability| capability.process_snapshot.clone())
@@ -1246,6 +1250,14 @@ where
             }
         }
     };
+
+    // A turn can start while the confirmation dialog is open. Check again
+    // before closing, including a manual continuation after a failed close.
+    if tool == "codex" && (process_snapshot.running() || force_continue)
+        && codex_has_active_desktop_turn().context("TOOL_CONFIG_CODEX_TURN_CHECK_FAILED")?
+    {
+        return Err(anyhow!("TOOL_CONFIG_CODEX_TURN_ACTIVE"));
+    }
 
     if !force_continue {
         ensure_tool_config_operation_active(operation, "confirmation check")?;

@@ -647,6 +647,7 @@ textarea:focus-visible,
   filter: brightness(0.78) saturate(0.88);
 }
 
+:root[data-theme="dark"] .brand-badge-t3-code img,
 :root[data-theme="dark"] .brand-badge-toonflow img {
   filter: invert(1) brightness(0.84);
   opacity: 0.94;

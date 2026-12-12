@@ -11,6 +11,8 @@ pub(crate) async fn response_from_target_as_inbound(
     let mut headers = resp.headers().clone();
     let content_type = response_content_type(&resp);
     if status.is_success() && stream_requested && content_type.contains("event-stream") {
+        // Rendering a different protocol changes the byte length of the stream.
+        headers.remove(reqwest::header::CONTENT_LENGTH);
         headers.insert(
             reqwest::header::CONTENT_TYPE,
             reqwest::header::HeaderValue::from_static("text/event-stream"),

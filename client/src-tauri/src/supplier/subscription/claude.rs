@@ -143,6 +143,7 @@ pub(crate) fn openai_subscription_response_request(
     request_headers: Option<&reqwest::header::HeaderMap>,
 ) -> Result<reqwest::RequestBuilder> {
     let encoded = encode_openai_subscription_request_body(&body)?;
+    let config = crate::default_supplier_config();
     openai_subscription_response_request_with_encoded_body(
         client,
         url,
@@ -151,7 +152,7 @@ pub(crate) fn openai_subscription_response_request(
         &body,
         encoded,
         request_headers,
-        crate::openai_transport::TransportOptions::default(),
+        &channel_from_supplier(config.channel_id.clone(), &config),
     )
 }
 
@@ -163,12 +164,13 @@ fn openai_subscription_response_request_with_encoded_body(
     identity_body: &str,
     body: bytes::Bytes,
     request_headers: Option<&reqwest::header::HeaderMap>,
-    options: crate::openai_transport::TransportOptions,
+    channel: &ChannelConfig,
 ) -> Result<reqwest::RequestBuilder> {
+    let options = crate::openai_transport::TransportOptions::for_channel(channel);
     let client = crate::openai_transport::http_client_with_options(client, url, credential, options)?;
-    let identity = options.profile.identity();
     let mut response_headers =
-        codex_response_identity_headers(identity_body, request_headers, &identity);
+        crate::codex_identity::subscription_responses_headers(channel, url, request_headers)?;
+    complete_codex_response_headers(&mut response_headers, identity_body);
     crate::subscription_transport_policy::apply_to_headers(
         crate::source_driver::SourceDriverId::OpenAiSubscription,
         crate::subscription_transport_policy::HeaderOperation::ResponsesHttp,
@@ -239,18 +241,9 @@ pub(crate) fn grok_subscription_response_request(
     Ok(request.body(body))
 }
 
-fn codex_response_identity_headers(
-    body: &str,
-    request_headers: Option<&reqwest::header::HeaderMap>,
-    identity: &CodexClientIdentity,
-) -> reqwest::header::HeaderMap {
-    // Like current Codex, HTTP /responses sends no Responses beta header.
-    let mut headers = codex_subscription_model_request_context_headers(request_headers, identity);
-    if let Some(inbound) = request_headers {
-        crate::codex_identity::apply_response_exclusions(&mut headers, Some(inbound));
-    }
+fn complete_codex_response_headers(headers: &mut reqwest::header::HeaderMap, body: &str) {
     let Ok(body) = serde_json::from_str::<serde_json::Value>(body) else {
-        return headers;
+        return;
     };
     if body_uses_codex_responses_lite(&body) {
         headers
@@ -268,9 +261,9 @@ fn codex_response_identity_headers(
     let session_id = metadata_string("session_id");
     let thread_id = metadata_string("thread_id");
 
-    insert_codex_response_header_if_absent(&mut headers, "session-id", session_id);
-    insert_codex_response_header_if_absent(&mut headers, "thread-id", thread_id);
-    insert_codex_response_header_if_absent(&mut headers, "x-client-request-id", thread_id);
+    insert_codex_response_header_if_absent(headers, "session-id", session_id);
+    insert_codex_response_header_if_absent(headers, "thread-id", thread_id);
+    insert_codex_response_header_if_absent(headers, "x-client-request-id", thread_id);
     for name in [
         "x-codex-window-id",
         "x-codex-turn-metadata",
@@ -283,18 +276,17 @@ fn codex_response_identity_headers(
         "x-openai-internal-codex-responses-lite",
         "x-responsesapi-include-timing-metrics",
     ] {
-        insert_codex_response_header_if_absent(&mut headers, name, metadata_string(name));
+        insert_codex_response_header_if_absent(headers, name, metadata_string(name));
     }
     // The caller's hint names its original model. Rebuild it from the final
     // body after model substitution; the transport policy is applied later and
     // may intentionally override this derived value.
     crate::codex_identity::set_codex_routing_hint(
-        &mut headers,
+        headers,
         body.get("model").and_then(serde_json::Value::as_str),
         body.get("service_tier")
             .and_then(serde_json::Value::as_str),
     );
-    headers
 }
 
 fn insert_codex_response_header_if_absent(
@@ -341,7 +333,7 @@ pub(crate) async fn send_openai_subscription_response_request(
             body,
             encoded_body.clone(),
             request_headers,
-            crate::openai_transport::TransportOptions::for_channel(channel),
+            channel,
         )?
     } else {
         return Err(anyhow!("OpenAI subscription request body was not encoded"));
@@ -371,7 +363,7 @@ pub(crate) async fn send_openai_subscription_response_request(
             body,
             encoded_body,
             request_headers,
-            crate::openai_transport::TransportOptions::for_channel(channel),
+            channel,
         )?
     } else {
         return Err(anyhow!("OpenAI subscription request body was not encoded"));

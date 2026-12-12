@@ -182,8 +182,11 @@ describe("tool config operation IPC", () => {
     expect(sharedUseSource).toMatch(
       /action === "configure_and_launch"[\s\S]*?startToolProgram\(tool, title, true\)/,
     );
-    expect(tauriMainSource).toMatch(
-      /use_configured_environment[\s\S]*?matches!\([\s\S]*?tool\.as_str\(\)[\s\S]*?"claude" \| "claude-science" \| "gemini" \| "copilot" \| "goose"/,
+    const launchTools = tauriMainSource.match(
+      /use_configured_environment\s*&&\s*matches!\(\s*tool\.as_str\(\),([^)]+)\)/,
+    )?.[1] ?? "";
+    expect(launchTools.trim().replace(/\s+/g, " ")).toBe(
+      '"claude" | "claude-science" | "gemini" | "copilot" | "goose" | "muse-code" | "antigravity-cli"',
     );
   });
 

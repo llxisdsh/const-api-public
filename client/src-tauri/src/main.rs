@@ -289,8 +289,8 @@ const ANTIGRAVITY_DAILY_API_BASE_URL: &str = "https://daily-cloudcode-pa.googlea
 const ANTIGRAVITY_REDIRECT_URI: &str = "http://localhost:51121/oauth-callback";
 const ANTIGRAVITY_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
 // Current Antigravity Hub version used when an updater override is absent;
-// checked against the official updater manifest on 2026-12-08.
-const ANTIGRAVITY_DEFAULT_USER_AGENT_VERSION: &str = "2.38.0";
+// checked against the official updater manifest on 2026-12-12.
+const ANTIGRAVITY_DEFAULT_USER_AGENT_VERSION: &str = "2.40.0";
 const ANTIGRAVITY_GOOG_API_CLIENT: &str = "gl-node/22.21.1";
 const SKIP_LOCAL_SHORT_CIRCUIT_HEADER: &str = "x-const-api-skip-local";
 const USE_LOCAL_SHORT_CIRCUIT_HEADER: &str = "x-const-api-use-local";
@@ -3690,6 +3690,8 @@ async fn execute_tool_config_operation_inner(
             | "qoder-cn"
             | "octop"
             | "toonflow"
+            | "antigravity-cli"
+            | "t3-code"
     ) {
         let tool_label = match tool {
             "copilot" => "GitHub Copilot CLI",
@@ -3717,6 +3719,8 @@ async fn execute_tool_config_operation_inner(
             "qoder-cn" => "Qoder CN",
             "octop" => "Octop",
             "toonflow" => "Toonflow",
+            "antigravity-cli" => "Antigravity CLI",
+            "t3-code" => "T3 Code",
             _ => tool,
         };
         let models =
@@ -3756,6 +3760,8 @@ async fn execute_tool_config_operation_inner(
                     launch_goose_program_for_atomic_operation(&api_key, launch_context)
                 } else if tool == "muse-code" {
                     launch_muse_code_program_for_atomic_operation(&api_key, launch_context)
+                } else if tool == "antigravity-cli" {
+                    launch_agy_tool(&urls.gemini, &api_key, Some(launch_context))
                 } else {
                     launch_tool_program_for_atomic_operation(tool, launch_context)
                 }
@@ -3922,7 +3928,13 @@ async fn start_tool_program(
     let credentials = if use_configured_environment
         && matches!(
             tool.as_str(),
-            "claude" | "claude-science" | "gemini" | "copilot" | "goose" | "muse-code"
+            "claude"
+                | "claude-science"
+                | "gemini"
+                | "copilot"
+                | "goose"
+                | "muse-code"
+                | "antigravity-cli"
         ) {
         let cfg = load_config_from_path(&state.config_path).map_err(|err| err.to_string())?;
         Some((tool_config_urls(&cfg)?, require_config_api_key(&cfg)?))
@@ -3941,6 +3953,9 @@ async fn start_tool_program(
             }
             ("goose", Some((_urls, api_key))) => launch_goose_program(&api_key),
             ("muse-code", Some((_urls, api_key))) => launch_muse_code_program(&api_key),
+            ("antigravity-cli", Some((urls, api_key))) => {
+                launch_agy_tool(&urls.gemini, &api_key, None)
+            }
             _ => tool_config::launch_tool_program(&tool),
         };
         launched

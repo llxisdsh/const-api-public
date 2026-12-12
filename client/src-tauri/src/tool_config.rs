@@ -117,6 +117,8 @@ include!("tool_config/production/anythingllm.rs");
 include!("tool_config/production/grok_build.rs");
 include!("tool_config/production/minimax_code.rs");
 include!("tool_config/production/muse_code.rs");
+include!("tool_config/production/antigravity_tool.rs");
+include!("tool_config/production/t3_code.rs");
 #[path = "tool_config/trae.rs"]
 mod trae;
 pub(crate) use trae::{check_trae_config, prepare_trae_config};

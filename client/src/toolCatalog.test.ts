@@ -10,6 +10,7 @@ describe("tool catalog", () => {
   test("keeps every supported tool on an official HTTPS install source", () => {
     const officialHosts = new Set([
       "anythingllm.com",
+      "antigravity.google",
       "chatgpt.com",
       "claude.com",
       "docs.github.com",
@@ -35,7 +36,7 @@ describe("tool catalog", () => {
       "qoder.com",
       "docs.qoder.com",
     ]);
-    expect(Object.keys(TOOL_CATALOG)).toHaveLength(40);
+    expect(Object.keys(TOOL_CATALOG)).toHaveLength(42);
     for (const entry of Object.values(TOOL_CATALOG)) {
       expect(entry.title).toBeTruthy();
       expect(entry.description.length).toBeGreaterThan(8);
@@ -184,7 +185,7 @@ describe("tool catalog", () => {
     expect(DEFAULT_VISIBLE_TOOL_IDS).not.toContain("cline");
     expect(DEFAULT_VISIBLE_TOOL_IDS).not.toContain("raven");
     expect(DEFAULT_VISIBLE_TOOL_IDS).not.toContain("pi");
-    expect(TOOL_CATALOG_ORDER.slice(-5)).toEqual(["codebuddy", "qoder", "qoder-cn", "octop", "toonflow"]);
+    expect(TOOL_CATALOG_ORDER.slice(-7)).toEqual(["codebuddy", "qoder", "qoder-cn", "octop", "toonflow", "antigravity-cli", "t3-code"]);
     expect(DEFAULT_VISIBLE_TOOL_IDS.every((tool) => TOOL_CATALOG_ORDER.includes(tool))).toBe(true);
   });
 

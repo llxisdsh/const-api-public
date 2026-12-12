@@ -75,7 +75,7 @@ export type LanShareSelfStatus = LanShareUsageSnapshot & {
   output_weight: number;
 };
 
-export type CustomBrandIcon = "abacus" | "antigravity" | "codebuddy" | "commandcode" | "groq" | "kilo" | "kiro" | "anythingllm" | "azure" | "bedrock" | "claude" | "claude-science" | "cline" | "codex" | "copilot" | "deepseek-harness" | "gemini" | "goose" | "grok" | "grok-build" | "hermes" | "kimi" | "mimocode" | "minimax-code" | "mistral-vibe" | "omniroute" | "open-design" | "open-interpreter" | "openclaw" | "opencode" | "openscience" | "octop" | "pi" | "qoder" | "qwen" | "raven" | "reasonix" | "toonflow" | "trae" | "trae-work" | "vibe-trading" | "vscode" | "workbuddy" | "zcode";
+export type CustomBrandIcon = "abacus" | "antigravity" | "codebuddy" | "commandcode" | "groq" | "kilo" | "kiro" | "anythingllm" | "azure" | "bedrock" | "claude" | "claude-science" | "cline" | "codex" | "copilot" | "deepseek-harness" | "gemini" | "goose" | "grok" | "grok-build" | "hermes" | "kimi" | "mimocode" | "minimax-code" | "mistral-vibe" | "omniroute" | "open-design" | "open-interpreter" | "openclaw" | "opencode" | "openscience" | "octop" | "pi" | "qoder" | "qwen" | "raven" | "reasonix" | "t3-code" | "toonflow" | "trae" | "trae-work" | "vibe-trading" | "vscode" | "workbuddy" | "zcode";
 
 export type CopyField =
   | "base-url"

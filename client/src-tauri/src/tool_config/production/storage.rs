@@ -645,6 +645,8 @@ fn manifest_manages_tool(tool: &str) -> bool {
             | "grok-build"
             | "minimax-code"
             | "muse-code"
+            | "antigravity-cli"
+            | "t3-code"
             | "raven"
             | "pi"
             | "cline"

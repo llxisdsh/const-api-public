@@ -2227,6 +2227,10 @@ fn parse_unix_process_snapshot_row(line: &str) -> Result<ToolProcessIdentity> {
 
 fn is_ignored_tool_program_candidate(tool: &str, candidate: &ToolProgramCandidate) -> bool {
     let path = Path::new(&candidate.path);
+    #[cfg(target_os = "windows")]
+    if tool == "t3-code" && t3_desktop_shim_missing_target(path) {
+        return true;
+    }
     tool == "codex" && is_codex_plus_plus_path(path)
 }
 
@@ -2533,6 +2537,11 @@ fn is_codex_plus_plus_path(path: &Path) -> bool {
 }
 
 fn remember_running_tool_program_path(tool: &str) -> Result<()> {
+    // A simulated shutdown has no real executable path to remember.
+    #[cfg(test)]
+    if test_tool_runtime_snapshot(tool).is_some() {
+        return Ok(());
+    }
     let Some(path) = running_tool_launch_path(tool)? else {
         return Ok(());
     };
@@ -4348,6 +4357,11 @@ fn tool_specific_command_paths(tool: &str, command: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if tool == "muse-code" && command == "muse" {
         paths.extend(known_tool_program_paths(tool));
+    }
+    if tool == "antigravity-cli" && command == "agy" && !test_home_active()
+        && let Some(local) = std::env::var_os("LOCALAPPDATA")
+    {
+        paths.push(PathBuf::from(local).join("agy/bin/agy.exe"));
     }
     if tool == "openclaw" && command == "openclaw" {
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {

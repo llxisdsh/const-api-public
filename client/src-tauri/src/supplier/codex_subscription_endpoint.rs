@@ -1787,7 +1787,7 @@ mod native_codex_endpoint_tests {
         );
         println!(
             "version={} model={} lite={:?} output_tokens={}",
-            crate::codex_identity::BUNDLED_CODEX_CLIENT_VERSION,
+            crate::codex_identity::active_codex_identity().version,
             model,
             observed.use_responses_lite,
             completed["response"]["usage"]["output_tokens"]

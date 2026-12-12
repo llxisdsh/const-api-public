@@ -6026,6 +6026,28 @@
     }
 
     #[tokio::test]
+    async fn converted_gemini_sse_drops_upstream_byte_length() {
+        let raw = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"gateway reply\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let upstream = warp::http::Response::builder()
+            .header("content-type", "text/event-stream")
+            .header("content-length", raw.len())
+            .body(raw)
+            .unwrap();
+        let response = response_from_target_as_inbound(
+            reqwest::Response::from(upstream), "gemini_native", "openai_chat", "fixture",
+            true, Default::default(),
+        ).await.unwrap();
+        assert!(!response.headers().contains_key("content-length"));
+        let bytes = crate::test_body_bytes(response.into_body()).await.unwrap();
+        let sse = std::str::from_utf8(&bytes).unwrap();
+        assert!(sse.contains("gateway reply") && sse.contains("\"finishReason\":\"STOP\""));
+    }
+
+    #[tokio::test]
     async fn response_from_target_as_inbound_streams_native_sse_without_buffering() {
         let upstream_stream = warp::path!("v1" / "responses").map(|| {
             let stream = futures_util::stream::unfold(0, |state| async move {

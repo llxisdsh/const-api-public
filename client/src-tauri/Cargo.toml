@@ -1,6 +1,6 @@
 [package]
 name = "const-api-local"
-version = "0.1.71"
+version = "0.1.72"
 description = "CONST API local-only source build"
 license = "MIT"
 edition = "2024"
@@ -48,7 +48,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net",
 # Share Rustls with HTTPS/QUIC. Native TLS additionally links system OpenSSL on
 # Linux, whose libssl/libcrypto names collide with BoringSSL's static archives.
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
-# Match the fork pair in Codex rust-v0.174.0. Only Responses negotiates deflate.
+# Match the fork pair in Codex rust-v0.177.3. Only Responses negotiates deflate.
 codex-tokio-tungstenite = { package = "tokio-tungstenite", git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e", features = ["proxy", "rustls-tls-native-roots"] }
 codex-tungstenite = { package = "tungstenite", git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c", features = ["deflate", "proxy"] }
 futures-util = "0.3"

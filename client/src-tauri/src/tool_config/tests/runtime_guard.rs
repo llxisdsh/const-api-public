@@ -190,6 +190,44 @@
     }
 
     #[test]
+    fn scoped_consumer_config_never_closes_an_active_agent() {
+        with_temp_home(|_| {
+            for tool in ["antigravity-cli", "t3-code"] {
+                set_test_tool_runtime(tool, true);
+                let outcome = test_atomic_operation(
+                    tool, ToolConfigAction::Apply, None, "scoped-consumer", None, false,
+                    || apply_additional_tool_config_with_model_info_for_protocol(
+                        tool, TOOL_CONFIG_ROOT_URL, "fixture-key", &workbuddy_test_models(),
+                        resolve_tool_protocol(tool, None)?,
+                    ),
+                    || unreachable!("configure without launch"),
+                ).unwrap();
+                assert!(matches!(outcome, ToolConfigWriteOutcome::Completed(_)));
+                let runtime = test_tool_runtime_snapshot(tool).unwrap();
+                assert!(runtime.running);
+                assert_eq!(runtime.close_calls, 0);
+            }
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn t3_discovery_ignores_only_desktop_shims_with_a_missing_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shim = tmp.path().join("t3.cmd");
+        let desktop = tmp.path().join("T3 Code.exe");
+        fs::write(&shim, format!(
+            "@echo off\nrem Written by T3 Code: runs the desktop app's bundled t3 CLI.\nif exist \"{}\" goto run\n",
+            desktop.display()
+        )).unwrap();
+        assert!(t3_desktop_shim_missing_target(&shim));
+        fs::write(&desktop, "").unwrap();
+        assert!(!t3_desktop_shim_missing_target(&shim));
+        fs::write(&shim, "@echo off\nnode t3.mjs %*\n").unwrap();
+        assert!(!t3_desktop_shim_missing_target(&shim));
+    }
+
+    #[test]
     fn running_tool_requires_an_unpredictable_server_confirmation_token() {
         with_temp_home(|home| {
             set_test_tool_runtime("gemini", true);

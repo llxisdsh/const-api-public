@@ -16,9 +16,8 @@ pub(crate) mod runtime;
 mod wire;
 
 const API: &str = "https://api2.cursor.sh";
-// Cursor Agent build, not the IDE's semver. Checked against the CLI installer.
-// Official Cursor CLI installer build, checked 2026-12-05.
-pub(crate) const CLIENT_VERSION: &str = "cli-2026.12.04-3564be9";
+// Cursor Agent build from the official CLI installer, checked 2026-12-12.
+pub(crate) const CLIENT_VERSION: &str = "cli-2026.12.10-bbb5732";
 
 pub(crate) fn channel_http_client(use_system_proxy: bool) -> Result<Client> {
     static CLIENT: OnceLock<crate::http_client::HttpClient> = OnceLock::new();

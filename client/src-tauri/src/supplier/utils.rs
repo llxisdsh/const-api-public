@@ -53,21 +53,26 @@ pub(crate) fn supplier_upstream_path(path: &str, upstream_model: &str) -> String
     if upstream_model.trim().is_empty() {
         return path.to_string();
     }
-    let Some(model) = gemini_model_from_path(path) else {
+    let Some(model) = gemini_model_segment(path) else {
         return path.to_string();
     };
+    if urlencoding::decode(model).is_ok_and(|id| id == upstream_model.trim()) {
+        return path.to_string();
+    }
+    // A replacement is a model ID, not an already escaped path. Keep a vendor
+    // prefix in the same segment so the next hop still sees a Gemini action.
     let start = path.find("/models/").expect("matched Gemini model path") + "/models/".len();
     format!(
         "{}{}{}",
         &path[..start],
-        upstream_model.trim(),
+        urlencoding::encode(upstream_model.trim()),
         &path[start + model.len()..]
     )
 }
 
 // A model may contain colons (:free, :extended). Only a terminal API action
 // separates it from the operation; query values are never part of the model.
-pub(crate) fn gemini_model_from_path(path: &str) -> Option<&str> {
+fn gemini_model_segment(path: &str) -> Option<&str> {
     let path = path.split_once('?').map_or(path, |(path, _)| path);
     let relative = path.strip_prefix("/gemini").unwrap_or(path);
     let rest = relative.strip_prefix("/v1/models/").or_else(|| relative.strip_prefix("/v1beta/models/"))?;
@@ -80,12 +85,18 @@ pub(crate) fn gemini_model_from_path(path: &str) -> Option<&str> {
     .then_some(model)
 }
 
+pub(crate) fn gemini_model_from_path(path: &str) -> Option<std::borrow::Cow<'_, str>> {
+    urlencoding::decode(gemini_model_segment(path)?).ok()
+}
+
 pub(crate) fn requested_model_from_body_or_path(body: &str, path: &str) -> Option<String> {
     top_level_json_string(body.as_bytes(), "model").or_else(|| {
         let path = path.split_once('?').map_or(path, |(path, _)| path);
-        gemini_model_from_path(path)
-            .or_else(|| path.strip_prefix("/v1/models/").filter(|model| !model.is_empty() && !model.contains('/')))
-            .map(str::to_string)
+        gemini_model_from_path(path).map(|id| id.into_owned()).or_else(|| {
+            path.strip_prefix("/v1/models/")
+                .filter(|model| !model.is_empty() && !model.contains('/'))
+                .map(str::to_owned)
+        })
     })
 }
 
@@ -1822,9 +1833,17 @@ mod top_level_json_tests {
                     let path = format!("{prefix}{model}:{action}?alt=sse&tag=a:b");
                     assert_eq!(requested_model_from_body_or_path("{}", &path), Some(model.into()));
                     let wire = format!("Vendor/{model}");
-                    assert_eq!(supplier_upstream_path(&path, &wire), format!("{prefix}{wire}:{action}?alt=sse&tag=a:b"));
+                    let rewritten = supplier_upstream_path(&path, &wire);
+                    assert!(rewritten.starts_with(&format!("{prefix}Vendor%2F")));
+                    assert!(rewritten.ends_with(&format!(":{action}?alt=sse&tag=a:b")));
+                    assert_eq!(requested_model_from_body_or_path("{}", &rewritten), Some(wire));
                 }
             }
+        }
+        for (segment, id) in [("vendor%2Fmodel%3Afree", "vendor/model:free"), ("a%252Fb", "a%2Fb")] {
+            let path = format!("/gemini/v1beta/models/{segment}:streamGenerateContent?alt=sse");
+            assert_eq!(requested_model_from_body_or_path("{}", &path).as_deref(), Some(id));
+            assert_eq!(supplier_upstream_path(&path, id), path);
         }
         assert_eq!(requested_model_from_body_or_path("{}", "/v1/models/model:free"), Some("model:free".into()));
         assert_eq!(supplier_upstream_path("/v1/chat/completions", "Vendor/model"), "/v1/chat/completions");

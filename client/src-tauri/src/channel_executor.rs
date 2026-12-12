@@ -1714,7 +1714,7 @@ fn request_is_websocket(headers: &HeaderMap) -> bool {
 }
 
 fn requested_model_from_path(path: &str) -> Option<String> {
-    crate::supplier::gemini_model_from_path(path).map(str::to_string)
+    crate::supplier::gemini_model_from_path(path).map(|id| id.into_owned())
 }
 
 #[cfg(test)]
