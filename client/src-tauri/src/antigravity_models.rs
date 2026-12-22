@@ -1284,18 +1284,48 @@ fn canonical_model_and_effort(model: &str) -> (String, Option<String>) {
     )
 }
 
+pub(crate) struct AcpModelRequest<'a> {
+    pub(crate) selector: &'a str,
+    pub(crate) id: &'a str,
+    pub(crate) effort: Option<String>,
+    pub(crate) disabled: bool,
+    pub(crate) omit_thoughts: bool,
+}
+
 pub(crate) fn requested_acp_model<'a>(
     model: &'a str,
     body: &str,
-) -> (&'a str, Option<String>, bool) {
+) -> serde_json::Result<AcpModelRequest<'a>> {
+    let value = serde_json::from_str(body)?;
     let (id, suffix) = split_model_suffix(model);
-    let body_effort = reasoning_preference_from_body(body);
+    let body_effort = reasoning_preference(&value);
     // An explicit model suffix selects a depth. An explicit disable in the
     // request still controls whether the adapter may emit thought summaries.
-    let hide_thoughts = suffix.as_deref() == Some("disabled")
+    let disabled = suffix.as_deref() == Some("disabled")
         || body_effort == Some(ReasoningRoutePreference::Disabled);
     let effort = suffix.or_else(|| body_effort.map(|level| level.as_str().to_owned()));
-    (id, effort, hide_thoughts)
+    // Visibility does not change the selected model, its depth or its usage.
+    let omit_thoughts = value
+        .pointer("/thinking/display")
+        .and_then(serde_json::Value::as_str)
+        == Some("omitted")
+        || value
+            .get("generationConfig")
+            .or_else(|| value.get("generation_config"))
+            .and_then(|g| g.get("thinkingConfig").or_else(|| g.get("thinking_config")))
+            .and_then(|t| {
+                t.get("includeThoughts")
+                    .or_else(|| t.get("include_thoughts"))
+            })
+            .and_then(serde_json::Value::as_bool)
+            == Some(false);
+    Ok(AcpModelRequest {
+        selector: model.trim(),
+        id,
+        effort,
+        disabled,
+        omit_thoughts,
+    })
 }
 
 fn split_model_suffix(model: &str) -> (&str, Option<String>) {
@@ -1314,8 +1344,10 @@ fn split_model_suffix(model: &str) -> (&str, Option<String>) {
 }
 
 fn reasoning_preference_from_body(body: &str) -> Option<ReasoningRoutePreference> {
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    reasoning_preference(&serde_json::from_str(body).ok()?)
+}
 
+fn reasoning_preference(value: &serde_json::Value) -> Option<ReasoningRoutePreference> {
     let explicitly_disabled = value
         .pointer("/reasoning/enabled")
         .and_then(serde_json::Value::as_bool)

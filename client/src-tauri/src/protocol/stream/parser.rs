@@ -382,11 +382,14 @@ impl StreamParser {
                 text: text.to_string(),
             });
         }
-        if let Some(text) = delta
-            .get("reasoning_content")
-            .or_else(|| delta.get("reasoning"))
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
+        if let Some(text) = ["reasoning_content", "reasoning", "reasoning_text"]
+            .into_iter()
+            .find_map(|field| {
+                delta
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+            })
         {
             let index = self.ensure_part("chat:reasoning", reasoning_header(), events);
             events.push(CanonicalStreamEvent::ReasoningDelta {
@@ -1187,8 +1190,12 @@ impl StreamParser {
                 .or_else(|| part.get("thought_signature"))
                 .cloned();
             if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                let text = part.get("text").and_then(Value::as_str).unwrap_or("");
+                if text.is_empty() && signature.is_none() {
+                    continue;
+                }
                 let index = self.ensure_part("gemini:reasoning", reasoning_header(), events);
-                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                if !text.is_empty() {
                     events.push(CanonicalStreamEvent::ReasoningDelta {
                         index,
                         text: text.to_string(),
@@ -1332,6 +1339,7 @@ fn unknown_semantic_payload_notice(
                             | "content"
                             | "reasoning_content"
                             | "reasoning"
+                            | "reasoning_text"
                             | "refusal"
                             | "tool_calls"
                     ) && delta

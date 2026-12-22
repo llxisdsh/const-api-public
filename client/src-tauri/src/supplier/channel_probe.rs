@@ -415,9 +415,16 @@ pub(crate) async fn test_subscription_channel_upstream(
     let prompt = normalized_health_prompt(prompt);
     let supplier = supplier_from_channel_unfiltered(channel);
     let (path, body) = subscription_probe_request(platform, &model, &prompt)?;
-    let (payload, upstream_http_version) = crate::upstream_transport::observe_http_version(
-        forward_subscription_supplier_request(&client, &supplier, &path, &body, false, None),
-    )
+    let allow_manual_auth_probe = !(channel.subscription.antigravity_agy
+        && channel.source_driver() == crate::source_driver::SourceDriverId::GeminiSubscription);
+    let forward = forward_subscription_supplier_request(&client, &supplier, &path, &body, false, None);
+    let (payload, upstream_http_version) = crate::upstream_transport::observe_http_version(async {
+        if allow_manual_auth_probe {
+            with_manual_auth_recovery_probe(forward).await
+        } else {
+            forward.await
+        }
+    })
     .await;
     let wire = crate::surface_wire::SurfaceEnvelope::from_payload(&payload)
         .context("subscription probe returned an invalid surface response")?;

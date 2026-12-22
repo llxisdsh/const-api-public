@@ -58,6 +58,30 @@ const fn desktop_and_command_manifest(
     }
 }
 
+const fn terminal_agent(
+    id: &'static str,
+    display_name: &'static str,
+    commands: &'static [&'static str],
+    protocols: &'static [ToolProtocol],
+    external_environment_names: &'static [&'static str],
+) -> ToolProfile {
+    ToolProfile {
+        id,
+        display_name,
+        protocols,
+        default_protocol: protocols[0],
+        model_sync_policy: ToolModelSyncPolicy::Catalog,
+        runtime: runtime_command_manifest(commands),
+        command_launch: ToolCommandLaunch::Terminal,
+        launch_args: &[],
+        desktop_preferred: false,
+        identity_aliases: &[],
+        external_environment_names,
+        macos_app_names: &[],
+        windows_program_paths: &[],
+    }
+}
+
 // Stable tool traits live here so protocol selection, model synchronization,
 // discovery, process ownership and launch all agree. Tool-specific config
 // readers/writers and dynamic package discovery remain in their own modules.
@@ -158,7 +182,7 @@ const TOOL_PROFILES: &[ToolProfile] = &[
         display_name: "Codex",
         protocols: &[ToolProtocol::OpenAiResponses],
         default_protocol: ToolProtocol::OpenAiResponses,
-        model_sync_policy: ToolModelSyncPolicy::None,
+        model_sync_policy: ToolModelSyncPolicy::Catalog,
         runtime: ToolRuntimeKillManifest {
             commands: &["codex"],
             windows_process_names: &["ChatGPT.exe", "chatgpt.exe", "Codex.exe", "codex.exe"],
@@ -394,7 +418,7 @@ const TOOL_PROFILES: &[ToolProfile] = &[
         default_protocol: ToolProtocol::OpenAiResponses,
         model_sync_policy: ToolModelSyncPolicy::Catalog,
         runtime: desktop_and_command_manifest(
-            &["opencode"],
+            &["opencode", "opencode2"],
             &["OpenCode.exe", "OpenCode Beta.exe", "opencode.exe"],
             &["OpenCode", "OpenCode Beta", "opencode"],
             &["opencode"],
@@ -967,6 +991,46 @@ const TOOL_PROFILES: &[ToolProfile] = &[
         macos_app_names: &["ZCode.app"],
         windows_program_paths: &[("ZCode", "ZCode.exe")],
     },
+    terminal_agent(
+        "omp", "Oh My Pi", &["omp"],
+        &[ToolProtocol::OpenAiResponses, ToolProtocol::AnthropicMessages, ToolProtocol::GeminiNative, ToolProtocol::OpenAiChat],
+        &[],
+    ),
+    terminal_agent(
+        "crush", "Crush", &["crush"],
+        &[ToolProtocol::OpenAiChat, ToolProtocol::OpenAiResponses, ToolProtocol::AnthropicMessages],
+        &[],
+    ),
+    terminal_agent(
+        "kilo", "Kilo Code", &["kilo", "kilocode"],
+        &[ToolProtocol::OpenAiResponses, ToolProtocol::AnthropicMessages, ToolProtocol::GeminiNative, ToolProtocol::OpenAiChat],
+        &["KILO_CONFIG_CONTENT"],
+    ),
+    terminal_agent(
+        "droid", "Factory Droid", &["droid"],
+        &[ToolProtocol::OpenAiChat, ToolProtocol::OpenAiResponses, ToolProtocol::AnthropicMessages],
+        &[],
+    ),
+    terminal_agent(
+        "openclaude", "OpenClaude", &["openclaude"],
+        &[ToolProtocol::OpenAiChat, ToolProtocol::OpenAiResponses],
+        &["OPENCLAUDE_USE_OPENAI", "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_API_KEYS", "OPENAI_MODEL", "OPENAI_API_FORMAT"],
+    ),
+    terminal_agent(
+        "continue", "Continue", &["cn"],
+        &[ToolProtocol::OpenAiChat],
+        &[],
+    ),
+    terminal_agent(
+        "prime-agent", "Prime Agent", &["prime-agent"],
+        &[ToolProtocol::OpenAiResponses, ToolProtocol::AnthropicMessages, ToolProtocol::GeminiNative, ToolProtocol::OpenAiChat],
+        &[],
+    ),
+    terminal_agent(
+        "jcode", "jcode", &["jcode"],
+        &[ToolProtocol::OpenAiChat],
+        &["JCODE_PROVIDER_CONST_API_API_KEY"],
+    ),
 ];
 
 fn tool_profile(tool: &str) -> Option<&'static ToolProfile> {
@@ -987,7 +1051,7 @@ pub(crate) fn tool_model_sync_policy(tool: &str) -> ToolModelSyncPolicy {
         .unwrap_or(ToolModelSyncPolicy::None)
 }
 
-fn tool_runtime_display_name(tool: &str) -> &str {
+pub(crate) fn tool_runtime_display_name(tool: &str) -> &str {
     tool_profile(tool)
         .map(|profile| profile.display_name)
         .unwrap_or(tool)

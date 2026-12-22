@@ -10,7 +10,7 @@ function configFixture(overrides: Partial<ClientConfig> = {}): ClientConfig {
     proxy_auto_start: true,
     supplier_auto_start: false,
     api_key: "saved-key",
-    allow_model_equivalence: false,
+    allow_model_substitution: false,
     prefer_local_supply: true,
     allow_unverified_platform_routes: false,
     channels: [{ id: "saved-channel" }],
@@ -33,7 +33,8 @@ describe("configuration page scopes", () => {
       channels: [{ id: "fresh-channel" }] as ClientConfig["channels"],
     });
     const draft = configFixture({
-      allow_model_equivalence: true,
+      allow_model_substitution: true,
+      max_input_price_usd_per_1m: 2.5,
       allow_unverified_platform_routes: true,
       api_key: "draft-key",
       channels: [{ id: "stale-channel" }] as ClientConfig["channels"],
@@ -41,7 +42,8 @@ describe("configuration page scopes", () => {
 
     const merged = overlayAccessConfig(authoritative, draft, configFixture());
 
-    expect(merged.allow_model_equivalence).toBe(true);
+    expect(merged.allow_model_substitution).toBe(true);
+    expect(merged.max_input_price_usd_per_1m).toBe(2.5);
     // The retired setting cannot be changed by an access-page draft.
     expect(merged.allow_unverified_platform_routes).toBe(authoritative.allow_unverified_platform_routes);
     expect(merged.api_key).toBe("draft-key");
@@ -50,18 +52,18 @@ describe("configuration page scopes", () => {
 
   it("preserves a supplier draft without restoring stale access settings", () => {
     const authoritative = configFixture({
-      allow_model_equivalence: true,
+      allow_model_substitution: true,
       api_key: "fresh-key",
     });
     const draft = configFixture({
-      allow_model_equivalence: false,
+      allow_model_substitution: false,
       api_key: "stale-key",
       channels: [{ id: "draft-channel" }] as ClientConfig["channels"],
     });
 
     const merged = overlaySupplierConfig(authoritative, draft, configFixture());
 
-    expect(merged.allow_model_equivalence).toBe(true);
+    expect(merged.allow_model_substitution).toBe(true);
     expect(merged.api_key).toBe("fresh-key");
     expect(merged.channels[0]?.id).toBe("draft-channel");
   });

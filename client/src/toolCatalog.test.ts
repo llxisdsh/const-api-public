@@ -14,6 +14,7 @@ describe("tool catalog", () => {
       "chatgpt.com",
       "claude.com",
       "docs.github.com",
+      "docs.factory.com",
       "dev.meta.ai",
       "geminicli.com",
       "github.com",
@@ -36,7 +37,7 @@ describe("tool catalog", () => {
       "qoder.com",
       "docs.qoder.com",
     ]);
-    expect(Object.keys(TOOL_CATALOG)).toHaveLength(42);
+    expect(Object.keys(TOOL_CATALOG)).toHaveLength(50);
     for (const entry of Object.values(TOOL_CATALOG)) {
       expect(entry.title).toBeTruthy();
       expect(entry.description.length).toBeGreaterThan(8);
@@ -145,6 +146,7 @@ describe("tool catalog", () => {
 
   test("presents the ChatGPT-backed desktop integration as Codex", () => {
     expect(TOOL_CATALOG.codex.title).toBe("Codex");
+    expect(TOOL_CATALOG.codex.modelSyncPolicy).toBe("catalog");
     expect(TOOL_CATALOG.codex.officialLinks).toContainEqual({
       label: "GitHub",
       url: "https://github.com/openai/codex",
@@ -185,7 +187,8 @@ describe("tool catalog", () => {
     expect(DEFAULT_VISIBLE_TOOL_IDS).not.toContain("cline");
     expect(DEFAULT_VISIBLE_TOOL_IDS).not.toContain("raven");
     expect(DEFAULT_VISIBLE_TOOL_IDS).not.toContain("pi");
-    expect(TOOL_CATALOG_ORDER.slice(-7)).toEqual(["codebuddy", "qoder", "qoder-cn", "octop", "toonflow", "antigravity-cli", "t3-code"]);
+    expect(TOOL_CATALOG_ORDER.slice(-8)).toEqual(["omp", "crush", "kilo", "droid", "openclaude", "continue", "prime-agent", "jcode"]);
+    expect(TOOL_CATALOG_ORDER.slice(-15, -8)).toEqual(["codebuddy", "qoder", "qoder-cn", "octop", "toonflow", "antigravity-cli", "t3-code"]);
     expect(DEFAULT_VISIBLE_TOOL_IDS.every((tool) => TOOL_CATALOG_ORDER.includes(tool))).toBe(true);
   });
 

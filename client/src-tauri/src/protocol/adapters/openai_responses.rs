@@ -231,6 +231,7 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
             "model": response.model.clone().unwrap_or_default(),
             "output": encode_response_blocks(
                 &response.blocks,
+                plan.report().source_protocol,
                 context,
                 response.model.as_deref().unwrap_or(""),
             )?,
@@ -2442,14 +2443,19 @@ fn encode_reasoning_config(body: &mut Value, reasoning: &ReasoningConfig, plan: 
     {
         value["max_tokens"] = json!(max_tokens);
     }
-    let summary = match reasoning.summary {
-        ReasoningSummaryMode::Auto => Some("auto"),
-        ReasoningSummaryMode::Concise => Some("concise"),
-        ReasoningSummaryMode::Detailed => Some("detailed"),
-        ReasoningSummaryMode::None => None,
-    };
-    if let Some(summary) = summary {
-        value["summary"] = json!(summary);
+    // Anthropic thinking controls do not opt into OpenAI's org-verification-gated
+    // reasoning.summary parameter. Preserve explicit summary requests from
+    // Responses, Chat, or Gemini callers without injecting them for Anthropic.
+    if plan.report().source_protocol != ProtocolKind::AnthropicMessages {
+        let summary = match reasoning.summary {
+            ReasoningSummaryMode::Auto => Some("auto"),
+            ReasoningSummaryMode::Concise => Some("concise"),
+            ReasoningSummaryMode::Detailed => Some("detailed"),
+            ReasoningSummaryMode::None => None,
+        };
+        if let Some(summary) = summary {
+            value["summary"] = json!(summary);
+        }
     }
     for (index, extension) in reasoning.provider_extensions.iter().enumerate() {
         if feature_is_preserved(plan, &format!("reasoning.provider_extensions[{index}]")) {
@@ -2602,6 +2608,7 @@ fn encode_audio(audio: &MediaBlock) -> Result<Value, AdapterError> {
 
 fn encode_response_blocks(
     blocks: &[ContentBlock],
+    source_protocol: ProtocolKind,
     context: &AdapterContext,
     model: &str,
 ) -> Result<Vec<Value>, AdapterError> {
@@ -2625,12 +2632,32 @@ fn encode_response_blocks(
             }
             ContentBlock::Reasoning(reasoning) => {
                 flush(&mut message_content, &mut output);
+                let cross_protocol_summary = source_protocol != ProtocolKind::OpenAiResponses
+                    && reasoning.summary.is_empty()
+                    && reasoning
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| !text.is_empty());
+                let summary = if cross_protocol_summary {
+                    vec![json!({
+                        "type":"summary_text",
+                        "text":reasoning.text.as_deref().unwrap_or_default()
+                    })]
+                } else {
+                    reasoning
+                        .summary
+                        .iter()
+                        .map(|text| json!({"type":"summary_text","text":text.text}))
+                        .collect::<Vec<_>>()
+                };
                 let mut item = json!({
                     "type":"reasoning","id":reasoning.metadata.source_item_id,
                     "status":reasoning.metadata.status.map(encode_item_status),
-                    "summary":reasoning.summary.iter().map(|text| json!({"type":"summary_text","text":text.text})).collect::<Vec<_>>(),
+                    "summary":summary,
                 });
-                if let Some(text) = &reasoning.text {
+                if !cross_protocol_summary
+                    && let Some(text) = reasoning.text.as_deref().filter(|text| !text.is_empty())
+                {
                     item["content"] = json!([{"type":"reasoning_text","text":text}]);
                 }
                 let portable = reasoning_entries(&reasoning.artifacts);

@@ -61,6 +61,8 @@ pub(crate) enum PlatformDuplexFrame {
 
 struct PlatformDuplexCommand {
     frame: PlatformDuplexFrame,
+    // Absent for native/control frames. Empty explicitly clears the handshake cap.
+    input_price: Option<String>,
     completed: oneshot::Sender<std::result::Result<(), String>>,
 }
 
@@ -70,9 +72,24 @@ pub(crate) struct PlatformDuplexSender {
 
 impl PlatformDuplexSender {
     pub(crate) async fn send(&self, frame: PlatformDuplexFrame) -> Result<()> {
+        self.send_frame(frame, None).await
+    }
+
+    pub(crate) async fn send_response_create(&self, text: String, limit: Option<f64>) -> Result<()> {
+        let price = crate::local_pricing::normalize_max_input_price_usd(limit)?
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        self.send_frame(PlatformDuplexFrame::Text(text), Some(price)).await
+    }
+
+    async fn send_frame(
+        &self,
+        frame: PlatformDuplexFrame,
+        input_price: Option<String>,
+    ) -> Result<()> {
         let (completed, result) = oneshot::channel();
         self.outbound
-            .send(PlatformDuplexCommand { frame, completed })
+            .send(PlatformDuplexCommand { frame, input_price, completed })
             .await
             .map_err(|_| anyhow!("platform duplex transport is closed"))?;
         result
@@ -83,10 +100,15 @@ impl PlatformDuplexSender {
 }
 
 pub(crate) struct PlatformDuplexReceiver {
+    search_ticket: Arc<StdMutex<Option<String>>>,
     inbound: mpsc::Receiver<Result<PlatformDuplexFrame, String>>,
 }
 
 impl PlatformDuplexReceiver {
+    pub(crate) fn take_search_ticket(&self) -> Option<String> {
+        self.search_ticket.lock().ok()?.take()
+    }
+
     pub(crate) async fn next(&mut self) -> Option<Result<PlatformDuplexFrame>> {
         self.inbound
             .recv()
@@ -529,7 +551,32 @@ pub(crate) fn platform_server_frame(
     }
 }
 
+fn responses_frame_payload(
+    frame: PlatformDuplexFrame,
+    input_price: Option<&str>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut payload = platform_frame_payload(frame);
+    if let Some(price) = input_price {
+        // Older servers ignore unknown fields but reject unknown frame types
+        // before dispatch. Never let a capped turn execute there uncapped.
+        if !price.is_empty() {
+            payload.insert("frame_type".into(), "priced_text".into());
+        }
+        payload.insert("_const_max_input_price_usd".into(), price.into());
+    }
+    payload
+}
+
 fn platform_error_frame(payload: &serde_json::Map<String, serde_json::Value>) -> PlatformDuplexFrame {
+    if payload.get("error_kind").and_then(|v| v.as_str()) == Some("platform_duplex_send_failed")
+        && platform_duplex_error_message(payload) == "unsupported platform duplex frame type"
+    {
+        return PlatformDuplexFrame::Text(serde_json::json!({
+            "type": "error", "status": 422,
+            "error": {"type": "invalid_request_error", "code": "input_price_limit_unsupported",
+                "message": crate::local_pricing::input_price_limit_unsupported_message()}
+        }).to_string());
+    }
     let mut event = serde_json::Map::new();
     event.insert("type".to_string(), serde_json::Value::String("error".to_string()));
     if let Some(status) = payload.get("status") {
@@ -1587,6 +1634,8 @@ pub(crate) async fn open_platform_responses_duplex(
     // One frame of slack keeps the ACK close to actual local consumption while
     // still decoupling the tunnel reader from a brief scheduler delay.
     let (frames, frame_rx) = mpsc::channel(1);
+    let search_ticket = Arc::new(StdMutex::new(None));
+    let turn_ticket = search_ticket.clone();
     crate::spawn_logged("platform duplex logical session", async move {
         let mut active_turn_id: Option<String> = None;
         let mut last_turn_sequence = 0u64;
@@ -1633,7 +1682,7 @@ pub(crate) async fn open_platform_responses_duplex(
                             }
                         }
                     }
-                    let mut payload = platform_frame_payload(command.frame.clone());
+                    let mut payload = responses_frame_payload(command.frame.clone(), command.input_price.as_deref());
                     if !close {
                         if let Some(turn_id) = platform_duplex_frame_turn_id(&command.frame) {
                             if active_turn_id.is_some() {
@@ -1659,7 +1708,7 @@ pub(crate) async fn open_platform_responses_duplex(
                     if can_retry_first_frame && first_request.is_none()
                         && matches!(&command.frame, PlatformDuplexFrame::Text(_))
                     {
-                        first_request = Some(command.frame);
+                        first_request = Some((command.frame, command.input_price));
                     }
                     let result = physical.send(SupplierMessage {
                         output_credit: None,
@@ -1811,7 +1860,7 @@ pub(crate) async fn open_platform_responses_duplex(
                                     last_platform_sequence = 0;
                                     last_turn_sequence = 0;
                                     recovering_closed_turn = false;
-                                    let mut payload = platform_frame_payload(original);
+                                    let mut payload = responses_frame_payload(original.0, original.1.as_deref());
                                     if let Some(turn_id) = &active_turn_id {
                                         payload.insert(PLATFORM_DUPLEX_TURN_ID_FIELD.into(), turn_id.clone().into());
                                     }
@@ -1936,6 +1985,11 @@ pub(crate) async fn open_platform_responses_duplex(
                         "platform_duplex_error" => Ok(platform_error_frame(&message.payload)),
                         _ => continue,
                     };
+                    // Keep the grant outside the agent-visible WebSocket frame.
+                    if terminal_turn && let Ok(mut ticket) = turn_ticket.lock() {
+                        *ticket = message.payload.get("search_ticket").and_then(|v| v.as_str())
+                            .filter(|s| s.len() == 24).map(str::to_owned);
+                    }
                     if frames.send(frame).await.is_err() {
                         break;
                     }
@@ -1963,7 +2017,7 @@ pub(crate) async fn open_platform_responses_duplex(
     Ok((
         PlatformDuplexSession {
             sender: PlatformDuplexSender { outbound: commands },
-            receiver: PlatformDuplexReceiver { inbound: frame_rx },
+            receiver: PlatformDuplexReceiver { inbound: frame_rx, search_ticket },
         },
         transport,
     ))
@@ -2006,6 +2060,12 @@ pub(crate) async fn open_platform_native_session(
         .get_mut("request")
         .and_then(serde_json::Value::as_object_mut)
     {
+        // Live/Realtime admits one session at open, before any user frames.
+        let path = if headers.contains_key(crate::local_pricing::MAX_INPUT_PRICE_USD_HEADER) {
+            format!("{}{path}", crate::local_pricing::PRICED_PLATFORM_PREFIX)
+        } else {
+            path.to_owned()
+        };
         request.insert("path".into(), path.into());
         request.insert("raw_query".into(), raw_query.into());
         if let Some(body) = call_body {
@@ -2026,6 +2086,7 @@ pub(crate) async fn open_platform_native_session(
     let transport = physical.transport.clone();
     let (commands, mut command_rx) = mpsc::channel::<PlatformDuplexCommand>(16);
     let (frames, frame_rx) = mpsc::channel(1);
+    let search_ticket = Default::default();
     crate::spawn_logged("platform native media session", async move {
         // Poll both directions independently. A full downstream queue must not
         // block the acknowledgement that the caller is awaiting for an upload.
@@ -2085,7 +2146,7 @@ pub(crate) async fn open_platform_native_session(
     Ok((
         PlatformDuplexSession {
             sender: PlatformDuplexSender { outbound: commands },
-            receiver: PlatformDuplexReceiver { inbound: frame_rx },
+            receiver: PlatformDuplexReceiver { inbound: frame_rx, search_ticket },
         },
         transport,
     ))
@@ -2445,7 +2506,8 @@ mod platform_duplex_tests {
             }).to_string().into())).await.unwrap();
             let open = read_mock_message(&mut socket).await;
             assert_eq!(open.payload["session_kind"], "native_realtime");
-            assert_eq!(open.payload["request"]["path"], "/v1/live");
+            assert_eq!(open.payload["request"]["path"], "/_const/priced/v1/live");
+            assert_eq!(open.payload["request"]["headers"]["x-const-api-max-input-price-usd"][0], "1");
             assert_eq!(
                 open.payload["request"]["raw_query"],
                 "model=gpt-live-1-codex&future=yes"
@@ -2489,7 +2551,10 @@ mod platform_duplex_tests {
             &endpoint,
             Arc::new(StdMutex::new("access".into())),
             Arc::new(Notify::new()),
-            reqwest::header::HeaderMap::new(),
+            reqwest::header::HeaderMap::from_iter([(
+                reqwest::header::HeaderName::from_static(crate::local_pricing::MAX_INPUT_PRICE_USD_HEADER),
+                reqwest::header::HeaderValue::from_static("1"),
+            )]),
             "/v1/live",
             "model=gpt-live-1-codex&future=yes",
         )
@@ -3009,6 +3074,20 @@ mod platform_duplex_tests {
         server.await.unwrap();
     }
 
+    #[test]
+    fn capped_market_turn_on_a_legacy_server_reports_unsupported_price_limit() {
+        let error = serde_json::json!({
+            "error_kind":"platform_duplex_send_failed",
+            "error":{"code":"platform_duplex_send_failed","message":"unsupported platform duplex frame type"}
+        });
+        let PlatformDuplexFrame::Text(text) = platform_error_frame(error.as_object().unwrap()) else {
+            panic!("expected price error");
+        };
+        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(frame["status"], 422);
+        assert_eq!(frame["error"]["code"], "input_price_limit_unsupported");
+    }
+
     fn first_frame_rejection(id: &str) -> SupplierMessage {
         SupplierMessage {
             output_credit: None, id: id.into(), kind: "platform_duplex_server_frame".into(),
@@ -3142,6 +3221,8 @@ mod platform_duplex_tests {
                 assert_eq!(request.kind, "platform_duplex_client_frame", "do not register a supply channel");
                 assert_eq!(request.id, open.id);
                 assert!(request.payload["data"] == expected, "request history/opaque fields changed");
+                assert_eq!(request.payload["frame_type"], if index == 0 { "priced_text" } else { "text" });
+                assert_eq!(request.payload["_const_max_input_price_usd"], if index == 0 { "0" } else { "" });
                 let response = if second_timeout {
                     first_frame_rejection(&open.id)
                 } else {
@@ -3175,8 +3256,11 @@ mod platform_duplex_tests {
         let (session, _) = open_platform_responses_duplex(&pool, &endpoint, token.clone(), notify.clone(), headers).await.unwrap();
         let (sender, mut receiver) = session.split();
         let old = writes.recv().await.unwrap();
-        sender.send(PlatformDuplexFrame::Text(original)).await.unwrap();
-        assert_eq!(writes.recv().await.unwrap().kind, "platform_duplex_client_frame");
+        sender.send_response_create(original, Some(0.0)).await.unwrap();
+        let initial = writes.recv().await.unwrap();
+        assert_eq!(initial.kind, "platform_duplex_client_frame");
+        assert_eq!(initial.payload["frame_type"], "priced_text");
+        assert_eq!(initial.payload["_const_max_input_price_usd"], "0");
         incoming.send(Ok(first_frame_rejection(&old.id))).await.unwrap();
         let response = tokio::time::timeout(Duration::from_secs(5), receiver.next()).await.unwrap().unwrap().unwrap();
         let PlatformDuplexFrame::Text(text) = response else { panic!("expected response") };
@@ -3184,7 +3268,7 @@ mod platform_duplex_tests {
             assert!(text.contains("first_frame_timeout"), "the final cause must be preserved");
         } else {
             assert!(text.contains("response.completed"), "first frame did not recover");
-            sender.send(PlatformDuplexFrame::Text(following)).await.unwrap();
+            sender.send_response_create(following, None).await.unwrap();
             let response = tokio::time::timeout(Duration::from_secs(5), receiver.next()).await.unwrap().unwrap().unwrap();
             assert!(matches!(response, PlatformDuplexFrame::Text(text) if text.contains("response.completed")));
         }

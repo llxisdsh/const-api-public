@@ -312,7 +312,8 @@ async fn antigravity_agy_buffered_and_streamed_turns_use_the_selected_model_and_
                 assert_eq!(rejected["safe_to_retry_other_channel"] == true, expected == 422);
             }
             let native = json!({"system_instruction":{"parts":[{"text":"caller-only fixture Gemini"}]},
-                "contents":[{"role":"user","parts":[{"text":"hello"}]}]});
+                "generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH","includeThoughts":false}},
+                "contents":[{"role":"user","parts":[{"text":"verify-depth=fixture-model:high"}]}]});
             let gemini = supplier::forward_subscription_supplier_request(
                 &client,&config,"/v1beta/models/fixture-model:generateContent?alt=json",
                 &native.to_string(),false,None).await;
@@ -321,6 +322,8 @@ async fn antigravity_agy_buffered_and_streamed_turns_use_the_selected_model_and_
             assert_eq!(wire.status, Some(200));
             let native_output: Value = serde_json::from_str(wire.body.utf8().unwrap()).unwrap();
             assert_eq!(native_output["candidates"][0]["finishReason"], "STOP");
+            assert_eq!(native_output["candidates"][0]["content"]["parts"], json!([{"text":"hello world"}]));
+            assert_eq!(native_output["usageMetadata"]["thoughtsTokenCount"], 2);
 
             for (input,terminal,expected) in [
                 (json!({"model":"fixture-model","instructions":"caller-only fixture Responses","input":"hello",
@@ -352,6 +355,13 @@ async fn antigravity_agy_buffered_and_streamed_turns_use_the_selected_model_and_
                 assert_eq!(kinds.first().unwrap(),"stream_start");
                 assert_eq!(kinds.last().unwrap(),terminal);
                 assert!(chunks.contains(expected));
+                if input["input"] == "hello" {
+                    assert!(chunks.contains("event: response.reasoning_summary_part.added"));
+                    assert!(chunks.contains("event: response.reasoning_summary_text.delta"));
+                    assert!(chunks.contains("analysis"));
+                    assert!(chunks.contains("event: response.reasoning_summary_text.done"));
+                    assert!(chunks.contains("event: response.reasoning_summary_part.done"));
+                }
                 if terminal=="error" { assert!(!kinds.iter().any(|k|k=="stream_end")); }
             }
             let tools = json!([{"name":"weather","input_schema":{"type":"object","properties":{"city":{"type":"string"}}}}]);
@@ -374,7 +384,8 @@ async fn antigravity_agy_buffered_and_streamed_turns_use_the_selected_model_and_
             let wire = SurfaceEnvelope::from_payload(&reply).unwrap();
             assert_eq!(wire.status,Some(200));
             let decoded: Value = serde_json::from_str(wire.body.utf8().unwrap()).unwrap();
-            assert!(decoded["content"].as_array().unwrap().iter().any(|block| block["text"] == r#"{"title":"ACP"}"#));
+            assert_eq!(decoded["content"].as_array().unwrap().len(), 1);
+            assert_eq!(decoded["content"][0]["text"], r#"{"title":"ACP"}"#);
             let trace = std::fs::read_to_string(home.join("fixture-methods")).unwrap();
             assert_eq!(trace.lines().filter(|s|*s=="session/prompt").count(),7);
         };
@@ -545,13 +556,15 @@ async fn check_structured_replies(home: &Path) {
         "$defs": {"title": {"type": "string", "minLength": 2}},
         "properties": {"title": {"$ref": "#/$defs/title"}}
     });
-    for (case, succeeds) in [
-        ("fixture-title", true),
-        ("fixture-title fixture-wrong-type", false),
+    for (case, display, succeeds) in [
+        ("fixture-title", "summarized", true),
+        ("fixture-title", "omitted", true),
+        ("fixture-title fixture-wrong-type", "summarized", false),
     ] {
         let input = json!({"model":"fixture-model", "stream":true, "max_tokens":128,
-                    "output_config":{"format":{"type":"json_schema","schema":schema}},
-                    "messages":[{"role":"user","content":case}]});
+                    "thinking":{"type":"adaptive","display":display},
+                    "output_config":{"effort":"high","format":{"type":"json_schema","schema":schema}},
+                    "messages":[{"role":"user","content":format!("{case} verify-depth=fixture-model:high")}]});
         let (sender, mut rx) = mpsc::channel(64);
         let result = supplier::forward_antigravity_subscription_stream_request(
             &client,
@@ -567,6 +580,7 @@ async fn check_structured_replies(home: &Path) {
         assert!(result.is_none());
         drop(sender);
         let mut message_stopped = false;
+        let mut saw_summary = false;
         let mut answer = String::new();
         let mut kinds = Vec::new();
         while let Some(msg) = rx.recv().await {
@@ -580,6 +594,10 @@ async fn check_structured_replies(home: &Path) {
                     .filter_map(|line| line.strip_prefix("data: "))
                 {
                     let event: Value = serde_json::from_str(data).unwrap();
+                    if event["delta"]["type"] == "thinking_delta" {
+                        assert!(answer.is_empty());
+                        saw_summary = true;
+                    }
                     if event["delta"]["type"] == "text_delta" {
                         answer.push_str(event["delta"]["text"].as_str().unwrap());
                     }
@@ -603,6 +621,7 @@ async fn check_structured_replies(home: &Path) {
             Some(if succeeds { "stream_end" } else { "error" })
         );
         assert_eq!(message_stopped, succeeds);
+        assert_eq!(saw_summary, display == "summarized");
         if succeeds {
             assert_eq!(answer, r#"{"title":"ACP"}"#);
         }
@@ -652,7 +671,7 @@ async fn check_structured_replies(home: &Path) {
             .lines()
             .filter(|line| *line == "session/prompt")
             .count(),
-        6
+        7
     );
 }
 
@@ -1021,7 +1040,7 @@ async fn antigravity_agy_channel_system_prefix_scopes_resumes_and_cleanup_preser
         TEST_CLI.scope(MockCli::new(&home), async {
             let first = channel(&home);
             let mut sibling = first.clone();
-            sibling.id = "second-agy".into(); // same account, independent choice
+            sibling.id = "second-agy".into(); // same account, independent sharing
             let mut seed = crate::default_config();
             seed.channels = vec![first.clone(), sibling.clone()];
             let config_path = home.join("client.json");
@@ -1033,7 +1052,7 @@ async fn antigravity_agy_channel_system_prefix_scopes_resumes_and_cleanup_preser
             legacy["channels"][0]["subscription"]["dev_agy_forward_system"] = true.into();
             std::fs::write(&config_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
             let migrated = crate::load_config_from_path(&config_path).unwrap();
-            let inherits_dev = crate::config::dev_request_route_available();
+            let inherits_dev = crate::config::dev_agy_forward_system_available();
             assert_eq!(migrated.channels[0].subscription.agy_forward_system, Some(inherits_dev));
             assert_eq!(migrated.channels[1].subscription.agy_forward_system, Some(false));
             legacy["dev_agy_forward_system"] = true.into();
@@ -1168,8 +1187,70 @@ async fn antigravity_agy_channel_system_prefix_scopes_resumes_and_cleanup_preser
             assert!(terminal.payload["upstream_usage"]["input_tokens"].as_u64().unwrap() > 0);
             let methods = std::fs::read_to_string(home.join("fixture-methods")).unwrap();
             assert!(!methods.lines().any(|line| line == "session/resume"));
+            verify_shared_search(&runtime, &config).await;
         }).await;
     }).await;
+}
+
+// Runs in the isolated live-config fixture above, with a tunnel snapshot that
+// predates all of these setting changes.
+async fn verify_shared_search(
+    runtime: &crate::model::AppState,
+    config: &crate::model::SupplierConfig,
+) {
+    let set = |enabled, share| {
+        crate::config::commit_config_update(&runtime.config_path, &runtime.proxy_config, |cfg| {
+            cfg.configure_search_skill = false;
+            let current = cfg
+                .channels
+                .iter_mut()
+                .find(|c| c.id == config.channel_id)
+                .unwrap();
+            current.enabled = enabled;
+            current.share_enabled = share;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            crate::runtime::supplier_search_enabled(config),
+            enabled && share
+        );
+    };
+    let helper = json!({
+        "model":"fixture-model","max_tokens":100,"stream":false,
+        "system":[{"type":"text","text":"You run a web search for another Claude model, caller-only fixture"}],
+        "messages":[{"role":"user","content":[{"type":"text","text":"Perform a web search for the query: example search"}]}],
+        "tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}],
+        "tool_choice":{"type":"auto"}
+    });
+    let run = async |request: &Value| {
+        supplier::http_usage::INGRESS
+            .scope("supplier_agent", scoped_messages(config, request, CALLER_A))
+            .await
+    };
+    set(true, false);
+    assert_eq!(run(&helper).await.0, 422);
+    set(false, true);
+    assert_eq!(run(&helper).await.0, 422);
+    set(true, true);
+    assert_eq!(scoped_messages(config, &helper, CALLER_A).await.0, 422);
+    let mut restricted = helper.clone();
+    restricted["tools"][0]["allowed_domains"] = json!(["example.test"]);
+    assert!(crate::proxy::agent_search::supplier_query(&restricted).is_none());
+    assert_eq!(run(&restricted).await.0, 422);
+    // Public network access is disabled here. The two-client transport fixture
+    // exercises live loopback hits for both JSON and SSE.
+    let (status, response) = run(&helper).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        response["content"][1]["content"]["error_code"],
+        "unavailable"
+    );
+    assert_eq!(response["usage"]["input_tokens"], 0);
+    assert_eq!(response["usage"]["output_tokens"], 0);
+    assert!(!response.to_string().contains("caller-only"));
+    set(true, false);
+    assert_eq!(run(&helper).await.0, 422);
 }
 
 async fn scoped_messages(
@@ -1207,6 +1288,54 @@ fn follow(request: &Value, answer: Value, next: &str) -> Value {
         json!({"role":"user","content":next}),
     ]);
     request
+}
+
+#[tokio::test]
+async fn antigravity_agy_accepts_claude_websearch_function_but_rejects_hosted_search() {
+    crate::tool_config::with_temp_home_async(|home| async move {
+        TEST_CLI.scope(MockCli::new(&home), async {
+            let config = crate::supplier_from_channel(&channel(&home));
+            let client = reqwest::Client::new();
+            let mut main = messages("hello");
+            main["tools"] = json!([{
+                "name":"WebSearch",
+                "input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}
+            }]);
+            let (status, answer) = scoped_messages(&config, &main, CALLER_A).await;
+            assert_eq!(status, 200);
+            assert_eq!(answer["content"][0]["name"], "WebSearch");
+            assert_eq!(answer["content"][0]["input"]["query"], "example search");
+
+            // Claude Code sends a separate hosted search request after calling the WebSearch function.
+            for stream in [false, true] {
+                let hosted = json!({
+                    "model":"fixture-model", "max_tokens":32000, "stream":stream,
+                    "messages":[{"role":"user","content":"example search"}],
+                    "tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}],
+                    "tool_choice":{"type":"auto"}, "output_config":{"effort":"high"}
+                });
+                let path = "/anthropic/v1/messages?beta=true";
+                let rejected = if stream {
+                    let (sender, mut rx) = mpsc::channel(64);
+                    let rejection = supplier::forward_antigravity_subscription_stream_request(
+                        &client, &config, "offline", path, &hosted.to_string(), &sender, None,
+                    ).await.unwrap().expect("hosted search must fail before opening the stream");
+                    assert!(rx.try_recv().is_err());
+                    rejection
+                } else {
+                    supplier::forward_subscription_supplier_request(
+                        &client, &config, path, &hosted.to_string(), false, None,
+                    ).await
+                };
+                assert_eq!(SurfaceEnvelope::from_payload(&rejected).unwrap().status, Some(422));
+                assert_eq!(rejected["error_kind"], "capability_mismatch");
+                assert_eq!(rejected["error"], "agy ACP supports caller-declared function tools only");
+                assert_eq!(rejected["issue_code"], "unsupported_required_feature");
+                assert_eq!(rejected["safe_to_retry_other_channel"], true);
+                assert_eq!(rejected["_const_execution"]["upstream_attempted"], false);
+            }
+        }).await;
+    }).await;
 }
 
 #[tokio::test]
@@ -1527,13 +1656,15 @@ async fn antigravity_agy_reactivates_only_a_confirmed_session_and_current_menu()
             let config = crate::supplier_from_channel(&channel);
             std::fs::write(home.join("fixture-methods.legacy-menu"), "").unwrap();
             let mut legacy = Session::open(&channel, None, false).await.unwrap();
-            let high = r#"{"reasoning_effort":"high"}"#;
-            legacy.choose_model("fixture-legacy", high).await.unwrap();
+            let high = crate::antigravity_models::requested_acp_model(
+                "fixture-legacy", r#"{"reasoning_effort":"high"}"#,
+            ).unwrap();
+            legacy.choose_model(&high).await.unwrap();
             assert_eq!(legacy.info["configOptions"][1]["currentValue"], "high");
             legacy.call("session/prompt", json!({"sessionId":legacy.id,
                 "prompt":[{"type":"text","text":"verify-depth=fixture-legacy:high fixture-active-menu"}]})).await.unwrap();
             assert_eq!(legacy.info["configOptions"][0]["currentValue"], "fixture-default");
-            legacy.choose_model("fixture-legacy", high).await.unwrap();
+            legacy.choose_model(&high).await.unwrap();
             assert_eq!(legacy.info["configOptions"][0]["currentValue"], "fixture-legacy");
             legacy.finish().await.unwrap();
             let trace = || std::fs::read_to_string(home.join("fixture-methods")).unwrap();
@@ -1637,4 +1768,47 @@ async fn antigravity_agy_parks_without_a_token_and_recovers_an_exited_process() 
             .await;
     })
     .await;
+}
+
+#[test]
+fn prompt_skips_gemini_thought_parts_including_signature_only() {
+    let body = json!({
+        "contents": [
+            {"role": "user", "parts": [{"text": "Question"}]},
+            {"role": "model", "parts": [
+                {"thought": true, "thoughtSignature": "thought-only-turn"}
+            ]},
+            {"role": "model", "parts": [
+                {"thought": true, "text": "Private chain of thought"},
+                {"thought": true, "thoughtSignature": "opaque-sig"},
+                {"text": "Visible answer"}
+            ]},
+            {"role": "user", "parts": [{"text": "Follow up"}]}
+        ]
+    });
+    let prompt = prompt::Prompt::from_gemini(&body, "gemini_native", false).expect("prompt");
+    let combined: String = prompt
+        .blocks
+        .iter()
+        .filter_map(|block| block["text"].as_str())
+        .collect();
+    assert!(combined.contains("Visible answer"));
+    assert!(combined.contains("Follow up"));
+    assert!(!combined.contains("Private chain of thought"));
+    assert_eq!(
+        prompt
+            .blocks
+            .iter()
+            .filter(|block| block["text"] == "Assistant:\n")
+            .count(),
+        1,
+        "thought-only model turn must not leave a dangling Assistant header"
+    );
+
+    let mut reply = continuation::AssistantReply::default();
+    assert!(reply.observe(&[
+        json!({"thought": true, "thoughtSignature": "opaque-sig"}),
+        json!({"thought": true, "text": "", "thoughtSignature": "empty-sig"}),
+        json!({"text": "Visible answer"}),
+    ]));
 }

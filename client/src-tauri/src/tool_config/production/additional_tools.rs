@@ -41,6 +41,31 @@ fn codex_home() -> PathBuf {
     tool_home_override_or_default("CODEX_HOME", ".codex")
 }
 
+fn read_agent_jsonc(path: &Path) -> Result<Value> {
+    if !path.exists() {
+        return Ok(serde_json::json!({}));
+    }
+    let raw = read_text_or_empty(path)?;
+    json5::from_str(&raw).map_err(|_| anyhow!("Invalid JSON configuration: {}", path.display()))
+}
+
+// OpenCode 2 reads the v1 block, but a native provider with the same ID
+// takes precedence. Do not overwrite it or report a shadowed route as ready.
+fn read_opencode_document(tool: &str, path: &Path) -> Result<serde_json::Value> {
+    let mut root = read_agent_jsonc(path)?;
+    if !root.is_object() || root.get("provider").is_some_and(|v| !v.is_object()) {
+        return Err(anyhow!("Expected a provider object in {}", path.display()));
+    }
+    if tool == "opencode" && root.pointer("/providers/CONST_API").is_some() {
+        return Err(anyhow!(serde_json::json!({
+            "code": "tool_config_opencode_provider_conflict",
+            "params": { "path": path.display().to_string() }
+        }).to_string()));
+    }
+    ensure_json_object_field(&mut root, "provider");
+    Ok(root)
+}
+
 fn opencode_config_path() -> Result<PathBuf> {
     let (directory, file) = if test_home_active() {
         (None, None)
@@ -870,8 +895,7 @@ fn apply_openai_compatible_json_tool(
 ) -> Result<ToolApplyResult> {
     resolve_tool_protocol(tool, Some(protocol.as_str()))?;
     let models = configured_additional_tool_models(tool, models)?;
-    let mut root = read_json5_or_default(&path, serde_json::json!({}))?;
-    ensure_json_object(&mut root);
+    let mut root = read_opencode_document(tool, &path)?;
     let mut generated = opencode_compatible_provider(tool, base_url, api_key, &models, protocol);
     let model_map = generated
         .get_mut("models")
@@ -887,10 +911,16 @@ fn apply_openai_compatible_json_tool(
         only_configured_models,
         protocol,
     );
-    root["model"] = serde_json::json!(format!(
-        "{ADDITIONAL_CONST_API_PROVIDER_ID}/{}",
-        models[0].id
-    ));
+    let keep_selection = tool == "kilo"
+        && root["model"].as_str()
+            .and_then(|value| value.strip_prefix("const-api/"))
+            .is_some_and(|id| models.iter().any(|model| model.id.trim() == id));
+    if !keep_selection {
+        root["model"] = serde_json::json!(format!(
+            "{ADDITIONAL_CONST_API_PROVIDER_ID}/{}",
+            models[0].id
+        ));
+    }
     let content = json_text_with_model_order(
         &root,
         &["provider", ADDITIONAL_CONST_API_PROVIDER_ID, "models"],
@@ -910,8 +940,7 @@ fn check_openai_compatible_json_tool(
     api_key: &str,
     only_configured_models: bool,
 ) -> Result<ToolApplyResult> {
-    let mut root = read_json5_or_default(&path, serde_json::json!({}))?;
-    ensure_json_object(&mut root);
+    let mut root = read_opencode_document(tool, &path)?;
     let protocol = root
         .pointer("/provider/const-api/npm")
         .and_then(serde_json::Value::as_str)
@@ -1406,6 +1435,17 @@ fn upsert_pi_config(
     models: Option<&[ToolModelInfo]>,
     protocol: ToolProtocol,
 ) -> Result<Vec<String>> {
+    upsert_pi_compatible_config("pi", root, base_url, api_key, models, protocol)
+}
+
+fn upsert_pi_compatible_config(
+    tool: &str,
+    root: &mut serde_json::Value,
+    base_url: &str,
+    api_key: &str,
+    models: Option<&[ToolModelInfo]>,
+    protocol: ToolProtocol,
+) -> Result<Vec<String>> {
     ensure_json_object(root);
     ensure_json_object_field(root, "providers");
     if root["providers"]
@@ -1424,7 +1464,7 @@ fn upsert_pi_config(
                 .iter()
                 .map(|model| {
                     let id = model.id.trim();
-                    let selected = tool_model_protocol("pi", model, protocol);
+                    let selected = tool_model_protocol(tool, model, protocol);
                     let mut entry = serde_json::json!({
                         "id": id,
                         "api": pi_sdk_api_mode(selected),
@@ -1439,7 +1479,10 @@ fn upsert_pi_config(
                             vec!["text"]
                         },
                     });
-                    if let Some(levels) = pi_thinking_level_map(model) {
+                    if tool == "omp" {
+                        // OMP uses its own thinking schema, not Pi's thinkingLevelMap.
+                        entry["supportsTools"] = serde_json::json!(model.tool_call);
+                    } else if let Some(levels) = pi_thinking_level_map(model) {
                         entry["thinkingLevelMap"] = levels;
                     }
                     entry
@@ -3029,6 +3072,13 @@ pub(crate) fn apply_additional_tool_config_with_model_info_for_protocol(
         "copilot" => apply_copilot_config(base_url, api_key, models),
         "copilot-desktop" => copilot_desktop::apply(base_url, api_key, models, protocol),
         "raven" => apply_raven_config(base_url, api_key, models),
+        "kilo" => apply_openai_compatible_json_tool(
+            tool, kilo_config_path()?, base_url, api_key, models, false, protocol,
+        ),
+        "omp" | "prime-agent" | "crush" | "openclaude" | "continue" | "droid" | "jcode" => {
+            let models = configured_additional_tool_models(tool, models)?;
+            configure_terminal_agent(tool, base_url, api_key, Some(&models), protocol)
+        }
         "pi" => apply_pi_config(base_url, api_key, models, protocol),
         "cline" => apply_cline_config(base_url, api_key, models, protocol),
         "reasonix" => apply_reasonix_config(base_url, api_key, models),
@@ -3085,6 +3135,10 @@ pub(crate) fn check_additional_tool_config(
         "copilot" => check_copilot_config(base_url, api_key),
         "copilot-desktop" => copilot_desktop::check(base_url, api_key),
         "raven" => check_raven_config(base_url, api_key),
+        "kilo" => check_openai_compatible_json_tool(tool, kilo_config_path()?, base_url, api_key, false),
+        "omp" | "prime-agent" | "crush" | "openclaude" | "continue" | "droid" | "jcode" => {
+            configure_terminal_agent(tool, base_url, api_key, None, default_tool_protocol(tool)?)
+        }
         "pi" => check_pi_config(base_url, api_key),
         "cline" => check_cline_config(base_url, api_key),
         "reasonix" => check_reasonix_config(base_url, api_key),
@@ -3127,7 +3181,8 @@ pub(crate) fn remove_additional_tool_config(tool: &str) -> Result<ToolApplyResul
         "copilot" | "grok-build" | "minimax-code" | "muse-code" | "raven" | "pi" | "cline" | "reasonix"
         | "deepseek-harness" | "open-interpreter" | "anythingllm" | "goose" | "mistral-vibe"
         | "open-design" | "kimicode" | "mimocode" | "qwencode" | "openscience" | "vibe-trading"
-        | "zcode" => restore_tool_config_from_manifest(tool),
+        | "zcode"
+        | "omp" | "crush" | "kilo" | "droid" | "openclaude" | "continue" | "prime-agent" | "jcode" => restore_tool_config_from_manifest(tool),
         _ => Err(anyhow!("unknown additional tool: {tool}")),
     }
 }

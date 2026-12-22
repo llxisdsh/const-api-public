@@ -120,6 +120,7 @@ impl UpstreamAttemptBudget {
 }
 
 pub(crate) struct ProxyShared {
+    search_routes: search_route::Routes,
     pub(crate) websocket_shutdown: tokio::sync::watch::Sender<bool>,
     pub(crate) config: Arc<ClientConfig>,
     pub(crate) live_config: Arc<crate::config::LiveClientConfig>,
@@ -244,6 +245,7 @@ impl ProxyShared {
             local_resource_owner_database_path(&crate::default_config_path()),
         );
         Self {
+            search_routes: search_route::Routes::default(),
             websocket_shutdown: tokio::sync::watch::Sender::new(false),
             config: Arc::new(config),
             live_config,
@@ -684,6 +686,24 @@ pub(crate) async fn proxy_request(
         }
         return Ok(warp::reply::json(&crate::surface::surface_manifest()).into_response());
     }
+    if path_str == search_route::PATH {
+        return Ok(error_response(StatusCode::NOT_FOUND, "not found"));
+    }
+    if path_str == crate::web_search::SUPPLIER_PATH {
+        let config = shared.config_snapshot();
+        if method != warp::http::Method::POST || config.api_key.trim().is_empty()
+            || !local_proxy_header_authorized(&headers, config.api_key.trim())
+        {
+            return Ok(error_response(StatusCode::FORBIDDEN, "Web search requires a POST with the local API key"));
+        }
+        let Some(_activity) = crate::update_activity::try_begin_proxy_request() else {
+            return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE, "Client update in progress"));
+        };
+        return Ok(match search_route::skill(&shared, &body).await {
+            Some(results) => warp::reply::json(&results).into_response(),
+            None => error_response(StatusCode::SERVICE_UNAVAILABLE, "No supplier search results"),
+        });
+    }
     if !is_local_proxy_api_path(path_str) {
         return Ok(error_response(StatusCode::NOT_FOUND, "not found"));
     }
@@ -949,6 +969,7 @@ pub(crate) async fn proxy_request(
         headers.remove(warp::http::header::IF_NONE_MATCH);
         headers.remove(warp::http::header::IF_MODIFIED_SINCE);
     }
+    let route_started = tokio::time::Instant::now();
     let response = match forward_with_failover_with_query_presence(
         method,
         if desktop_models.is_some() { "/v1/models" } else { path_str },
@@ -979,6 +1000,22 @@ pub(crate) async fn proxy_request(
         &request_body_for_log,
         response.status(),
     );
+    // Classify before the optional debug logger rebuilds the response and drops
+    // its local execution evidence. Keep the original refusal in diagnostics.
+    let public_miss = response.extensions().get::<agent_search::PublicSearchMiss>().is_some();
+    let search_helper = if member.is_some() {
+        None
+    } else if public_miss {
+        agent_search::missed_helper(
+            &method_for_log, path_str, &request_headers_for_log, &request_body_for_log,
+        )
+    } else if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
+        agent_search::refused_helper(
+            &request_headers_for_log, &request_body_for_log, &response,
+        )
+    } else {
+        None
+    };
     let response = append_raw_proxy_exchange_log_and_rebuild_response(
         &method_for_log,
         &path_for_log,
@@ -988,7 +1025,19 @@ pub(crate) async fn proxy_request(
         response,
     )
     .await;
-    let response = if response.status().is_success() {
+    let response = if let Some(mut helper) = search_helper {
+        if public_miss {
+            helper.resolve_miss(response, route_started).await
+        } else {
+            let agent = helper.agent.take();
+            helper.resolve(async |query: &str| {
+                crate::web_search::search(query, &[], async |q: &str, sources: &str| {
+                    if request_uses_local(&request_headers_for_log) { return None; }
+                    search_route::lookup(&shared, agent.as_ref()?, q, sources).await
+                }).await
+            }).await
+        }
+    } else if response.status().is_success() {
         match (member, lan_share_metering) {
             (Some(member), Some(metering)) => meter_lan_share_response(
                 response,
@@ -1238,6 +1287,8 @@ fn infer_tool_from_headers(headers: &warp::http::HeaderMap) -> &'static str {
         .to_ascii_lowercase();
     if ua.contains("codex") {
         "codex"
+    } else if ua.contains("workbuddy") {
+        "workbuddy"
     } else if ua.contains("claude") {
         "claude"
     } else if ua.contains("gemini") {
@@ -1279,36 +1330,26 @@ pub(crate) async fn forward_with_failover(
     .await
 }
 
-impl DevRequestRoute {
-    fn skips_local(self, headers: &warp::http::HeaderMap) -> bool {
-        match self {
-            Self::PlatformOnly => true,
-            Self::LocalOnly => false,
-            Self::Auto => routing_header_enabled(headers, SKIP_LOCAL_SHORT_CIRCUIT_HEADER),
-        }
-    }
-
-    fn requests_local(self, headers: &warp::http::HeaderMap) -> bool {
-        match self {
-            Self::PlatformOnly => false,
-            Self::LocalOnly => true,
-            Self::Auto => routing_header_enabled(headers, USE_LOCAL_SHORT_CIRCUIT_HEADER),
-        }
-    }
+fn request_skips_local(headers: &warp::http::HeaderMap) -> bool {
+    routing_header_enabled(headers, SKIP_LOCAL_SHORT_CIRCUIT_HEADER)
 }
 
+fn request_uses_local(headers: &warp::http::HeaderMap) -> bool {
+    routing_header_enabled(headers, USE_LOCAL_SHORT_CIRCUIT_HEADER)
+}
 fn routing_header_enabled(headers: &warp::http::HeaderMap, name: &str) -> bool {
     headers.get(name).and_then(|value| value.to_str().ok())
         .is_some_and(|value| matches!(value, "1" | "true" | "yes"))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_with_failover_with_query_presence(
     method: warp::http::Method,
     path: &str,
     raw_query: &str,
     has_query: bool,
     mut headers: warp::http::HeaderMap,
-    body: bytes::Bytes,
+    mut body: bytes::Bytes,
     config: &ClientConfig,
     shared: &Arc<ProxyShared>,
     platform_allowed: bool,
@@ -1317,13 +1358,8 @@ async fn forward_with_failover_with_query_presence(
     if let Some(response) = try_platform_voice_hangup(&method, path, &headers, shared).await {
         return Ok(response);
     }
-    // The Dev override belongs to the consumer. Management traffic and LAN
-    // members retain their own authentication and routing rules.
-    let route = if platform_allowed && !path.starts_with("/api/") {
-        config.development_request_route
-    } else {
-        DevRequestRoute::Auto
-    };
+    let is_management_api = path.starts_with("/api/");
+    let platform_only = !is_management_api && request_skips_local(&headers);
     let api_route = crate::surface::resolve_api_route(method.as_str(), path, false);
     let is_model_catalog = api_route.as_ref()
         .is_some_and(|route| route.operation == crate::surface::ApiOperation::ListModels);
@@ -1331,7 +1367,15 @@ async fn forward_with_failover_with_query_presence(
     // Ordinary discovery and execution still obey the selected supply scope.
     let tool_config_catalog = is_model_catalog && headers.get(crate::model_discovery::CATALOG_HEADER)
         .is_some_and(|view| view == crate::model_discovery::TOOL_CONFIG_VIEW);
-    let platform_allowed = platform_allowed && (route != DevRequestRoute::LocalOnly || tool_config_catalog);
+    let local_only_request = !is_management_api && request_uses_local(&headers);
+    let platform_supply_paused = !is_management_api
+        && (!config.platform_supply_enabled || local_only_request);
+    // A local-only probe must not read a platform snapshot, even when using
+    // the tool catalog view. A paused marketplace may still supply admin rules.
+    let owner_request = platform_allowed;
+    let platform_allowed = platform_allowed
+        && !local_only_request
+        && (!platform_supply_paused || tool_config_catalog);
     let platform_api_key = if platform_allowed {
         shared
             .platform_api_key
@@ -1342,20 +1386,49 @@ async fn forward_with_failover_with_query_presence(
         String::new()
     };
     let platform_authenticated = !platform_api_key.trim().is_empty();
-    if route == DevRequestRoute::PlatformOnly && !platform_authenticated {
+    if platform_only && platform_supply_paused {
+        return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE, "the Model Marketplace is disabled for this request"));
+    }
+    if platform_only && !platform_authenticated {
         return Ok(error_response(StatusCode::UNAUTHORIZED, "sign in to use the platform-only request route"));
     }
+    let mut voice_call_fallback_local_only = false;
     if platform_allowed && is_platform_voice_call(&method, path) {
-        if let Some(response) = try_platform_voice_call(path, raw_query, &headers, &body, config, shared).await? {
-            return Ok(response);
+        match try_platform_voice_call(path, raw_query, &headers, &body, config, shared).await? {
+            PlatformVoiceCallOutcome::Handled(response) => return Ok(response),
+            PlatformVoiceCallOutcome::FallbackToLocal => {
+                voice_call_fallback_local_only = true;
+            }
+            PlatformVoiceCallOutcome::LocalPreferred => {}
         }
     }
-    let local_request_allowed = !path.starts_with("/api/") && !route.skips_local(&headers);
-    if route == DevRequestRoute::PlatformOnly && api_route.as_ref().is_some_and(|api_route| {
+    let local_request_allowed = !is_management_api && !platform_only;
+    // Selection, ownership, quotas and the executor must all inspect the same JSON.
+    // The platform transport negotiates its own compression after routing.
+    let model_route = api_route.as_ref().is_some_and(|route| uses_model_routing(route.operation));
+    if model_route && headers.contains_key(warp::http::header::CONTENT_ENCODING) {
+        body = match crate::outgoing_secrets::decoded_prompt(&headers, &body) {
+            Ok(decoded) => decoded,
+            Err(reason) => return Ok(error_response(StatusCode::BAD_REQUEST, reason)),
+        };
+        headers.remove(warp::http::header::CONTENT_ENCODING);
+        headers.remove(warp::http::header::CONTENT_LENGTH);
+    }
+    if method == warp::http::Method::POST
+        && path == "/v1/responses"
+        && let Some(stripped) = maybe_strip_codex_implicit_web_search_body(&headers, &body, true)
+    {
+        body = stripped;
+        headers.remove(warp::http::header::CONTENT_ENCODING);
+        headers.remove(warp::http::header::CONTENT_LENGTH);
+    }
+    let request_owned_locally = api_route.as_ref().is_some_and(|api_route| {
         shared.local_resource_owners.owns_request_resource(api_route, path, &body)
-    }) {
+    });
+    if platform_only && request_owned_locally {
         return Ok(error_response(StatusCode::CONFLICT, "the referenced resource belongs to a local channel"));
     }
+    let local_resource_owned = local_request_allowed && request_owned_locally;
     let video_create = api_route.as_ref().is_some_and(|route| route.operation == crate::surface::ApiOperation::VideosCreate);
     let check_local_generation = local_request_allowed && api_route.as_ref()
         .is_some_and(|route| matches!(route.operation, crate::surface::ApiOperation::ChatCompletions
@@ -1364,9 +1437,7 @@ async fn forward_with_failover_with_query_presence(
     let anthropic_message = method == warp::http::Method::POST
         && matches!(path, "/anthropic/v1/messages" | "/anthropic/v1/messages/count_tokens");
     if check_local_generation || anthropic_message {
-        let decoded = (anthropic_message && headers.contains_key(warp::http::header::CONTENT_ENCODING))
-            .then(|| crate::outgoing_secrets::decoded_prompt(&headers, &body).ok()).flatten();
-        if let Some(model) = request_model_from_body(decoded.as_ref().unwrap_or(&body))
+        if let Some(model) = request_model_from_body(&body)
             .or_else(|| requested_model_from_body_or_path("{}", path)) {
             if anthropic_message && crate::tool_model_mapping::is_picker_alias(&model) {
                 return local_surface_error_response(crate::surface::ApiSurface::Anthropic, StatusCode::BAD_REQUEST,
@@ -1381,12 +1452,40 @@ async fn forward_with_failover_with_query_presence(
         }
     }
     let requires_local_backend = api_route.as_ref().is_some_and(|route| crate::surface::api_operation_requires_local_backend(route.operation));
+    let has_local_before_platform =
+        config_has_enabled_local_in_band(config, LocalPriorityBand::BeforePlatform);
+    let has_local_after_platform =
+        config_has_enabled_local_in_band(config, LocalPriorityBand::AfterPlatform);
+    let local_only_mode = requires_local_backend
+        || local_resource_owned
+        || voice_call_fallback_local_only
+        || !platform_authenticated;
     let local_first = local_request_allowed
-        && (requires_local_backend
-            || route.requests_local(&headers)
-            || config.prefer_local_supply
-            || !platform_authenticated);
-    let local_after_platform = local_request_allowed && platform_authenticated && !local_first;
+        && (local_only_mode || has_local_before_platform);
+    let pre_platform_local_band = if local_request_allowed {
+        if local_only_mode {
+            Some(LocalPriorityBand::All)
+        } else if has_local_before_platform {
+            Some(LocalPriorityBand::BeforePlatform)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let post_platform_local_band = if local_request_allowed
+        && platform_authenticated
+        && !local_only_mode
+        && has_local_after_platform
+    {
+        Some(LocalPriorityBand::AfterPlatform)
+    } else {
+        None
+    };
+    let local_after_platform = post_platform_local_band.is_some();
+    let remember_search = owner_request
+        && api_route.as_ref().is_some_and(|r| !matches!(r.operation,
+            crate::surface::ApiOperation::CountTokens | crate::surface::ApiOperation::ResponsesInputTokens));
     let model_control_route = api_route.filter(|route| {
             matches!(
                 route.operation,
@@ -1416,7 +1515,18 @@ async fn forward_with_failover_with_query_presence(
     }
     if let Some(route) = model_control_route.as_ref() {
         let local_has_model = route.operation == crate::surface::ApiOperation::GetModel
-            && local_model_for_route(config, route, &local_model_entries).is_some();
+            && if platform_authenticated && !local_only_mode {
+                let ready =
+                    ready_local_channel_ids.get_or_insert_with(|| shared.ready_local_channel_ids());
+                let before_entries = local_model_entries_in_band(
+                    config,
+                    ready,
+                    LocalPriorityBand::BeforePlatform,
+                );
+                local_model_for_route(config, route, &before_entries).is_some()
+            } else {
+                local_model_for_route(config, route, &local_model_entries).is_some()
+            };
         if local_request_allowed && (!platform_authenticated || (local_first && local_has_model)) {
             return local_model_control_response(config, route, &local_model_entries, compact_catalog, "fallback");
         }
@@ -1436,20 +1546,27 @@ async fn forward_with_failover_with_query_presence(
 
     // Same-model channel failover is independent of optional cross-model
     // substitution. The staged router gates only its compatibility stage.
-    if (local_request_allowed || route == DevRequestRoute::PlatformOnly)
-        && model_request_uses_fidelity_stages(&method, path, &body)
+    if model_route && !is_management_api
+        && requested_model_from_body_or_path(&String::from_utf8_lossy(&body), path)
+            .is_some_and(|model| !model.trim().is_empty())
     {
         use ModelSupplyScope::{Local, Platform};
-        let scopes: &[ModelSupplyScope] = if route == DevRequestRoute::PlatformOnly {
-            &[Platform]
-        } else if !platform_authenticated {
-            &[Local]
-        } else if local_first {
-            &[Local, Platform]
+        let mut scopes = Vec::with_capacity(3);
+        if platform_only {
+            scopes.push(Platform);
+        } else if local_only_mode {
+            scopes.push(Local(LocalPriorityBand::All));
         } else {
-            &[Platform, Local]
-        };
-        return forward_model_request_by_fidelity(
+            if has_local_before_platform {
+                scopes.push(Local(LocalPriorityBand::BeforePlatform));
+            }
+            scopes.push(Platform);
+            if has_local_after_platform {
+                scopes.push(Local(LocalPriorityBand::AfterPlatform));
+            }
+        }
+        let agent = remember_search.then(|| search_route::Agent::from_request(&headers, &body)).flatten();
+        let mut result = forward_model_request_by_fidelity(
             method,
             path,
             raw_query,
@@ -1459,17 +1576,34 @@ async fn forward_with_failover_with_query_presence(
             config,
             shared,
             &platform_api_key,
-            scopes,
+            &scopes,
         )
         .await;
+        if let (Some(agent), Ok(response)) = (agent, &mut result)
+            && response.status().is_success()
+        {
+            shared.search_routes.observe(agent, response.extensions_mut().remove::<search_route::Grant>());
+        }
+        return result;
     }
 
     let mut local_err: Option<anyhow::Error> = None;
     let mut local_server_response: Option<warp::reply::Response> = None;
-    if local_first && !is_model_control {
+    let mut non_fidelity_price_tracker = InputPriceBlockTracker::for_request(config, &method, path, &body);
+    if let Some(pre_band) = pre_platform_local_band.filter(|_| !is_model_control) {
         let ready = ready_local_channel_ids.get_or_insert_with(|| shared.ready_local_channel_ids());
-        if let Some(result) = forward_ready_local_channel(
-            config, path, raw_query, has_query, &method, &headers, &body, ready, shared,
+        if let Some(result) = forward_ready_local_channel_in_band(
+            config,
+            path,
+            raw_query,
+            has_query,
+            &method,
+            &headers,
+            &body,
+            ready,
+            shared,
+            pre_band,
+            &mut non_fidelity_price_tracker,
         )
         .await
         {
@@ -1483,13 +1617,13 @@ async fn forward_with_failover_with_query_presence(
                     return Ok(resp);
                 }
                 Ok(resp) => {
-                    if requires_local_backend || !platform_authenticated {
+                    if local_only_mode {
                         return Ok(resp);
                     }
                     local_server_response = Some(resp);
                 }
                 Err(err) => {
-                    if requires_local_backend || !platform_authenticated || (video_create && !matches!(
+                    if local_only_mode || (video_create && !matches!(
                         local_execution_error_retry_scope(&err, false, path), LocalRouteRetryScope::Preflight | LocalRouteRetryScope::AdmissionCapacity)) {
                         return Err(err);
                     }
@@ -1497,7 +1631,10 @@ async fn forward_with_failover_with_query_presence(
                 }
             }
         }
-        if requires_local_backend || !platform_authenticated {
+        if local_only_mode {
+            if let Some(response) = non_fidelity_price_tracker.build_response(path, &body) {
+                return Ok(response);
+            }
             return Ok(error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 if requires_local_backend {
@@ -1512,17 +1649,31 @@ async fn forward_with_failover_with_query_presence(
     // Keep local models usable on a failed settings read. Restricted injection
     // must distinguish that failure from an intentionally empty admin list.
     let missing_policy_source = if tool_config_catalog && platform_authenticated { "unavailable" } else { "fallback" };
-    let endpoint_count = config
-        .endpoints
-        .iter()
-        .filter(|e| e.enabled && !e.base_url.trim().is_empty())
-        .count();
+    let endpoint_count = if platform_allowed {
+        config
+            .endpoints
+            .iter()
+            .filter(|e| e.enabled && !e.base_url.trim().is_empty())
+            .count()
+    } else {
+        0
+    };
     if endpoint_count == 0 {
-        if local_after_platform && !is_model_control {
+        if let Some(post_band) = post_platform_local_band.filter(|_| !is_model_control) {
             let ready =
                 ready_local_channel_ids.get_or_insert_with(|| shared.ready_local_channel_ids());
-            if let Some(result) = forward_ready_local_channel(
-                config, path, raw_query, has_query, &method, &headers, &body, ready, shared,
+            if let Some(result) = forward_ready_local_channel_in_band(
+                config,
+                path,
+                raw_query,
+                has_query,
+                &method,
+                &headers,
+                &body,
+                ready,
+                shared,
+                post_band,
+                &mut non_fidelity_price_tracker,
             )
             .await
             {
@@ -1540,6 +1691,15 @@ async fn forward_with_failover_with_query_presence(
         }
         if let Some(err) = local_err {
             return Err(err);
+        }
+        if let Some(response) = non_fidelity_price_tracker.build_response(path, &body) {
+            return Ok(response);
+        }
+        if !platform_allowed {
+            return Ok(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Model Marketplace is disabled",
+            ));
         }
         return Err(anyhow!("no enabled endpoint"));
     }
@@ -1590,6 +1750,12 @@ async fn forward_with_failover_with_query_presence(
             forward.await
         };
         if let Ok(response) = response.as_ref() {
+            if let Some(tried) = response.extensions().get::<MarketTriedChannels>() {
+                let ready = ready_local_channel_ids.get_or_insert_with(|| shared.ready_local_channel_ids());
+                for id in &tried.0 {
+                    ready.remove(id);
+                }
+            }
             if is_model_catalog {
                 if matches!(
                     response.status(),
@@ -1615,6 +1781,23 @@ async fn forward_with_failover_with_query_presence(
             }
             Ok(resp) if is_model_control && !resp.status().is_success() => {
                 last_server_response = Some(resp);
+            }
+            Ok(resp) if platform_response_is_input_price_limit(&resp) => {
+                if local_after_platform && platform_response_allows_model_stage_fallback(&resp) {
+                    last_server_response = Some(resp);
+                    break;
+                }
+                if let Some(response) = local_server_response {
+                    return Ok(response);
+                }
+                if let Some(error) = local_err {
+                    return Err(error);
+                }
+                non_fidelity_price_tracker.record_platform_response(&resp);
+                if let Some(localized) = non_fidelity_price_tracker.build_response(path, &body) {
+                    return Ok(localized);
+                }
+                return Ok(resp);
             }
             Ok(resp)
                 if resp.status().is_server_error()
@@ -1680,10 +1863,20 @@ async fn forward_with_failover_with_query_presence(
             }
         }
     }
-    if local_after_platform && !is_model_control {
+    if let Some(post_band) = post_platform_local_band.filter(|_| !is_model_control) {
         let ready = ready_local_channel_ids.get_or_insert_with(|| shared.ready_local_channel_ids());
-        if let Some(result) = forward_ready_local_channel(
-            config, path, raw_query, has_query, &method, &headers, &body, ready, shared,
+        if let Some(result) = forward_ready_local_channel_in_band(
+            config,
+            path,
+            raw_query,
+            has_query,
+            &method,
+            &headers,
+            &body,
+            ready,
+            shared,
+            post_band,
+            &mut non_fidelity_price_tracker,
         )
         .await
         {
@@ -1692,6 +1885,19 @@ async fn forward_with_failover_with_query_presence(
     }
     if let Some(response) = local_server_response {
         return Ok(response);
+    }
+    if let Some(response) = last_server_response.as_ref() {
+        non_fidelity_price_tracker.record_platform_response(response);
+    }
+    if local_err.is_none()
+        && last_err.is_none()
+        && last_server_response
+            .as_ref()
+            .is_none_or(response_is_price_replaceable_route_miss)
+    {
+        if let Some(response) = non_fidelity_price_tracker.build_response(path, &body) {
+            return Ok(response);
+        }
     }
     if let Some(route) = model_control_route
         .as_ref()
@@ -1710,7 +1916,7 @@ async fn forward_with_failover_with_query_presence(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ModelSupplyScope {
-    Local,
+    Local(LocalPriorityBand),
     Platform,
 }
 
@@ -1771,12 +1977,28 @@ enum ModelRouteTerminalFailure {
 
 #[derive(Default)]
 struct ModelRouteFailures {
-    response: Option<(u8, warp::reply::Response)>,
+    response: Option<(u8, ModelSupplyScope, warp::reply::Response)>,
     error: Option<anyhow::Error>,
     balance_terminal: Option<ModelRouteTerminalFailure>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct LocalNoMatchingRoute;
+
+#[derive(Clone, Copy, Debug)]
+struct LocalCapabilityMismatch;
+
 impl ModelRouteFailures {
+    fn allows_codex_web_search_fallback(&self) -> bool {
+        if self.balance_terminal.is_some() || self.error.as_ref().is_some_and(|err| !error_allows_codex_web_search_fallback(err)) {
+            return false;
+        }
+        if let Some((_, scope, response)) = self.response.as_ref() {
+            return response_allows_codex_web_search_fallback(*scope, response);
+        }
+        true
+    }
+
     fn remember_response(
         &mut self,
         scope: ModelSupplyScope,
@@ -1795,9 +2017,9 @@ impl ModelRouteFailures {
         if self
             .response
             .as_ref()
-            .is_none_or(|(current, _)| priority > *current)
+            .is_none_or(|(current, _, _)| priority > *current)
         {
-            self.response = Some((priority, response));
+            self.response = Some((priority, scope, response));
         }
     }
 
@@ -1816,16 +2038,24 @@ impl ModelRouteFailures {
                 ModelRouteTerminalFailure::Error(error) => Err(error),
             };
         }
-        if let Some((_, response)) = self.response {
+        if let Some((_, scope, response)) = self.response {
+            if scope == ModelSupplyScope::Platform
+                && platform_response_is_input_price_limit(&response)
+                && let Some(error) = self.error
+            {
+                return Err(error);
+            }
             return Ok(response);
         }
         if let Some(error) = self.error {
             return Err(error);
         }
-        Ok(error_response(
+        let mut response = error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "no local or platform route matches the requested model and protocol",
-        ))
+        );
+        response.extensions_mut().insert(LocalNoMatchingRoute);
+        Ok(response)
     }
 }
 
@@ -1833,6 +2063,10 @@ fn model_route_failure_priority(response: &warp::reply::Response) -> u8 {
 	if platform_response_requires_local_only_fallback(response) {
 		return 110;
 	}
+    if platform_response_is_input_price_limit(response) {
+        // A price skip must not hide a failure from a route we actually tried.
+        return 5;
+    }
 	let status = response.status();
     match status {
         StatusCode::BAD_REQUEST if response.headers().get("x-const-error-code")
@@ -1847,29 +2081,194 @@ fn model_route_failure_priority(response: &warp::reply::Response) -> u8 {
     }
 }
 
-fn model_request_uses_fidelity_stages(
-    method: &warp::http::Method,
-    path: &str,
-    body: &[u8],
-) -> bool {
-    let Some(route) = crate::surface::resolve_api_route(method.as_str(), path, false) else {
-        return false;
+#[derive(Clone, Debug)]
+struct InputPriceCandidate {
+    price_usd: f64,
+    model: String,
+}
+
+fn local_request_service_mode(body: &[u8]) -> &'static str {
+    let tier = crate::supplier::top_level_json_string(body, "service_tier").unwrap_or_default();
+    match tier.trim().to_ascii_lowercase().as_str() {
+        "priority" | "fast" => "priority",
+        "ultrafast" => "ultrafast",
+        "flex" => "flex",
+        _ if crate::supplier::top_level_json_string(body, "speed")
+            .is_some_and(|speed| speed.trim().eq_ignore_ascii_case("fast")) => "fast",
+        _ => "standard",
+    }
+}
+
+fn local_route_price_endpoint_kind(route: Option<&crate::surface::ApiRoute>) -> &'static str {
+    let Some(route) = route else {
+        return "text";
     };
-    if !matches!(
-        route.operation,
-        crate::surface::ApiOperation::ChatCompletions
-            | crate::surface::ApiOperation::Responses
-            | crate::surface::ApiOperation::Messages
-            | crate::surface::ApiOperation::CountTokens
-            | crate::surface::ApiOperation::ResponsesInputTokens
-            | crate::surface::ApiOperation::GenerateContent
-            | crate::surface::ApiOperation::StreamGenerateContent
-            | crate::surface::ApiOperation::InteractionsCreate
-    ) {
+    use crate::surface::ApiOperation;
+    match route.operation {
+        ApiOperation::RealtimeCallsCreate
+        | ApiOperation::RealtimeLiveCallCreate
+        | ApiOperation::RealtimeWebSocket
+        | ApiOperation::RealtimeLiveConnect
+        | ApiOperation::RealtimeLiveWebSocket
+        | ApiOperation::RealtimeTranslationWebSocket => "realtime",
+        ApiOperation::ImagesGenerations
+        | ApiOperation::ImagesEdits
+        | ApiOperation::ImagesVariations => "image",
+        ApiOperation::VideosCreate
+        | ApiOperation::VideosRemix
+        | ApiOperation::VideosEdit
+        | ApiOperation::VideosExtend => "video",
+        ApiOperation::AudioSpeech
+        | ApiOperation::AudioTranscriptions
+        | ApiOperation::AudioTranslations => "audio",
+        ApiOperation::Embeddings | ApiOperation::EmbedContent => "embedding",
+        ApiOperation::Opaque if route.path_template.ends_with(":batchEmbedContents") => "embedding",
+        _ => "text",
+    }
+}
+
+#[derive(Default)]
+struct InputPriceBlockTracker {
+    limit_usd: Option<f64>,
+    lowest: Option<InputPriceCandidate>,
+    local: Option<crate::local_pricing::LocalInputPrices>,
+}
+
+impl InputPriceBlockTracker {
+    fn for_request(cfg: &ClientConfig, method: &warp::http::Method, path: &str, body: &[u8]) -> Self {
+        if cfg.max_input_price_usd_per_1m.is_none() {
+            return Self::default();
+        }
+        let route = crate::surface::resolve_api_route(method.as_str(), path, false);
+        if route.as_ref().is_some_and(|route| route.billing_class == crate::surface::BillingClass::None) {
+            return Self::default();
+        }
+        let endpoint = local_route_price_endpoint_kind(route.as_ref());
+        let (mode, tokens) = if endpoint == "text" {
+            (local_request_service_mode(body), crate::context_capacity::Requirement::for_request(path, body).input_tokens)
+        } else {
+            ("standard", 0)
+        };
+        Self::new(cfg, endpoint, mode, tokens)
+    }
+
+    fn new(cfg: &ClientConfig, endpoint: &'static str, mode: &'static str, tokens: u64) -> Self {
+        let limit_usd = cfg.max_input_price_usd_per_1m;
+        Self {
+            limit_usd,
+            local: limit_usd.map(|_| crate::local_pricing::LocalInputPrices::new(endpoint, mode, tokens)),
+            lowest: None,
+        }
+    }
+
+    // Run only after model, protocol, capacity and route eligibility checks.
+    // A skipped channel has not been claimed or attempted.
+    fn allows_local(&mut self, channel: &ChannelConfig, model: &str) -> bool {
+        let Some(prices) = &self.local else { return true };
+        // A model-less request does not establish the channel's default model
+        // as the billed identity (for example, a server-managed Realtime call).
+        if model.trim().is_empty() { return true; }
+        let upstream = channel_upstream_model_for_request(channel, Some(model));
+        let Some(price) = prices.price(channel, model, &upstream) else { return true };
+        !self.record(price, model)
+    }
+
+    fn rejection_message(&self, requested_model: &str) -> Option<String> {
+        let lowest = self.lowest.as_ref()?;
+        Some(crate::local_pricing::format_input_price_limit_message(
+            requested_model, self.limit_usd?, lowest.price_usd, &lowest.model,
+            crate::local_pricing::current_display_cny_per_usd(),
+        ))
+    }
+
+    fn record(&mut self, price_usd: f64, model: &str) -> bool {
+        let Some(limit) = self.limit_usd else { return false };
+        if !crate::local_pricing::input_price_exceeds_limit(price_usd, limit) {
+            return false;
+        }
+        if self
+            .lowest
+            .as_ref()
+            .is_none_or(|current| price_usd < current.price_usd)
+        {
+            self.lowest = Some(InputPriceCandidate {
+                price_usd,
+                model: model.trim().to_string(),
+            });
+        }
+        true
+    }
+
+    fn record_platform_response(&mut self, response: &warp::reply::Response) {
+        if !platform_response_is_input_price_limit(response) {
+            return;
+        }
+        let Some(price_usd) = response
+            .headers()
+            .get(crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_USD_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+        else {
+            return;
+        };
+        let model = response
+            .headers()
+            .get(crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_MODEL_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .unwrap_or_default();
+        self.record(price_usd, model);
+    }
+
+    fn build_response(&self, path: &str, body: &[u8]) -> Option<warp::reply::Response> {
+        let limit_usd = self.limit_usd?;
+        let lowest = self.lowest.as_ref()?;
+        let body_text = String::from_utf8_lossy(body);
+        let requested_model = requested_model_from_body_or_path(&body_text, path)
+            .unwrap_or_else(|| lowest.model.clone());
+        Some(crate::local_pricing::build_input_price_limit_response(
+            path,
+            &requested_model,
+            limit_usd,
+            lowest.price_usd,
+            &lowest.model,
+            crate::local_pricing::current_display_cny_per_usd(),
+        ))
+    }
+}
+
+fn platform_response_is_input_price_limit(response: &warp::reply::Response) -> bool {
+    response
+        .headers()
+        .get(PLATFORM_ERROR_CODE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("input_price_limit_exceeded"))
+}
+
+fn response_is_price_replaceable_route_miss(response: &warp::reply::Response) -> bool {
+    if platform_response_is_input_price_limit(response) {
+        return true;
+    }
+    if response.status() != StatusCode::SERVICE_UNAVAILABLE {
         return false;
     }
-    let body = String::from_utf8_lossy(body);
-    requested_model_from_body_or_path(&body, path).is_some_and(|model| !model.trim().is_empty())
+    response
+        .headers()
+        .get(PLATFORM_ERROR_CODE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .is_some_and(|code| {
+            code.eq_ignore_ascii_case("no_supplier_channel")
+                || code.eq_ignore_ascii_case("no_supplier_route")
+                || code.eq_ignore_ascii_case("no_supplier_surface")
+                || code.eq_ignore_ascii_case("provider_select_failed")
+        })
+}
+
+fn uses_model_routing(operation: crate::surface::ApiOperation) -> bool {
+    use crate::surface::ApiOperation::*;
+    matches!(operation, ChatCompletions | Responses | Messages | CountTokens | ResponsesInputTokens
+        | GenerateContent | StreamGenerateContent | InteractionsCreate)
 }
 
 fn local_model_route_affinity_key(
@@ -1909,6 +2308,12 @@ fn local_model_route_preference_context(
     std::hash::Hash::hash(&config.account_platform_id, &mut fingerprint);
     std::hash::Hash::hash(&config.account_user_id, &mut fingerprint);
     std::hash::Hash::hash(&config.registry_version, &mut fingerprint);
+    std::hash::Hash::hash(
+        &config.max_input_price_usd_per_1m.map(f64::to_bits),
+        &mut fingerprint,
+    );
+    std::hash::Hash::hash(&effective_platform_priority_rank(config), &mut fingerprint);
+    std::hash::Hash::hash(&config.platform_supply_enabled, &mut fingerprint);
     if let Some(profile_key) = crate::model_compatibility::model_compatibility_profile_key(
         &config.account_platform_id,
         &config.account_user_id,
@@ -1934,6 +2339,9 @@ fn local_model_route_preference_context(
     for channel in &config.channels {
         std::hash::Hash::hash(&channel.id, &mut fingerprint);
         std::hash::Hash::hash(&channel.v2.local_priority, &mut fingerprint);
+        if config.max_input_price_usd_per_1m.is_some() {
+            std::hash::Hash::hash(&channel.price_ratio.to_bits(), &mut fingerprint);
+        }
         std::hash::Hash::hash(&channel.enabled, &mut fingerprint);
         std::hash::Hash::hash(&channel.source_driver(), &mut fingerprint);
         std::hash::Hash::hash(&channel.api_format, &mut fingerprint);
@@ -2007,6 +2415,14 @@ fn attach_local_model_failure_evidence(
         == Some(false)
     {
         response.extensions_mut().insert(LocalRetryForbidden);
+    } else if payload.get("safe_to_retry_other_channel").and_then(serde_json::Value::as_bool)
+        == Some(true)
+        && payload
+            .get("error_kind")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("capability_mismatch"))
+    {
+        response.extensions_mut().insert(LocalCapabilityMismatch);
     }
     if payload
         .get("error_kind")
@@ -2071,6 +2487,182 @@ fn local_response_upstream_status(response: &warp::reply::Response) -> StatusCod
         .unwrap_or_else(|| response.status())
 }
 
+fn is_codex_hosted_web_search_tool_type(tool_type: &str) -> bool {
+    let tool_type = tool_type.trim();
+    tool_type == "web_search"
+        || tool_type == "web_search_preview"
+        || tool_type.starts_with("web_search_")
+}
+
+fn tool_entry_is_codex_web_search(item: &serde_json::Value) -> bool {
+    item.get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(is_codex_hosted_web_search_tool_type)
+}
+
+fn has_codex_implicit_web_search(value: &serde_json::Value) -> bool {
+    let Some(tools) = value.get("tools").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    if !tools.iter().any(tool_entry_is_codex_web_search) {
+        return false;
+    }
+    if let Some(tool_choice) = value.get("tool_choice") {
+        if tool_choice.as_str() == Some("required") && tools.iter().all(tool_entry_is_codex_web_search)
+        {
+            return false;
+        }
+        if let Some(tool_choice) = tool_choice.as_object()
+            && let Some(choice_type) = tool_choice.get("type").and_then(serde_json::Value::as_str)
+        {
+            if is_codex_hosted_web_search_tool_type(choice_type) {
+                return false;
+            }
+            if choice_type == "allowed_tools"
+                && let Some(allowed) = tool_choice.get("tools").and_then(serde_json::Value::as_array)
+                && !allowed.is_empty()
+                && allowed.iter().all(tool_entry_is_codex_web_search)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn strip_codex_implicit_web_search_value(value: &mut serde_json::Value) -> bool {
+    if !has_codex_implicit_web_search(value) {
+        return false;
+    }
+    let serde_json::Value::Object(object) = value else { return false };
+    let Some(serde_json::Value::Array(tools)) = object.get_mut("tools") else { return false };
+    tools.retain(|item| !tool_entry_is_codex_web_search(item));
+    if tools.is_empty() {
+        object.remove("tools");
+        object.remove("parallel_tool_calls");
+    }
+    if let Some(tool_choice) = object.get_mut("tool_choice").and_then(serde_json::Value::as_object_mut)
+        && tool_choice.get("type").and_then(serde_json::Value::as_str) == Some("allowed_tools")
+        && let Some(allowed) = tool_choice.get_mut("tools").and_then(serde_json::Value::as_array_mut)
+    {
+        allowed.retain(|item| !tool_entry_is_codex_web_search(item));
+    }
+    let mut include_empty = false;
+    if let Some(include) = object.get_mut("include").and_then(serde_json::Value::as_array_mut) {
+        include.retain(|item| item.as_str() != Some("web_search_call.action.sources"));
+        include_empty = include.is_empty();
+    }
+    if include_empty {
+        object.remove("include");
+    }
+    true
+}
+
+pub(crate) fn maybe_strip_codex_implicit_web_search_body(
+    headers: &warp::http::HeaderMap,
+    body: &bytes::Bytes,
+    only_non_openai: bool,
+) -> Option<bytes::Bytes> {
+    if !crate::codex_identity::codex_request_is_native(Some(headers)) {
+        return None;
+    }
+    if !body
+        .windows(b"web_search".len())
+        .any(|window| window == b"web_search")
+    {
+        return None;
+    }
+    let mut value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    if only_non_openai {
+        let model = value
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty())?;
+        if crate::tool_model_metadata::catalog_model_is_openai(model) {
+            return None;
+        }
+    }
+    if !strip_codex_implicit_web_search_value(&mut value) {
+        return None;
+    }
+    serde_json::to_vec(&value).ok().map(bytes::Bytes::from)
+}
+
+fn response_allows_codex_web_search_fallback(
+    scope: ModelSupplyScope,
+    response: &warp::reply::Response,
+) -> bool {
+    if platform_response_is_balance_rejection(response)
+        || platform_response_is_input_price_limit(response)
+        || platform_response_requires_local_only_fallback(response)
+    {
+        return false;
+    }
+    match scope {
+        ModelSupplyScope::Local(_) => {
+            if response.extensions().get::<LocalRetryForbidden>().is_some() {
+                return false;
+            }
+            match response.status() {
+                StatusCode::SERVICE_UNAVAILABLE => {
+                    response.extensions().get::<LocalNoMatchingRoute>().is_some()
+                }
+                StatusCode::UNPROCESSABLE_ENTITY => {
+                    response.extensions().get::<LocalCapabilityMismatch>().is_some()
+                }
+                _ => false,
+            }
+        }
+        ModelSupplyScope::Platform => {
+            // A bare 422 may be a post-dispatch rejection unrelated to search.
+            // Only the server can attest that replaying this request is safe.
+            if !response.headers().get(PLATFORM_MODEL_FALLBACK_SAFE_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+            {
+                return false;
+            }
+            match response.status() {
+                StatusCode::SERVICE_UNAVAILABLE => response_is_price_replaceable_route_miss(response),
+                StatusCode::UNPROCESSABLE_ENTITY => response.headers()
+                    .get(PLATFORM_ERROR_CODE_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|code| matches!(code.trim(),
+                        "capability_mismatch" | "unsupported_required_feature" | "supplier_rejected_request")),
+                _ => false,
+            }
+        }
+    }
+}
+
+fn error_allows_codex_web_search_fallback(error: &anyhow::Error) -> bool {
+    if crate::upstream_transport::is_ambiguous_transport_error(error) {
+        return false;
+    }
+    crate::supplier::structured_capability_mismatch(&error.to_string()).is_some_and(|payload| {
+        payload
+            .get("safe_to_retry_other_channel")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+    })
+}
+
+fn result_allows_codex_web_search_fallback(
+    scope: ModelSupplyScope,
+    result: &Result<warp::reply::Response>,
+) -> bool {
+    match result {
+        Ok(response) => response_allows_codex_web_search_fallback(scope, response),
+        Err(error) => error_allows_codex_web_search_fallback(error),
+    }
+}
+
+enum FidelityRunOutcome {
+    Done(Result<warp::reply::Response>),
+    RetryWithoutCodexWebSearch(bytes::Bytes),
+}
+
 async fn forward_model_request_by_fidelity(
     method: warp::http::Method,
     path: &str,
@@ -2083,12 +2675,83 @@ async fn forward_model_request_by_fidelity(
     platform_api_key: &str,
     scopes: &[ModelSupplyScope],
 ) -> Result<warp::reply::Response> {
-	let mut failures = ModelRouteFailures::default();
-    let mut platform_routes_blocked = false;
     let mut budget = UpstreamAttemptBudget::default();
+    let allow_codex_web_search_fallback = method == warp::http::Method::POST
+        && path == "/v1/responses"
+        && crate::codex_identity::codex_request_is_native(Some(&headers));
+    match forward_model_request_by_fidelity_once(
+        method.clone(),
+        path,
+        raw_query,
+        has_query,
+        headers.clone(),
+        body.clone(),
+        config,
+        shared,
+        platform_api_key,
+        scopes,
+        allow_codex_web_search_fallback,
+        &mut budget,
+    )
+    .await
+    {
+        FidelityRunOutcome::Done(result) if budget.remaining == MODEL_REQUEST_MAX_UPSTREAM_ATTEMPTS => {
+            agent_search::record_unused_budget(&method, path, &headers, result)
+        }
+        FidelityRunOutcome::Done(result) => result,
+        FidelityRunOutcome::RetryWithoutCodexWebSearch(stripped) => {
+            let mut retry_headers = headers;
+            retry_headers.remove(warp::http::header::CONTENT_ENCODING);
+            retry_headers.remove(warp::http::header::CONTENT_LENGTH);
+            match forward_model_request_by_fidelity_once(
+                method,
+                path,
+                raw_query,
+                has_query,
+                retry_headers,
+                stripped,
+                config,
+                shared,
+                platform_api_key,
+                scopes,
+                false,
+                &mut budget,
+            )
+            .await
+            {
+                FidelityRunOutcome::Done(result) => result,
+                FidelityRunOutcome::RetryWithoutCodexWebSearch(_) => {
+                    unreachable!("fallback pass disables recursive web_search retry")
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_model_request_by_fidelity_once(
+    method: warp::http::Method,
+    path: &str,
+    raw_query: &str,
+    has_query: bool,
+    headers: warp::http::HeaderMap,
+    body: bytes::Bytes,
+    config: &ClientConfig,
+    shared: &Arc<ProxyShared>,
+    platform_api_key: &str,
+    scopes: &[ModelSupplyScope],
+    allow_codex_web_search_fallback: bool,
+    budget: &mut UpstreamAttemptBudget,
+) -> FidelityRunOutcome {
+	let mut failures = ModelRouteFailures::default();
+    let mut price_tracker = InputPriceBlockTracker::for_request(config, &method, path, &body);
+    let mut platform_routes_blocked = false;
     let mut attempted_local_routes = HashSet::new();
     let mut capacity_excluded_local_channels = HashSet::new();
-    let affinity_key = if scopes.contains(&ModelSupplyScope::Local) {
+    let has_local_scope = scopes
+        .iter()
+        .any(|scope| matches!(scope, ModelSupplyScope::Local(_)));
+    let affinity_key = if has_local_scope {
         local_model_route_affinity_key(path, &headers, &body).unwrap_or_default()
     } else {
         String::new()
@@ -2096,7 +2759,7 @@ async fn forward_model_request_by_fidelity(
     let preference_context = (!affinity_key.is_empty()).then(|| local_model_route_preference_context(
         config,
         !platform_api_key.trim().is_empty(),
-        scopes.first() == Some(&ModelSupplyScope::Local),
+        matches!(scopes.first(), Some(ModelSupplyScope::Local(_))),
     ));
     let preferred_local_route = preference_context.and_then(|context| {
         shared.preferred_local_model_route(&affinity_key, context, now_unix())
@@ -2107,7 +2770,7 @@ async fn forward_model_request_by_fidelity(
 
     for match_mode in [ModelMatchMode::ExactOnly, ModelMatchMode::CompatibleOnly] {
         if match_mode == ModelMatchMode::CompatibleOnly {
-            if !config.allow_model_equivalence {
+            if !config.allow_model_substitution {
                 break;
             }
             // An unknown local owner may be looked up on the platform, but an
@@ -2119,18 +2782,21 @@ async fn forward_model_request_by_fidelity(
                 break;
             }
         }
+        // A market dispatch and its local fallback can name the same channel.
+        // Exclude it only in this model stage, never in a later request.
+        let mut market_tried = HashSet::new();
 		for &scope in scopes {
 			if matches!(scope, ModelSupplyScope::Platform) && platform_routes_blocked {
 				continue;
 			}
             if !budget.available() {
-                return failures.finish();
+                return FidelityRunOutcome::Done(failures.finish());
             }
-            if scope == ModelSupplyScope::Local {
+            if let ModelSupplyScope::Local(band) = scope {
                 // Keep a stable session on its last successful local channel
                 // within the current match/supply stage. A compatible sticky
                 // route must not skip exact models, and a local sticky route
-                // must not turn platform-first into local-first.
+                // must not jump ahead of higher-priority local or platform tiers.
                 if let Some(preferred_route) = preferred_local_route.as_deref() {
                     let preferred_attempt = attempt_local_model_route(
                         config,
@@ -2142,28 +2808,39 @@ async fn forward_model_request_by_fidelity(
                         &body,
                         shared,
                         match_mode,
+                        band,
                         Some(preferred_route),
                         &affinity_key,
                         preference_context,
                         &mut attempted_local_routes,
                         &mut capacity_excluded_local_channels,
-                        &mut budget,
+                        &market_tried,
+                        &mut price_tracker,
+                        budget,
                     )
                     .await;
                     if let Some(result) = apply_model_route_attempt(
                         preferred_attempt,
-                        ModelSupplyScope::Local,
+                        scope,
                         &mut failures,
                     ) {
-                        return result;
+                        if allow_codex_web_search_fallback && budget.available() && !platform_routes_blocked
+                            && match_mode == ModelMatchMode::ExactOnly
+                            && result_allows_codex_web_search_fallback(scope, &result)
+                            && let Some(stripped) =
+                                maybe_strip_codex_implicit_web_search_body(&headers, &body, false)
+                        {
+                            return FidelityRunOutcome::RetryWithoutCodexWebSearch(stripped);
+                        }
+                        return FidelityRunOutcome::Done(result);
                     }
                     if !budget.available() {
-                        return failures.finish();
+                        return FidelityRunOutcome::Done(failures.finish());
                     }
                 }
             }
             let attempt = match scope {
-                ModelSupplyScope::Local => {
+                ModelSupplyScope::Local(band) => {
                     attempt_local_model_route(
                         config,
                         path,
@@ -2174,12 +2851,15 @@ async fn forward_model_request_by_fidelity(
                         &body,
                         shared,
                         match_mode,
+                        band,
                         None,
                         &affinity_key,
                         preference_context,
                         &mut attempted_local_routes,
                         &mut capacity_excluded_local_channels,
-                        &mut budget,
+                        &market_tried,
+                        &mut price_tracker,
+                        budget,
                     )
                     .await
                 }
@@ -2200,11 +2880,22 @@ async fn forward_model_request_by_fidelity(
                         shared,
                         platform_api_key,
                         platform_mode,
-                        &mut budget,
+                        budget,
+                        &mut market_tried,
                     )
                     .await
                 }
             };
+            if matches!(scope, ModelSupplyScope::Platform) {
+                match &attempt {
+                    ModelRouteAttempt::RetryResponse(response)
+                    | ModelRouteAttempt::CompleteResponse(response)
+                    | ModelRouteAttempt::LocalOnlyResponse(response) => {
+                        price_tracker.record_platform_response(response);
+                    }
+                    _ => {}
+                }
+            }
             if matches!(scope, ModelSupplyScope::Platform)
                 // Auxiliary counts do not establish a new generation route.
                 && proves_model_health
@@ -2226,11 +2917,42 @@ async fn forward_model_request_by_fidelity(
 				other => other,
 			};
 			if let Some(result) = apply_model_route_attempt(attempt, scope, &mut failures) {
-                return result;
+                if allow_codex_web_search_fallback && budget.available() && !platform_routes_blocked
+                    && match_mode == ModelMatchMode::ExactOnly
+                    && result_allows_codex_web_search_fallback(scope, &result)
+                    && let Some(stripped) =
+                        maybe_strip_codex_implicit_web_search_body(&headers, &body, false)
+                {
+                    return FidelityRunOutcome::RetryWithoutCodexWebSearch(stripped);
+                }
+                return FidelityRunOutcome::Done(result);
             }
         }
+        // Exhaust exact routes without optional implicit web_search before
+        // considering cross-model substitution.
+        if allow_codex_web_search_fallback && budget.available() && !platform_routes_blocked
+            && match_mode == ModelMatchMode::ExactOnly
+            && failures.allows_codex_web_search_fallback()
+            && let Some(stripped) =
+                maybe_strip_codex_implicit_web_search_body(&headers, &body, false)
+        {
+            return FidelityRunOutcome::RetryWithoutCodexWebSearch(stripped);
+        }
     }
-    failures.finish()
+    let blocked_by_price = budget.remaining == MODEL_REQUEST_MAX_UPSTREAM_ATTEMPTS
+        && failures.balance_terminal.is_none()
+        && failures.error.is_none()
+        && failures.response.as_ref().is_none_or(|(_, scope, response)| {
+            !platform_response_requires_local_only_fallback(response)
+                && *scope == ModelSupplyScope::Platform
+                && response_is_price_replaceable_route_miss(response)
+        });
+    if blocked_by_price {
+        if let Some(response) = price_tracker.build_response(path, &body) {
+            return FidelityRunOutcome::Done(Ok(response));
+        }
+    }
+    FidelityRunOutcome::Done(failures.finish())
 }
 
 fn apply_model_route_attempt(
@@ -2257,6 +2979,7 @@ fn apply_model_route_attempt(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn attempt_local_model_route(
     config: &ClientConfig,
     path: &str,
@@ -2267,17 +2990,23 @@ async fn attempt_local_model_route(
     body: &bytes::Bytes,
     shared: &Arc<ProxyShared>,
     match_mode: ModelMatchMode,
+    priority_band: LocalPriorityBand,
     required_route_key: Option<&str>,
     affinity_key: &str,
     preference_context: Option<LocalModelRoutePreferenceContext>,
     attempted_route_keys: &mut HashSet<String>,
     capacity_excluded_channel_ids: &mut HashSet<String>,
+    market_tried: &HashSet<String>,
+    prices: &mut InputPriceBlockTracker,
     budget: &mut UpstreamAttemptBudget,
 ) -> ModelRouteAttempt {
     let mut last_response = None;
     let mut last_error = None;
     while budget.available() {
-        let ready = shared.ready_local_channel_ids();
+        let mut ready = shared.ready_local_channel_ids();
+        for id in market_tried {
+            ready.remove(id);
+        }
         let Some(execution) = forward_ready_local_channel_with_match(
             config,
             path,
@@ -2289,6 +3018,7 @@ async fn attempt_local_model_route(
             &ready,
             shared,
             match_mode,
+            priority_band,
             required_route_key,
             attempted_route_keys,
             capacity_excluded_channel_ids,
@@ -2297,6 +3027,7 @@ async fn attempt_local_model_route(
                 context,
                 selected_at: std::time::Instant::now(),
             }),
+            prices,
         )
         .await
         else {
@@ -2364,6 +3095,7 @@ async fn attempt_platform_model_route(
     platform_api_key: &str,
     model_route_mode: PlatformModelRouteMode,
     budget: &mut UpstreamAttemptBudget,
+    market_tried: &mut HashSet<String>,
 ) -> ModelRouteAttempt {
     // Platform endpoints require the runtime-authorized device credential. A
     // configured endpoint may remain in the local config after logout; sending
@@ -2441,7 +3173,7 @@ async fn attempt_platform_model_route(
                 continue;
             }
         }
-        match forward_once_preferred(
+        let response = forward_once_preferred(
             method.clone(),
             path,
             raw_query,
@@ -2455,8 +3187,13 @@ async fn attempt_platform_model_route(
             model_route_mode,
             budget.remaining,
         )
-        .await
+        .await;
+        if let Ok(response) = &response
+            && let Some(tried) = response.extensions().get::<MarketTriedChannels>()
         {
+            market_tried.extend(tried.0.iter().cloned());
+        }
+        match response {
             Ok(response) if response.status().is_server_error() => {
                 budget.consume(platform_response_upstream_attempts(&response));
                 match classify_platform_model_response(response) {
@@ -2601,7 +3338,8 @@ fn platform_response_allows_model_stage_fallback(response: &warp::reply::Respons
     false
 }
 
-async fn forward_ready_local_channel(
+#[allow(clippy::too_many_arguments)]
+async fn forward_ready_local_channel_in_band(
     config: &ClientConfig,
     path: &str,
     raw_query: &str,
@@ -2611,6 +3349,8 @@ async fn forward_ready_local_channel(
     body: &bytes::Bytes,
     ready_local_channel_ids: &HashSet<String>,
     shared: &Arc<ProxyShared>,
+    priority_band: LocalPriorityBand,
+    prices: &mut InputPriceBlockTracker,
 ) -> Option<Result<warp::reply::Response>> {
     let mut excluded_routes = HashSet::new();
     let mut excluded_channels = HashSet::new();
@@ -2627,10 +3367,12 @@ async fn forward_ready_local_channel(
             ready_local_channel_ids,
             shared,
             ModelMatchMode::Configured,
+            priority_band,
             None,
             &excluded_routes,
             &excluded_channels,
             None,
+            prices,
         )
         .await
         else {
@@ -2649,6 +3391,7 @@ async fn forward_ready_local_channel(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_ready_local_channel_with_match(
     config: &ClientConfig,
     path: &str,
@@ -2660,10 +3403,12 @@ async fn forward_ready_local_channel_with_match(
     ready_local_channel_ids: &HashSet<String>,
     shared: &Arc<ProxyShared>,
     match_mode: ModelMatchMode,
+    priority_band: LocalPriorityBand,
     required_route_key: Option<&str>,
     excluded_route_keys: &HashSet<String>,
     excluded_channel_ids: &HashSet<String>,
     promotion: Option<LocalRoutePromotion>,
+    prices: &mut InputPriceBlockTracker,
 ) -> Option<LocalChannelExecution> {
     let routing_body = if let Some(route) = crate::surface::resolve_api_route(method.as_str(), path, false) {
         match crate::media_request::media_routing_body(route.operation, headers, body).await {
@@ -2693,7 +3438,20 @@ async fn forward_ready_local_channel_with_match(
                 )
             });
         let (selection, resource_owned) = match owned {
-            Some(Ok(Some(selection))) => (Some(selection), true),
+            Some(Ok(Some(selection))) => {
+                // Ownership restricts this request to a single channel. It must
+                // not enter ordinary failover or repeatedly claim the same owner.
+                if !prices.allows_local(selection.channel, &selection.route_model) {
+                    return Some(LocalChannelExecution {
+                        channel_id: None,
+                        route_key: String::new(),
+                        retry_scope: LocalRouteRetryScope::None,
+                        result: Ok(prices.build_response(path, &routing_body)
+                            .expect("blocked owner has a known price")),
+                    });
+                }
+                (Some(selection), true)
+            }
             Some(Err(error)) => {
                 return Some(LocalChannelExecution {
                     channel_id: None,
@@ -2703,7 +3461,7 @@ async fn forward_ready_local_channel_with_match(
                 });
             }
             _ if let Ok(model_quota_routes) = shared.local_model_quota_routes.lock() => (
-                select_ready_local_channel_with_model_route_policy(
+                select_ready_local_channel_with_model_route_policy_in_band(
                     config,
                     method,
                     path,
@@ -2712,14 +3470,16 @@ async fn forward_ready_local_channel_with_match(
                     &model_quota_routes,
                     now_unix(),
                     match_mode,
+                    priority_band,
                     required_route_key,
                     &claim_excluded,
                     excluded_channel_ids,
+                    prices,
                 ),
                 false,
             ),
             _ => (
-                select_ready_local_channel_with_model_route_policy(
+                select_ready_local_channel_with_model_route_policy_in_band(
                     config,
                     method,
                     path,
@@ -2728,9 +3488,11 @@ async fn forward_ready_local_channel_with_match(
                     &HashMap::new(),
                     now_unix(),
                     match_mode,
+                    priority_band,
                     required_route_key,
                     &claim_excluded,
                     excluded_channel_ids,
+                    prices,
                 ),
                 false,
             ),
@@ -2742,7 +3504,8 @@ async fn forward_ready_local_channel_with_match(
         {
             selection = reselect_preferred_local_channel(
                 shared, config, selection, &context.affinity_key, method, path, &routing_body,
-                ready_local_channel_ids, match_mode, &claim_excluded, excluded_channel_ids,
+                ready_local_channel_ids, match_mode, priority_band, &claim_excluded, excluded_channel_ids,
+                prices,
             );
         }
         let route_key = local_model_route_key(selection.channel, &selection.route_model);
@@ -2958,6 +3721,7 @@ async fn forward_ready_local_channel_with_match(
 // HTTP and native Responses WS use the same request-boundary reselection rule.
 // The caller has already selected an eligible preferred route and released the
 // health lock; the interval is claimed before evaluating the normal pool.
+#[allow(clippy::too_many_arguments)]
 fn reselect_preferred_local_channel<'a>(
     shared: &ProxyShared,
     config: &'a ClientConfig,
@@ -2968,8 +3732,10 @@ fn reselect_preferred_local_channel<'a>(
     body: &[u8],
     ready_channel_ids: &HashSet<String>,
     match_mode: ModelMatchMode,
+    priority_band: LocalPriorityBand,
     excluded_route_keys: &HashSet<String>,
     excluded_channel_ids: &HashSet<String>,
+    prices: &mut InputPriceBlockTracker,
 ) -> LocalChannelSelection<'a> {
     let route_key = local_model_route_key(selection.channel, &selection.route_model);
     if !shared.begin_local_reselection(affinity_key, &route_key, now_unix()) {
@@ -2978,9 +3744,9 @@ fn reselect_preferred_local_channel<'a>(
     let Ok(health) = shared.local_model_quota_routes.lock() else {
         return selection;
     };
-    let Some(candidate) = select_ready_local_channel_with_model_route_policy(
+    let Some(candidate) = select_ready_local_channel_with_model_route_policy_in_band(
         config, method, path, body, ready_channel_ids, &health, now_unix(), match_mode,
-        None, excluded_route_keys, excluded_channel_ids,
+        priority_band, None, excluded_route_keys, excluded_channel_ids, prices,
     ) else {
         return selection;
     };
@@ -3040,10 +3806,17 @@ fn proxy_execution_error_response(error: &anyhow::Error) -> warp::reply::Respons
             .unwrap_or("capability_mismatch")
             .to_string();
         let mut response = warp::reply::with_status(
-            warp::reply::json(&serde_json::Value::Object(payload)),
+            warp::reply::json(&payload),
             StatusCode::UNPROCESSABLE_ENTITY,
         )
         .into_response();
+        attach_local_model_failure_evidence(&mut response, &payload);
+        if !payload.contains_key(crate::supplier::EXECUTION_EVIDENCE_FIELD)
+            && !payload.contains_key("failure_observation_v1")
+            && crate::supplier::execution_failure_before_dispatch(&evidence)
+        {
+            response.extensions_mut().insert(LocalRetryBudgetExempt { channel_admission: false });
+        }
         if let Ok(value) = warp::http::HeaderValue::from_str(&error_code) {
             response.headers_mut().insert("x-const-error-code", value);
         }
@@ -3411,9 +4184,20 @@ pub(crate) fn local_model_entries(
     cfg: &ClientConfig,
     ready_channel_ids: &HashSet<String>,
 ) -> Vec<serde_json::Value> {
+    local_model_entries_in_band(cfg, ready_channel_ids, LocalPriorityBand::All)
+}
+
+fn local_model_entries_in_band(
+    cfg: &ClientConfig,
+    ready_channel_ids: &HashSet<String>,
+    band: LocalPriorityBand,
+) -> Vec<serde_json::Value> {
     let mut positions: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut models: Vec<LocalModelEntry> = Vec::new();
-    for channel in local_channels(cfg).filter(|channel| ready_channel_ids.contains(&channel.id)) {
+    for channel in local_channels(cfg)
+        .filter(|channel| ready_channel_ids.contains(&channel.id))
+        .filter(|channel| local_channel_in_priority_band(cfg, channel, band))
+    {
         let mut channel_names = HashSet::new();
         let images = crate::image_models::ChannelImages::new(channel);
         let media = crate::media_models::ChannelMedia::new(channel);
@@ -3834,7 +4618,7 @@ async fn merge_local_models_response(
 ) -> Result<warp::reply::Response> {
     let (parts, body) = response.into_parts();
     let original_body = body.collect().await?.to_bytes();
-    let local_only = config.development_request_route == DevRequestRoute::LocalOnly;
+    let local_only = !config.platform_supply_enabled;
     let mut payload = match serde_json::from_slice::<serde_json::Value>(&original_body) {
         Ok(value) => value,
         Err(error) if local_only => return Err(error.into()),
@@ -4340,6 +5124,7 @@ fn select_ready_local_channel_with_model_quota<'a>(
     )
 }
 
+#[cfg(test)]
 fn select_ready_local_channel_with_model_quota_and_match<'a>(
     cfg: &'a ClientConfig,
     method: &warp::http::Method,
@@ -4365,6 +5150,7 @@ fn select_ready_local_channel_with_model_quota_and_match<'a>(
     ))
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn select_ready_local_channel_with_model_route_policy<'a>(
     cfg: &'a ClientConfig,
@@ -4379,8 +5165,42 @@ fn select_ready_local_channel_with_model_route_policy<'a>(
     excluded_route_keys: &HashSet<String>,
     excluded_channel_ids: &HashSet<String>,
 ) -> Option<LocalChannelSelection<'a>> {
-    let select = |allow_soft_failure| {
-        if let Some(route) = crate::surface::resolve_api_route(method.as_str(), path, false) {
+    select_ready_local_channel_with_model_route_policy_in_band(
+        cfg,
+        method,
+        path,
+        body,
+        ready_channel_ids,
+        model_quota_routes,
+        now,
+        match_mode,
+        LocalPriorityBand::All,
+        required_route_key,
+        excluded_route_keys,
+        excluded_channel_ids,
+        &mut InputPriceBlockTracker::for_request(cfg, method, path, body),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_ready_local_channel_with_model_route_policy_in_band<'a>(
+    cfg: &'a ClientConfig,
+    method: &warp::http::Method,
+    path: &str,
+    body: &[u8],
+    ready_channel_ids: &HashSet<String>,
+    model_quota_routes: &HashMap<String, crate::supplier::LocalModelQuotaRouteState>,
+    now: i64,
+    match_mode: ModelMatchMode,
+    priority_band: LocalPriorityBand,
+    required_route_key: Option<&str>,
+    excluded_route_keys: &HashSet<String>,
+    excluded_channel_ids: &HashSet<String>,
+    prices: &mut InputPriceBlockTracker,
+) -> Option<LocalChannelSelection<'a>> {
+    let resolved_route = crate::surface::resolve_api_route(method.as_str(), path, false);
+    let mut select = |allow_soft_failure| {
+        if let Some(route) = resolved_route.clone() {
             let subscription_image = is_openai_subscription_image_request(method, path);
             let realtime_call = matches!(
                 route.operation,
@@ -4405,23 +5225,28 @@ fn select_ready_local_channel_with_model_route_policy<'a>(
                         .unwrap_or_default()
                 };
                 if realtime_call {
-                    return select_openai_realtime_call_channel_where(cfg, &direct_route_model, |channel| {
-                        ready_channel_ids.contains(&channel.id)
-                            && !excluded_channel_ids.contains(&channel.id)
-                            && local_model_quota_route_available(
-                                model_quota_routes,
-                                channel,
-                                &direct_route_model,
-                                now,
-                                allow_soft_failure,
-                            )
-                            && local_model_route_policy_allows(
-                                channel,
-                                &direct_route_model,
-                                required_route_key,
-                                excluded_route_keys,
-                            )
-                    })
+                    return select_openai_realtime_call_channel_where(
+                        cfg,
+                        &direct_route_model,
+                        |channel| {
+                            local_channel_in_priority_band(cfg, channel, priority_band)
+                                && ready_channel_ids.contains(&channel.id)
+                                && !excluded_channel_ids.contains(&channel.id)
+                                && local_model_quota_route_available(
+                                    model_quota_routes,
+                                    channel,
+                                    &direct_route_model,
+                                    now,
+                                    allow_soft_failure,
+                                )
+                                && local_model_route_policy_allows(
+                                    channel,
+                                    &direct_route_model,
+                                    required_route_key,
+                                    excluded_route_keys,
+                                ) && prices.allows_local(channel, &direct_route_model)
+                        },
+                    )
                     .map(|channel| LocalChannelSelection {
                         channel,
                         route_model: direct_route_model,
@@ -4430,8 +5255,13 @@ fn select_ready_local_channel_with_model_route_policy<'a>(
                 }
                 if crate::supplier::grok_media_operation(&route).is_some() {
                     let streaming_image = subscription_image && crate::supplier::top_level_json_bool(body, "stream") == Some(true);
-                    return select_native_media_channel_where(cfg, &route, &direct_route_model, |channel| {
-                            ready_channel_ids.contains(&channel.id)
+                    return select_native_media_channel_where(
+                        cfg,
+                        &route,
+                        &direct_route_model,
+                        |channel| {
+                            local_channel_in_priority_band(cfg, channel, priority_band)
+                                && ready_channel_ids.contains(&channel.id)
                                 && !(streaming_image && channel.source_driver() == crate::source_driver::SourceDriverId::Openrouter)
                                 && !excluded_channel_ids.contains(&channel.id)
                                 && local_model_quota_route_available(
@@ -4446,12 +5276,14 @@ fn select_ready_local_channel_with_model_route_policy<'a>(
                                     &direct_route_model,
                                     required_route_key,
                                     excluded_route_keys,
-                                )
-                        }).map(|channel| LocalChannelSelection {
-                            channel,
-                            route_model: direct_route_model,
-                            substituted: false,
-                        });
+                                ) && prices.allows_local(channel, &direct_route_model)
+                        },
+                    )
+                    .map(|channel| LocalChannelSelection {
+                        channel,
+                        route_model: direct_route_model,
+                        substituted: false,
+                    });
                 }
                 let require_verified_surface = route.operation == crate::surface::ApiOperation::Opaque
                     || crate::surface::api_operation_is_native_media(route.operation)
@@ -4465,7 +5297,8 @@ fn select_ready_local_channel_with_model_route_policy<'a>(
                     body,
                     require_verified_surface,
                     |channel| {
-                        ready_channel_ids.contains(&channel.id)
+                        local_channel_in_priority_band(cfg, channel, priority_band)
+                            && ready_channel_ids.contains(&channel.id)
                             && !excluded_channel_ids.contains(&channel.id)
                             && local_model_quota_route_available(
                                 model_quota_routes,
@@ -4479,7 +5312,7 @@ fn select_ready_local_channel_with_model_route_policy<'a>(
                                 &direct_route_model,
                                 required_route_key,
                                 excluded_route_keys,
-                            )
+                            ) && prices.allows_local(channel, &direct_route_model)
                     },
                 );
                 if let Some(channel) = direct {
@@ -4499,7 +5332,8 @@ fn select_ready_local_channel_with_model_route_policy<'a>(
             body,
             match_mode,
             |channel, route_model| {
-                ready_channel_ids.contains(&channel.id)
+                local_channel_in_priority_band(cfg, channel, priority_band)
+                    && ready_channel_ids.contains(&channel.id)
                     && !excluded_channel_ids.contains(&channel.id)
                     && local_model_quota_route_available(model_quota_routes, channel, route_model, now, allow_soft_failure)
                     && local_model_route_policy_allows(
@@ -4509,6 +5343,7 @@ fn select_ready_local_channel_with_model_route_policy<'a>(
                         excluded_route_keys,
                     )
             },
+            prices,
         )
     };
     // Prefer healthy routes in the existing manual/protocol order. A weak
@@ -4552,12 +5387,11 @@ fn select_direct_http_surface_channel_where<'a>(
     path: &str,
     body: &[u8],
     require_verified_surface: bool,
-    predicate: impl Fn(&ChannelConfig) -> bool,
+    mut predicate: impl FnMut(&ChannelConfig) -> bool,
 ) -> Option<&'a ChannelConfig> {
     let candidates = local_channels(cfg)
         .filter(|channel| {
-            predicate(channel)
-                && crate::detection::responses_features::channel_allows_path(channel, path)
+            crate::detection::responses_features::channel_allows_path(channel, path)
                 && crate::channel_executor::execution_kind_for_source(channel.source_driver())
                     .is_ok_and(|kind| kind == crate::source_driver::ExecutionKind::HttpSurface)
                 && crate::channel_surface::channel_surface_target(
@@ -4567,6 +5401,7 @@ fn select_direct_http_surface_channel_where<'a>(
                     require_verified_surface,
                 )
                 .is_some_and(|target| target.surface == surface)
+                && predicate(channel)
         })
         .collect::<Vec<_>>();
 
@@ -4600,34 +5435,42 @@ fn select_direct_http_surface_channel_where<'a>(
         let matching = candidates
             .iter()
             .copied()
-            .filter(|channel| channel_supports_model(channel, &requested_model));
-        let speech = crate::surface::resolve_api_route("POST", path, false)
-            .is_some_and(|route| route.operation == crate::surface::ApiOperation::AudioSpeech);
-        let ranked = matching.map(|channel| {
-            let unconfirmed = speech && {
-                let wire = channel_upstream_model_for_request(channel, Some(&requested_model));
-                !crate::media_models::ChannelMedia::new(channel).model(&wire).speech
-            };
-            (channel, u8::from(unconfirmed), evidence_rank(channel))
-        });
-        if let Some(channel) = select_local_priority_channel(cfg, ranked) {
-            return Some(channel);
+            .filter(|channel| channel_supports_model(channel, &requested_model))
+            .collect::<Vec<_>>();
+        if !matching.is_empty() {
+            let speech = crate::surface::resolve_api_route("POST", path, false)
+                .is_some_and(|route| route.operation == crate::surface::ApiOperation::AudioSpeech);
+            let ranked = matching.into_iter().map(|channel| {
+                let unconfirmed = speech && {
+                    let wire =
+                        channel_upstream_model_for_request(channel, Some(&requested_model));
+                    !crate::media_models::ChannelMedia::new(channel)
+                        .model(&wire)
+                        .speech
+                };
+                (channel, u8::from(unconfirmed), evidence_rank(channel))
+            });
+            return select_local_priority_channel(cfg, ranked);
         }
     }
 
-    select_local_priority_channel(cfg, candidates
-        .iter().copied().map(|channel| (channel, evidence_rank(channel), 0)))
+    select_local_priority_channel(
+        cfg,
+        candidates
+            .iter()
+            .copied()
+            .map(|channel| (channel, evidence_rank(channel), 0)),
+    )
 }
 
 fn select_native_media_channel_where<'a>(
     cfg: &'a ClientConfig,
     route: &crate::surface::ApiRoute,
     model: &str,
-    predicate: impl Fn(&ChannelConfig) -> bool,
+    mut predicate: impl FnMut(&ChannelConfig) -> bool,
 ) -> Option<&'a ChannelConfig> {
     use crate::surface::ApiOperation;
     let candidates = local_channels(cfg).filter(|channel| {
-        if !predicate(channel) { return false; }
         match crate::channel_executor::execution_kind_for_source(channel.source_driver()) {
             Ok(crate::source_driver::ExecutionKind::HttpSurface) => {
                 crate::channel_surface::channel_surface_target(channel, route.surface, None, true)
@@ -4653,8 +5496,9 @@ fn select_native_media_channel_where<'a>(
             _ => None,
         };
         let matched = !model.is_empty() && channel_supports_model(channel, model);
-        (declared != Some(false)).then_some((channel, matched, declared == Some(true)))
-    }).collect::<Vec<_>>();
+        (declared != Some(false) && predicate(channel)).then_some((channel, matched, declared == Some(true)))
+    })
+    .collect::<Vec<_>>();
     // Use the same priority policy for API and subscription media. Subscription
     // rights belong to the account catalog: never send another provider's model
     // to the first OpenAI account merely because the path is /images/… .
@@ -4671,38 +5515,47 @@ fn select_native_media_channel_where<'a>(
 fn select_openai_realtime_call_channel_where<'a>(
     cfg: &'a ClientConfig,
     model: &str,
-    predicate: impl Fn(&ChannelConfig) -> bool,
+    mut predicate: impl FnMut(&ChannelConfig) -> bool,
 ) -> Option<&'a ChannelConfig> {
-    let eligible = |channel: &&ChannelConfig| {
-        if !predicate(channel) {
-            return false;
-        }
-        match crate::channel_executor::execution_kind_for_source(channel.source_driver()) {
-            Ok(crate::source_driver::ExecutionKind::OpenAiSubscription) => true,
-            Ok(crate::source_driver::ExecutionKind::HttpSurface) => {
-                crate::channel_surface::channel_surface_target(
-                    channel,
-                    crate::surface::ApiSurface::OpenAi,
-                    None,
-                    true,
-                )
-                .is_some_and(|target| target.surface == crate::surface::ApiSurface::OpenAi)
+    let eligible = local_channels(cfg)
+        .filter(|channel| {
+            match crate::channel_executor::execution_kind_for_source(channel.source_driver()) {
+                Ok(crate::source_driver::ExecutionKind::OpenAiSubscription) => true,
+                Ok(crate::source_driver::ExecutionKind::HttpSurface) => {
+                    crate::channel_surface::channel_surface_target(
+                        channel,
+                        crate::surface::ApiSurface::OpenAi,
+                        None,
+                        true,
+                    )
+                    .is_some_and(|target| target.surface == crate::surface::ApiSurface::OpenAi)
+                }
+                _ => false,
             }
-            _ => false,
-        }
-    };
+        })
+        .filter(|channel| predicate(channel))
+        .collect::<Vec<_>>();
     // A public Realtime model with a native API channel must not be silently
     // mapped to private GPT-Live just because a subscription appears first.
-    select_local_priority_channel(cfg, local_channels(cfg)
-        .filter(eligible)
-        .filter(|channel| {
-            !model.is_empty()
-                && channel_supports_model(channel, model)
-                && crate::channel_executor::execution_kind_for_source(channel.source_driver())
-                    .is_ok_and(|kind| kind == crate::source_driver::ExecutionKind::HttpSurface)
-        }).map(|channel| (channel, 0, 0)))
-        .or_else(|| select_local_priority_channel(cfg, local_channels(cfg)
-            .filter(eligible).map(|channel| (channel, 0, 0))))
+    select_local_priority_channel(
+        cfg,
+        eligible
+            .iter()
+            .copied()
+            .filter(|channel| {
+                !model.is_empty()
+                    && channel_supports_model(channel, model)
+                    && crate::channel_executor::execution_kind_for_source(channel.source_driver())
+                        .is_ok_and(|kind| kind == crate::source_driver::ExecutionKind::HttpSurface)
+            })
+            .map(|channel| (channel, 0, 0)),
+    )
+    .or_else(|| {
+        select_local_priority_channel(
+            cfg,
+            eligible.into_iter().map(|channel| (channel, 0, 0)),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -4728,6 +5581,7 @@ fn select_local_channel_route_where_with_model<'a>(
         body,
         ModelMatchMode::Configured,
         predicate,
+        &mut InputPriceBlockTracker::for_request(cfg, &warp::http::Method::POST, path, body),
     )
 }
 
@@ -4737,6 +5591,7 @@ fn select_local_channel_route_where_with_model_and_match<'a>(
     body: &[u8],
     match_mode: ModelMatchMode,
     predicate: impl Fn(&ChannelConfig, &str) -> bool,
+    prices: &mut InputPriceBlockTracker,
 ) -> Option<LocalChannelSelection<'a>> {
     let body = String::from_utf8_lossy(body);
     let requested = requested_model_from_body_or_path(&body, path)?;
@@ -4784,19 +5639,14 @@ fn select_local_channel_route_where_with_model_and_match<'a>(
                 let native = crate::coding_gateway::channel_model_protocol(channel, &upstream_model);
                 let protocol_rank =
                     local_channel_protocol_fidelity_rank(channel, &protocol, &upstream_model, || *tool_request)?;
-                channel_profiles_required_request_features_rank(
+                let rank = channel_profiles_required_request_features_rank(
                     native.map(|protocol| protocol.as_str()).unwrap_or(&channel.api_format),
                     &upstream_model,
                     &channel.capability_profiles,
                     &required_channel_evidence,
-                )
-                .map(|rank| {
-                    (
-                        channel,
-                        rank,
-                        protocol_rank,
-                    )
-                })
+                )?;
+                if !prices.allows_local(channel, &route_model) { return None; }
+                Some((channel, rank, protocol_rank))
             })
             // Capability and protocol fidelity still precede user tiers.
         )

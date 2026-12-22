@@ -1873,7 +1873,7 @@ fn append_encoded_blocks(
             ContentBlock::Reasoning(reasoning) => {
                 let mut part = json!({
                     "thought": true,
-                    "text": reasoning.text.clone().unwrap_or_default(),
+                    "text": reasoning.display_text().unwrap_or_default(),
                 });
                 attach_planned_signature(
                     &mut part,
@@ -2329,9 +2329,6 @@ pub(crate) fn gemini_thinking_config(
             summary: summary.to_string(),
         })
     };
-    if !matches!(reasoning.summary, ReasoningSummaryMode::None) {
-        thinking.insert("includeThoughts".to_string(), Value::Bool(true));
-    }
     let model = model
         .rsplit('/')
         .next()
@@ -2340,6 +2337,11 @@ pub(crate) fn gemini_thinking_config(
     let gemini_25 = model.starts_with("gemini-2.5-");
     let gemini_4 = model.starts_with("gemini-4-") || model.starts_with("gemini-4.");
     let gemini_3 = model.starts_with("gemini-3-") || model.starts_with("gemini-3.");
+    let legacy_non_thinking = (model.starts_with("gemini-2.0-")
+        || model.starts_with("gemini-1.")
+        || model == "gemini-pro"
+        || model == "gemini-pro-vision")
+        && !model.contains("thinking");
     if reasoning.is_explicitly_disabled() {
         if gemini_3 || gemini_4 {
             thinking.insert("thinkingLevel".to_string(), json!("LOW"));
@@ -2353,7 +2355,7 @@ pub(crate) fn gemini_thinking_config(
                 "reasoning_disable_approximated",
                 "Gemini 2.5 Pro cannot disable thinking; used its minimum 128-token budget.",
             );
-        } else if !model.starts_with("gemini-2.0-") || model.contains("thinking") {
+        } else if !legacy_non_thinking {
             thinking.insert("thinkingBudget".to_string(), json!(0));
         }
     } else if let Some(budget) = reasoning.token_budget.filter(|_| !gemini_4) {
@@ -2435,6 +2437,13 @@ pub(crate) fn gemini_thinking_config(
             }
         }
     }
+    if !matches!(reasoning.summary, ReasoningSummaryMode::None)
+        && !legacy_non_thinking
+        && !reasoning.is_explicitly_disabled()
+        && thinking.get("thinkingBudget") != Some(&json!(0))
+    {
+        thinking.insert("includeThoughts".to_string(), Value::Bool(true));
+    }
     (thinking, issues)
 }
 
@@ -2480,7 +2489,7 @@ fn encode_response_parts(
             ContentBlock::Reasoning(reasoning) => {
                 let mut part = json!({
                     "thought":true,
-                    "text":reasoning.text.clone().unwrap_or_default(),
+                    "text":reasoning.display_text().unwrap_or_default(),
                 });
                 attach_response_signature(
                     &mut part,

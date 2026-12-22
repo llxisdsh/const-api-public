@@ -44,6 +44,19 @@ static LABELLED_EMAIL: LazyLock<Regex> = LazyLock::new(|| {
 static JSON_STRING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""(?:[^"\\]|\\.)*""#).expect("JSON string token"));
 
+/// History can be sent to an unrelated client outside the CONST proxy.
+pub(crate) fn mask_history_text(text: &str) -> Cow<'_, str> {
+    let masked = SECRETS.replace_all(text, "[redacted]");
+    if LABELLED_EMAIL.is_match(&masked) {
+        return Cow::Owned(
+            LABELLED_EMAIL
+                .replace_all(&masked, "${label}[redacted]")
+                .into_owned(),
+        );
+    }
+    masked
+}
+
 struct Mask {
     session_key: hmac::Key,
     replacements: usize,

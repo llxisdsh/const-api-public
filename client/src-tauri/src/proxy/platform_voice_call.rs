@@ -63,6 +63,12 @@ async fn try_platform_voice_hangup(
     Some(warp::reply::with_status("", StatusCode::OK).into_response())
 }
 
+enum PlatformVoiceCallOutcome {
+    Handled(warp::reply::Response),
+    LocalPreferred,
+    FallbackToLocal,
+}
+
 async fn try_platform_voice_call(
     path: &str,
     raw_query: &str,
@@ -70,27 +76,39 @@ async fn try_platform_voice_call(
     body: &bytes::Bytes,
     config: &ClientConfig,
     shared: &Arc<ProxyShared>,
-) -> Result<Option<warp::reply::Response>> {
+) -> Result<PlatformVoiceCallOutcome> {
     let ready = shared.ready_local_channel_ids();
     let model = openai_realtime_call_model_hint(body);
-    let local_ready = !config.development_request_route.skips_local(headers) && shared
-        .local_model_quota_routes
-        .lock()
-        .ok()
-        .is_some_and(|quotas| {
-            select_openai_realtime_call_channel_where(config, &model, |channel| {
-                ready.contains(&channel.id)
-                    && local_model_quota_route_available(&quotas, channel, &model, now_unix(), false)
+    let mut prices = InputPriceBlockTracker::new(config, "realtime", "standard", 0);
+    let local_channel = if request_skips_local(headers) {
+        None
+    } else {
+        shared
+            .local_model_quota_routes
+            .lock()
+            .ok()
+            .and_then(|quotas| {
+                select_openai_realtime_call_channel_where(config, &model, |channel| {
+                    ready.contains(&channel.id)
+                        && local_model_quota_route_available(
+                            &quotas,
+                            channel,
+                            &model,
+                            now_unix(),
+                            false,
+                        )
+                        && prices.allows_local(channel, &model)
+                })
             })
-            .is_some()
-        });
-    if !should_use_platform_native(shared, config, headers, local_ready) {
-        return Ok(None);
+    };
+    let local_ready = local_channel.is_some();
+    if !should_use_platform_native(shared, config, headers, local_channel) {
+        return Ok(PlatformVoiceCallOutcome::LocalPreferred);
     }
     let mut payload = match parse_openai_realtime_call_payload(headers, body.clone()).await {
         Ok(payload) => payload,
         Err(error) => {
-            return Ok(Some(error_response(
+            return Ok(PlatformVoiceCallOutcome::Handled(error_response(
                 StatusCode::BAD_REQUEST,
                 &error.to_string(),
             )))
@@ -103,7 +121,7 @@ async fn try_platform_voice_call(
     {
         Ok(answer) => answer,
         Err(_) => {
-            return Ok(Some(error_response(
+            return Ok(PlatformVoiceCallOutcome::Handled(error_response(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "platform voice could not negotiate this audio offer",
             )))
@@ -124,7 +142,7 @@ async fn try_platform_voice_call(
         {
             // An older/unavailable platform rejected before dispatch. Keep
             // the existing local call path usable during staged updates.
-            return Ok(None);
+            return Ok(PlatformVoiceCallOutcome::FallbackToLocal);
         }
         Err(error) => return Err(error),
     };
@@ -150,9 +168,9 @@ async fn try_platform_voice_call(
                 if local_ready
                     && platform_native_error_allows_fallback(&text)
                 {
-                    return Ok(None);
+                    return Ok(PlatformVoiceCallOutcome::FallbackToLocal);
                 }
-                return Ok(Some(
+                return Ok(PlatformVoiceCallOutcome::Handled(
                     warp::reply::with_status(warp::reply::json(&event), status).into_response(),
                 ));
             }
@@ -166,7 +184,7 @@ async fn try_platform_voice_call(
                 reason: "voice bootstrap timed out".into(),
             })
             .await;
-        return Ok(Some(error_response(
+        return Ok(PlatformVoiceCallOutcome::Handled(error_response(
             StatusCode::GATEWAY_TIMEOUT,
             "platform voice could not start; please retry",
         )));
@@ -182,7 +200,7 @@ async fn try_platform_voice_call(
                 reason: "client update starting".into(),
             })
             .await;
-        return Ok(Some(error_response(
+        return Ok(PlatformVoiceCallOutcome::Handled(error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "client update starting; retry shortly",
         )));
@@ -206,7 +224,7 @@ async fn try_platform_voice_call(
                     reason: "too many local voice calls".into(),
                 })
                 .await;
-            return Ok(Some(error_response(
+            return Ok(PlatformVoiceCallOutcome::Handled(error_response(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many active voice calls",
             )));
@@ -227,7 +245,7 @@ async fn try_platform_voice_call(
         call.stopped.send_replace(true);
         registry.lock().await.remove(&cleanup_id);
     });
-    Ok(Some(
+    Ok(PlatformVoiceCallOutcome::Handled(
         warp::reply::with_header(
             warp::reply::with_header(
                 warp::reply::with_status(answer, StatusCode::CREATED),
@@ -319,8 +337,8 @@ async fn relay_platform_voice_sideband(
     mut receiver: futures_util::stream::SplitStream<warp::ws::WebSocket>,
 ) {
     use crate::supplier::PlatformDuplexFrame as Frame;
-    if shared.config_snapshot().development_request_route == DevRequestRoute::LocalOnly {
-        let _ = sender.send(warp::ws::Message::text(r#"{"type":"error","error":{"code":"resource_owner_unavailable","message":"this call belongs to the platform; the test route is local only"}}"#)).await;
+    if request_uses_local(headers) {
+        let _ = sender.send(warp::ws::Message::text(r#"{"type":"error","error":{"code":"resource_owner_unavailable","message":"this call belongs to the platform; this request is local only"}}"#)).await;
         return;
     }
     let call = shared.platform_voice_calls.lock().await.get(id).cloned();

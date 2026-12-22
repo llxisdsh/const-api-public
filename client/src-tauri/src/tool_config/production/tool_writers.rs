@@ -1682,15 +1682,30 @@ fn vscode_model_entry(
             "Authorization": format!("Bearer {}", api_key.trim())
         }
     });
-    if let Some(output_tokens) = model.output_tokens {
-        entry["maxOutputTokens"] = serde_json::json!(output_tokens);
-    }
-    if let Some(context_tokens) = model.maximum_context_tokens() {
-        // Current VS Code treats contextWindow as the source of truth. Keep
-        // maxInputTokens too for compatibility with older BYOK schemas.
-        entry["contextWindow"] = serde_json::json!(context_tokens);
-        if let Some(input_tokens) = model.maximum_input_tokens() {
-            entry["maxInputTokens"] = serde_json::json!(input_tokens);
+    // Copilot's customendpoint requires output and either input or a joint window.
+    // Its resolveModelInfo defaults only apply when the entire model is absent.
+    // Keep these editor budgets out of discovery, pricing and route capacity.
+    let window = model
+        .max_context_tokens
+        .or(model.context_tokens.filter(|_| model.input_tokens.is_none()));
+    let output = model
+        .output_tokens
+        .unwrap_or_else(|| window.map_or(8192, |total| (total / 2).clamp(1, 8192)));
+    entry["maxOutputTokens"] = output.into();
+    if let Some(total) = window {
+        entry["contextWindow"] = total.into();
+        if let Some(input) = model
+            .input_tokens
+            .or_else(|| total.checked_sub(output).filter(|n| *n > 0))
+        {
+            entry["maxInputTokens"] = input.into();
+        }
+    } else {
+        // Copilot subtracts output from contextWindow. An independent input
+        // limit has already accounted for that, so omit the joint window.
+        entry["maxInputTokens"] = model.input_tokens.unwrap_or(100_000).into();
+        if model.input_tokens.is_none() && model.output_tokens.is_none() {
+            entry["contextWindow"] = 128_000.into();
         }
     }
     // VS Code declares this field as `string[]`, and its endpoint tests
@@ -2049,11 +2064,7 @@ pub(crate) fn apply_opencode_config_with_model_info_for_protocol(
     resolve_tool_protocol("opencode", Some(protocol.as_str()))?;
     let path = opencode_config_path()?;
     let mut result = ToolApplyBuilder::default();
-    let mut root = read_json5_or_default(&path, serde_json::json!({}))?;
-    ensure_json_object(&mut root);
-    if root.get("provider").is_none() {
-        root["provider"] = serde_json::json!({});
-    }
+    let mut root = read_opencode_document("opencode", &path)?;
     remove_opencode_legacy_const_api_providers(&mut root, base_url, api_key);
     root["provider"][CODEX_CONST_API_PROVIDER_ID] =
         opencode_const_api_provider(base_url, api_key, models, protocol);
@@ -2071,12 +2082,8 @@ pub(crate) fn apply_opencode_config_with_model_info_for_protocol(
 pub(crate) fn check_opencode_config(base_url: &str, api_key: &str) -> Result<ToolApplyResult> {
     let path = opencode_config_path()?;
     let mut result = ToolApplyBuilder::default();
-    let mut root = read_json5_or_default(&path, serde_json::json!({}))?;
+    let mut root = read_opencode_document("opencode", &path)?;
     let protocol = detect_opencode_tool_protocol(&root).unwrap_or(ToolProtocol::OpenAiResponses);
-    ensure_json_object(&mut root);
-    if root.get("provider").is_none() {
-        root["provider"] = serde_json::json!({});
-    }
     let existing_provider = root["provider"]
         .get(CODEX_CONST_API_PROVIDER_ID)
         .filter(|value| value.is_object())
@@ -2346,6 +2353,7 @@ pub(crate) fn apply_tool_config_by_name_for_protocol(
 ) -> Result<ToolApplyResult> {
     resolve_tool_protocol(tool, Some(protocol.as_str()))?;
     let mut result = match tool {
+        #[cfg(test)]
         "codex" => apply_codex_config(base_url, api_key),
         "claude" => apply_claude_config(root_url, api_key),
         "claude-desktop" => apply_claude_desktop_config(root_url, api_key),
@@ -2367,7 +2375,8 @@ pub(crate) fn apply_tool_config_by_name_for_protocol(
         | "deepseek-harness" | "open-interpreter" | "goose" | "mistral-vibe" | "open-design"
         | "kimicode" | "mimocode" | "qwencode" | "openscience" | "vibe-trading" | "zcode"
         | "qoder" | "qoder-cn" | "toonflow" | "antigravity-cli" | "t3-code"
-        | "anythingllm" | "grok-build" | "minimax-code" | "muse-code" => {
+        | "anythingllm" | "grok-build" | "minimax-code" | "muse-code"
+        | "omp" | "crush" | "kilo" | "droid" | "openclaude" | "continue" | "prime-agent" | "jcode" => {
             apply_additional_tool_config_with_model_info_for_protocol(
                 tool,
                 base_url,
@@ -2436,7 +2445,8 @@ pub(crate) fn check_tool_config_by_name(
         | "deepseek-harness" | "open-interpreter" | "goose" | "mistral-vibe" | "open-design"
         | "kimicode" | "mimocode" | "qwencode" | "openscience" | "vibe-trading" | "zcode"
         | "qoder" | "qoder-cn" | "toonflow" | "antigravity-cli" | "t3-code"
-        | "anythingllm" | "grok-build" | "minimax-code" | "muse-code" => {
+        | "anythingllm" | "grok-build" | "minimax-code" | "muse-code"
+        | "omp" | "crush" | "kilo" | "droid" | "openclaude" | "continue" | "prime-agent" | "jcode" => {
             check_additional_tool_config(tool, base_url, api_key)
         }
         _ => Err(anyhow!("unknown tool: {tool}")),
@@ -2500,7 +2510,8 @@ pub(crate) fn remove_tool_config_by_name_with_mode(
         "copilot-desktop" | "raven" | "cline" | "reasonix" | "deepseek-harness"
         | "open-interpreter" | "goose" | "mistral-vibe" | "open-design" | "kimicode"
         | "qwencode" | "zcode" | "toonflow" | "grok-build" | "minimax-code" | "muse-code"
-        | "antigravity-cli" | "t3-code" => {
+        | "antigravity-cli" | "t3-code"
+        | "omp" | "crush" | "kilo" | "droid" | "openclaude" | "continue" | "prime-agent" | "jcode" => {
             remove_additional_tool_config(tool)
         }
         _ => Err(anyhow!("unknown tool: {tool}")),

@@ -35,6 +35,8 @@ pub(crate) struct ModelObservation {
     pub(crate) kiro_request_schema: Option<serde_json::Value>,
     /// Catalog quote for a tiny 32-input/16-output check, never a billing rule.
     pub(crate) probe_cost_nanos: Option<u64>,
+    /// Provider-declared input price in micro-USD per 1M input tokens (`1e-6` USD / 1M).
+    pub(crate) input_price_micro_usd_per_1m: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +105,13 @@ pub(crate) fn stable_dedupe_models(observations: Vec<ModelObservation>) -> Vec<M
             unique[index]
                 .media_operations
                 .union(observation.media_operations);
+            if let Some(price) = observation.input_price_micro_usd_per_1m {
+                unique[index].input_price_micro_usd_per_1m = Some(
+                    unique[index]
+                        .input_price_micro_usd_per_1m
+                        .map_or(price, |current| current.min(price)),
+                );
+            }
             continue;
         }
         positions.insert(comparison_key, unique.len());
@@ -161,6 +170,14 @@ pub(crate) fn apply_opencode_console_costs(
         let Some(entry) = entry else {
             continue;
         };
+        if let Some(input_micro) = opencode_console_input_price_micro_usd_per_1m(entry.get("cost"))
+        {
+            model.input_price_micro_usd_per_1m = Some(
+                model
+                    .input_price_micro_usd_per_1m
+                    .map_or(input_micro, |current| current.min(input_micro)),
+            );
+        }
         let Some(probe_cost) = opencode_console_probe_cost(entry.get("cost")) else {
             continue;
         };
@@ -170,6 +187,23 @@ pub(crate) fn apply_opencode_console_costs(
                 .map_or(probe_cost, |current| current.min(probe_cost)),
         );
     }
+}
+
+fn opencode_console_input_price_micro_usd_per_1m(value: Option<&serde_json::Value>) -> Option<u64> {
+    let entries = match value {
+        Some(value) if value.is_array() => value.as_array()?.as_slice(),
+        Some(value) => std::slice::from_ref(value),
+        None => return None,
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let input = entry.get("input").and_then(json_f64)?;
+            let micro = input * 1_000_000.0;
+            (micro.is_finite() && micro >= 0.0 && micro <= u64::MAX as f64)
+                .then_some(micro.round() as u64)
+        })
+        .min()
 }
 
 fn opencode_console_probe_cost(value: Option<&serde_json::Value>) -> Option<u64> {
@@ -245,6 +279,7 @@ pub(crate) fn model_observations_from_value(
                             model.max_context_tokens =
                                 conservative_limit(model.max_context_tokens, maximum);
                             model.probe_cost_nanos = None;
+                            model.input_price_micro_usd_per_1m = None;
                         }
                     }
                     if matches!(
@@ -318,6 +353,7 @@ pub(crate) fn model_observations_from_value(
                             if matches!(kind, ModelCatalogKind::Poe | ModelCatalogKind::Abacus) {
                                 // Do not infer USD/token from an unverified provider price unit.
                                 model.probe_cost_nanos = None;
+                                model.input_price_micro_usd_per_1m = None;
                             }
                         }
                     }
@@ -347,6 +383,7 @@ pub(crate) fn model_observations_from_value(
                 let model = out.last_mut().expect("model was appended");
                 // Copilot publishes AI credits, not a USD-per-token tariff.
                 model.probe_cost_nanos = None;
+                model.input_price_micro_usd_per_1m = None;
                 model.supported_endpoints = item["supported_endpoints"]
                     .as_array()
                     .filter(|items| items.iter().all(serde_json::Value::is_string))
@@ -632,7 +669,21 @@ fn push_model_observation_with_id(
         media_operations: crate::media_models::MediaOperations::from_entry(entry),
         kiro_request_schema: None,
         probe_cost_nanos: catalog_probe_cost(entry),
+        input_price_micro_usd_per_1m: catalog_input_price_micro_usd_per_1m(entry),
     });
+}
+
+fn catalog_input_price_micro_usd_per_1m(entry: &serde_json::Value) -> Option<u64> {
+    let value = entry.get("pricing")?.get("prompt")?;
+    let per_token = value
+        .as_f64()
+        .or_else(|| value.as_str()?.trim().parse::<f64>().ok())?;
+    if !per_token.is_finite() || per_token < 0.0 {
+        return None;
+    }
+    let micro_per_1m = per_token * 1_000_000_000_000.0;
+    (micro_per_1m.is_finite() && micro_per_1m <= u64::MAX as f64)
+        .then(|| micro_per_1m.round() as u64)
 }
 
 fn catalog_probe_cost(entry: &serde_json::Value) -> Option<u64> {
@@ -896,6 +947,7 @@ pub(crate) fn models_from_quota_observations<'a>(
                 media_operations: Default::default(),
                 kiro_request_schema: None,
                 probe_cost_nanos: None,
+                input_price_micro_usd_per_1m: None,
                 id: model.to_string(),
                 priority: None,
                 source: source.to_string(),
@@ -1263,6 +1315,7 @@ mod tests {
                 media_operations: Default::default(),
                 kiro_request_schema: None,
                 probe_cost_nanos: None,
+                input_price_micro_usd_per_1m: None,
                 id: " GPT-5.6-Terra ".to_string(),
                 priority: None,
                 source: "first".to_string(),
@@ -1284,6 +1337,7 @@ mod tests {
                 media_operations: Default::default(),
                 kiro_request_schema: None,
                 probe_cost_nanos: None,
+                input_price_micro_usd_per_1m: None,
                 id: "gpt-5.6-terra".to_string(),
                 priority: Some(0),
                 source: "second".to_string(),
@@ -1369,6 +1423,7 @@ mod tests {
                 media_operations: Default::default(),
                 kiro_request_schema: None,
                 probe_cost_nanos: None,
+                input_price_micro_usd_per_1m: None,
                 id: "duplicate".to_string(),
                 priority: None,
                 source: "first".to_string(),
@@ -1390,6 +1445,7 @@ mod tests {
                 media_operations: Default::default(),
                 kiro_request_schema: None,
                 probe_cost_nanos: None,
+                input_price_micro_usd_per_1m: None,
                 id: "other".to_string(),
                 priority: Some(10),
                 source: "second".to_string(),
@@ -1411,6 +1467,7 @@ mod tests {
                 media_operations: Default::default(),
                 kiro_request_schema: None,
                 probe_cost_nanos: None,
+                input_price_micro_usd_per_1m: None,
                 id: "duplicate".to_string(),
                 priority: Some(0),
                 source: "third".to_string(),

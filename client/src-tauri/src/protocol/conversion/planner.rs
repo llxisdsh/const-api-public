@@ -673,17 +673,23 @@ fn response_content_issues(
                             "response_reasoning_approximated",
                             &path,
                             "Anthropic response thinking requires an issuer-valid signature",
-                            "Reasoning lacks a valid target Anthropic signature; returning it as plain text.",
+                            "Thinking without an Anthropic signature is retained only when it has a portable continuation.",
                         );
                     }
                 }
-                if !reasoning.summary.is_empty() && target != ProtocolKind::OpenAiResponses {
+                if !reasoning.summary.is_empty()
+                    && target != ProtocolKind::OpenAiResponses
+                    && reasoning
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| !text.is_empty())
+                {
                     push_response_approximation(
                         &mut issues,
                         "response_reasoning_summary_omitted",
                         &format!("{path}.summary"),
                         "target response protocol has no equivalent reasoning-summary field",
-                        "Target protocol has no separate reasoning summary; response content is preserved.",
+                        "The target has a single reasoning field. The separate summary is omitted.",
                     );
                 }
             }

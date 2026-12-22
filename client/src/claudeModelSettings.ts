@@ -19,7 +19,8 @@ export const DEFAULT_CLAUDE_MODEL_SETTINGS: ClaudeModelSettings = {
   haiku: CLAUDE_MODEL_AUTO,
 };
 
-const CLAUDE_MODEL_SETTINGS_KEY = "const-api:claude-model-settings:v1";
+export const CLAUDE_MODEL_SETTINGS_KEY = "const-api:claude-model-settings:v1";
+export const CLAUDE_DESKTOP_MODEL_MAPPING_KEY = "const-api:claude-desktop-model-mapping:v1";
 
 export function claudeModelListStatus(
   policy: Pick<ModelCompatibilityPolicyState, "status" | "syncError" | "platformSyncAvailable" | "localModelReadinessPending">,
@@ -76,6 +77,28 @@ export function writeClaudeModelSettings(settings: ClaudeModelSettings) {
   try {
     window.localStorage.setItem(
       CLAUDE_MODEL_SETTINGS_KEY,
+      JSON.stringify(normalizeClaudeModelSettings(settings)),
+    );
+  } catch {
+    // UI preferences are best-effort; tool configuration remains authoritative.
+  }
+}
+
+export function readClaudeDesktopModelMapping(): ClaudeModelSettings | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const stored = window.localStorage.getItem(CLAUDE_DESKTOP_MODEL_MAPPING_KEY);
+    return stored ? normalizeClaudeModelSettings(JSON.parse(stored)) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeClaudeDesktopModelMapping(settings: ClaudeModelSettings) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      CLAUDE_DESKTOP_MODEL_MAPPING_KEY,
       JSON.stringify(normalizeClaudeModelSettings(settings)),
     );
   } catch {

@@ -10,17 +10,17 @@ pub(crate) use installation::installation_id;
 /// It changes together with the adapter; discovering a newer package version
 /// at runtime is not evidence that this binary implements its wire contract.
 /// The models endpoint also gates its catalog on this version's `client_version`.
-pub(crate) const BUNDLED_CODEX_CLIENT_VERSION: &str = "0.177.3";
+pub(crate) const BUNDLED_CODEX_CLIENT_VERSION: &str = "0.179.0";
 /// The subscription adapter presents one official interactive Codex client.
 /// The User-Agent prefix, `originator`, and `version` header must always name
 /// the same client family. This is a compatibility invariant, not evidence
 /// about upstream capacity or risk-control decisions.
 pub(crate) const CODEX_ORIGINATOR: &str = "Codex Desktop";
-// Store package OpenAI.Codex 26.1209.2770.0, verified 2026-12-12. Pair the
+// Store package OpenAI.Codex 26.1215.9514.0, verified 2026-12-22. Pair the
 // packaged codex.exe with owl-app.ini's AppVersion independently of CLI releases.
 // Evidence and Core SHA256: docs/subscription-adapters.md.
-const DESKTOP_CORE_VERSION: &str = "0.177.1";
-const DESKTOP_APP_VERSION: &str = "26.1209.22210";
+const DESKTOP_CORE_VERSION: &str = "0.179.0";
+const DESKTOP_APP_VERSION: &str = "26.1215.71434";
 pub(crate) const LIVE_MODEL: &str = "gpt-live-1.1-codex";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -56,22 +56,25 @@ impl CodexProfile {
         slot.get_or_init(|| self.build_identity()).clone()
     }
 
+    pub(crate) fn originator(self) -> &'static str {
+        match self {
+            Self::Desktop => CODEX_ORIGINATOR,
+            Self::Tui => "codex-tui",
+            Self::Cli => "codex_cli_rs",
+            Self::Exec => "codex_exec",
+        }
+    }
+
     fn build_identity(self) -> CodexClientIdentity {
-        let (originator, version, app_version) = match self {
-            Self::Desktop => (
-                CODEX_ORIGINATOR,
-                DESKTOP_CORE_VERSION,
-                Some(DESKTOP_APP_VERSION),
-            ),
+        let (version, app_version) = match self {
+            Self::Desktop => (DESKTOP_CORE_VERSION, Some(DESKTOP_APP_VERSION)),
             Self::Tui => (
-                "codex-tui",
                 BUNDLED_CODEX_CLIENT_VERSION,
                 Some(BUNDLED_CODEX_CLIENT_VERSION),
             ),
-            Self::Cli => ("codex_cli_rs", BUNDLED_CODEX_CLIENT_VERSION, None),
-            Self::Exec => ("codex_exec", BUNDLED_CODEX_CLIENT_VERSION, None),
+            Self::Cli | Self::Exec => (BUNDLED_CODEX_CLIENT_VERSION, None),
         };
-        build_codex_identity(originator, version, app_version, "bundled", 0)
+        build_codex_identity(self.originator(), version, app_version, "bundled", 0)
     }
 }
 

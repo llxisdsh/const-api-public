@@ -209,7 +209,7 @@ struct Store {
     // Successful probe timing is display data, never admission evidence.
     probe_observations: BTreeMap<String, ProbeObservation>,
     #[serde(skip)]
-    health_observations: BTreeMap<String, (String, super::health_recovery::HealthObservation)>,
+    health_observations: BTreeMap<(String, String), super::health_recovery::HealthObservation>,
     #[serde(skip)]
     checking: HashSet<String>,
 }
@@ -378,6 +378,7 @@ pub(super) fn record_health_observation(
     observation: super::health_recovery::HealthObservation,
 ) {
     let identity = fingerprint(channel);
+    let key = (channel.id.clone(), identity);
     let mut state = store()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -385,8 +386,7 @@ pub(super) fn record_health_observation(
     // registered. Keep that check's model and connectivity proof for this fault.
     if !observation.reachable
         && observation.models.is_empty()
-        && let Some((previous_identity, previous)) = state.health_observations.get_mut(&channel.id)
-        && previous_identity == &identity
+        && let Some(previous) = state.health_observations.get_mut(&key)
         && previous.token == observation.token
     {
         super::merge_official_quota_windows(
@@ -396,27 +396,35 @@ pub(super) fn record_health_observation(
         return;
     }
     // Same bound as the existing per-channel observation cache; nothing is persisted.
-    if state.health_observations.len() >= 256
-        && !state.health_observations.contains_key(&channel.id)
-    {
+    if state.health_observations.len() >= 256 && !state.health_observations.contains_key(&key) {
         state.health_observations.pop_first();
     }
-    state
-        .health_observations
-        .insert(channel.id.clone(), (identity, observation));
+    state.health_observations.insert(key, observation);
 }
 
 pub(super) fn health_observation(
     channel: &ChannelConfig,
 ) -> Option<super::health_recovery::HealthObservation> {
+    let key = (channel.id.clone(), fingerprint(channel));
     store()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .health_observations
-        .get(&channel.id)
-        .filter(|(identity, _)| identity == &fingerprint(channel))
-        .map(|(_, observation)| observation.clone())
+        .get(&key)
+        .cloned()
         .filter(|observation| !observation.token.is_empty())
+}
+
+pub(super) fn clear_health_observations_for_channel(channel_id: &str) {
+    let channel_id = channel_id.trim();
+    if channel_id.is_empty() {
+        return;
+    }
+    store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .health_observations
+        .retain(|(id, _), _| id != channel_id);
 }
 
 // This is deliberately independent of access tokens, display names, prices and model sorting.
@@ -2616,7 +2624,7 @@ mod tests {
     async fn automatic_probes_follow_the_effective_tiers_and_member_order() {
         use crate::model::{LocalModelCompatibilityProfile, ModelCompatibilityGroupConfig};
         let mut config = crate::default_config();
-        config.allow_model_equivalence = false;
+        config.allow_model_substitution = false;
         config.account_platform_id = "probe-platform".into();
         config.account_user_id = "probe-user".into();
         let profile_key = "probe-platform::probe-user";

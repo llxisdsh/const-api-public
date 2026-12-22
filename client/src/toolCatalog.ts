@@ -9,6 +9,7 @@ export type ToolModelSyncPolicy = "none" | "selected" | "catalog";
 export type ToolCatalogEntry = {
   tool: string;
   title: string;
+  searchAliases?: readonly string[];
   // Distinguish parallel editions, not every terminal-based tool.
   badge?: "AI" | "CLI" | "CN";
   description: string;
@@ -29,7 +30,7 @@ export const TOOL_CATALOG = {
     description: "OpenAI Codex is a desktop-first flagship coding agent; it is more than autocomplete, supervising parallel agents, understanding large repositories, editing files, running tests, and carrying long tasks across the app, IDE, terminal, and cloud.",
     protocols: ["openai_responses"],
     defaultProtocol: "openai_responses",
-    modelSyncPolicy: "none",
+    modelSyncPolicy: "catalog",
     officialLinks: [
       { label: "Official download", url: "https://chatgpt.com/download/" },
       { label: "GitHub", url: "https://github.com/openai/codex" },
@@ -123,7 +124,8 @@ export const TOOL_CATALOG = {
   opencode: {
     tool: "opencode",
     title: "OpenCode",
-    description: "OpenCode is an open-source AI coding agent for terminal, desktop, or IDE workflows that connects to your preferred model provider; it is a strong choice if you want freedom to change models without changing your working style.",
+    searchAliases: ["opencode2", "OpenCode 2"],
+    description: "OpenCode 1 and 2 share the same model configuration. If both opencode and opencode2 are installed, use Locate Program to choose which one to launch.",
     protocols: ["openai_responses", "anthropic_messages", "gemini_native", "openai_chat"],
     protocolScope: "model",
     defaultProtocol: "openai_responses",
@@ -513,6 +515,100 @@ export const TOOL_CATALOG = {
       { label: "Official website", url: "https://zcode.z.ai/en" },
     ],
   },
+  "omp": {
+    tool: "omp",
+    title: "Oh My Pi",
+    description: "Oh My Pi (OMP) is a terminal coding agent with separate model choices for planning, coding, and review. Pick the CONST provider in the model selector.",
+    protocols: ["openai_responses", "anthropic_messages", "gemini_native", "openai_chat"],
+    protocolScope: "model",
+    defaultProtocol: "openai_responses",
+    modelSyncPolicy: "catalog",
+    officialLinks: [
+      { label: "GitHub", url: "https://github.com/can1357/oh-my-pi" },
+    ],
+  },
+  "crush": {
+    tool: "crush",
+    title: "Crush",
+    description: "Charm’s terminal coding agent lets you choose a CONST model for large and small tasks in the model picker.",
+    protocols: ["openai_chat", "openai_responses", "anthropic_messages"],
+    defaultProtocol: "openai_chat",
+    modelSyncPolicy: "catalog",
+    officialLinks: [
+      { label: "GitHub", url: "https://github.com/charmbracelet/crush" },
+    ],
+  },
+  "kilo": {
+    tool: "kilo",
+    title: "Kilo Code",
+    searchAliases: ["kilocode"],
+    description: "Configure Kilo CLI with a dedicated CONST provider. This entry launches the CLI and leaves editor installation to you.",
+    protocols: ["openai_responses", "anthropic_messages", "gemini_native", "openai_chat"],
+    protocolScope: "model",
+    defaultProtocol: "openai_responses",
+    modelSyncPolicy: "catalog",
+    officialLinks: [
+      { label: "GitHub", url: "https://github.com/Kilo-Org/kilocode" },
+    ],
+  },
+  "droid": {
+    tool: "droid",
+    title: "Factory Droid",
+    description: "Use CONST models in Droid CLI from Custom Models in /model. Factory’s desktop app also reads the same personal settings.",
+    protocols: ["openai_chat", "openai_responses", "anthropic_messages"],
+    protocolScope: "model",
+    defaultProtocol: "openai_chat",
+    modelSyncPolicy: "catalog",
+    officialLinks: [
+      { label: "Official website", url: "https://docs.factory.com/droid-cli/quickstart" },
+    ],
+  },
+  "openclaude": {
+    tool: "openclaude",
+    title: "OpenClaude",
+    description: "Use an OpenAI-compatible CONST profile in OpenClaude. Claude Code keeps its own settings.",
+    protocols: ["openai_chat", "openai_responses"],
+    defaultProtocol: "openai_chat",
+    modelSyncPolicy: "catalog",
+    officialLinks: [
+      { label: "GitHub", url: "https://github.com/Twigpine/openclaude" },
+    ],
+  },
+  "continue": {
+    tool: "continue",
+    title: "Continue",
+    searchAliases: ["cn"],
+    description: "Connect Continue CLI (cn) to CONST through the local YAML configuration. Continue extensions can use the same local configuration.",
+    protocols: ["openai_chat"],
+    defaultProtocol: "openai_chat",
+    modelSyncPolicy: "catalog",
+    officialLinks: [
+      { label: "GitHub", url: "https://github.com/continuedev/continue" },
+    ],
+  },
+  "prime-agent": {
+    tool: "prime-agent",
+    title: "Prime Agent",
+    description: "Use CONST models for coding and research in Prime Intellect’s terminal agent. Select the CONST provider in the model picker.",
+    protocols: ["openai_responses", "anthropic_messages", "gemini_native", "openai_chat"],
+    protocolScope: "model",
+    defaultProtocol: "openai_responses",
+    modelSyncPolicy: "catalog",
+    officialLinks: [
+      { label: "GitHub", url: "https://github.com/PrimeIntellect-ai/prime-agent" },
+    ],
+  },
+  "jcode": {
+    tool: "jcode",
+    title: "jcode",
+    description: "Launch jcode with a named CONST provider profile and its own model list. Existing account credentials are kept separate.",
+    protocols: ["openai_chat"],
+    defaultProtocol: "openai_chat",
+    modelSyncPolicy: "catalog",
+    officialLinks: [
+      { label: "GitHub", url: "https://github.com/1jehuang/jcode" },
+    ],
+  },
 } as const satisfies Record<string, ToolCatalogEntry>;
 
 export type ToolCatalogId = keyof typeof TOOL_CATALOG;
@@ -566,6 +662,14 @@ export const TOOL_CATALOG_ORDER = [
   "toonflow",
   "antigravity-cli",
   "t3-code",
+  "omp",
+  "crush",
+  "kilo",
+  "droid",
+  "openclaude",
+  "continue",
+  "prime-agent",
+  "jcode",
 ] as const satisfies readonly ToolCatalogId[];
 
 export const DEFAULT_VISIBLE_TOOL_IDS = [

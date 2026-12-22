@@ -239,13 +239,16 @@ impl LocalOpenAiSubscriptionStreamState {
             self.converted_raw.len()
         );
         let wire_audit_started_at = std::time::Instant::now();
-        let wire_audit_result = append_subscription_wire_audit(
-            &self.config,
-            &self.inbound_path,
-            &self.inbound_body,
-            &payload,
-            self.started_at.elapsed(),
-        );
+        // The body may finish or be dropped after the request scope has exited.
+        let wire_audit_result = crate::supplier::http_usage::INGRESS.sync_scope("local_proxy", || {
+            append_subscription_wire_audit(
+                &self.config,
+                &self.inbound_path,
+                &self.inbound_body,
+                &payload,
+                self.started_at.elapsed(),
+            )
+        });
         log::debug!(
             "[const-api][stream-timing] id={} phase=wire_audit_complete elapsed_ms={} duration_ms={} ok={} finalization={} terminal_seen={} downstream_cancelled={}",
             self.timing_id,
@@ -833,7 +836,8 @@ async fn forward_non_openai_subscription_local_stream_response_with_cache_identi
     let task_upstream_override = upstream_override.map(str::to_string);
     let task_request_headers = request_headers;
     let task_cache_identity = cache_identity.map(str::to_string);
-    crate::spawn_logged("local subscription stream task", async move {
+    // Spawned tasks do not inherit the proxy's task-local ingress.
+    let task = async move {
         let panic_outbound = outbound.clone();
         let guarded =
             crate::catch_runtime_panic("local subscription stream execution", async move {
@@ -935,7 +939,8 @@ async fn forward_non_openai_subscription_local_stream_response_with_cache_identi
                 })
                 .await;
         }
-    });
+    };
+    crate::spawn_logged("local subscription stream task", crate::supplier::http_usage::INGRESS.scope("local_proxy", task));
 
     let first = inbound
         .recv()

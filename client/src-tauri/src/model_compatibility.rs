@@ -373,7 +373,7 @@ pub(crate) fn model_compatibility_candidates(
     config: &ClientConfig,
     requested_model: &str,
 ) -> Vec<String> {
-    if !config.allow_model_equivalence {
+    if !config.allow_model_substitution {
         return Vec::new();
     }
     let profile = effective_local_model_compatibility_profile(config);
@@ -460,7 +460,7 @@ pub(crate) fn anthropic_model_routes(
 
     let mut routes = Vec::new();
     let mut seen_routes = HashSet::new();
-    if config.allow_model_equivalence {
+    if config.allow_model_substitution {
         let profile = effective_local_model_compatibility_profile(config);
         for (group_index, group) in profile.model_groups.iter().enumerate() {
             if group.disabled {
@@ -1397,10 +1397,19 @@ fn payload_from_profile(
         serde_json::to_value(&profile.template_model_groups)
             .unwrap_or_else(|_| Value::Array(Vec::new())),
     );
+    let config = state
+        .proxy_config
+        .snapshot()
+        .unwrap_or_else(|err| err.into_inner());
+    let local = local_model_availability(state, &config);
     object.insert(
         "catalog_models".to_string(),
-        serde_json::to_value(catalog_models_for_payload(state, profile))
-            .unwrap_or_else(|_| Value::Array(Vec::new())),
+        serde_json::to_value(catalog_models_for_payload(
+            &config,
+            profile,
+            &local.tool_models,
+        ))
+        .unwrap_or_else(|_| Value::Array(Vec::new())),
     );
     object.insert(
         "aliases".to_string(),
@@ -1411,9 +1420,11 @@ fn payload_from_profile(
         "sync_status".to_string(),
         Value::String(profile.sync_status.clone()),
     );
-    let (local_models, pending) = local_model_availability(state);
-    object.insert("local_model_readiness_pending".into(), Value::Bool(pending));
-    object.insert("local_available_models".to_string(), json!(local_models));
+    object.insert(
+        "local_model_readiness_pending".into(),
+        Value::Bool(local.pending),
+    );
+    object.insert("local_available_models".to_string(), json!(local.models));
     object
         .entry("platform_available_models".to_string())
         .or_insert_with(|| Value::Array(Vec::new()));
@@ -1685,16 +1696,18 @@ fn aliases_for_groups(groups: &[ModelCompatibilityGroupConfig]) -> HashMap<Strin
     aliases
 }
 
-fn local_model_availability(state: &AppState) -> (Vec<String>, bool) {
-    let config = state
-        .proxy_config
-        .snapshot()
-        .unwrap_or_else(|err| err.into_inner());
+struct LocalModelAvailability {
+    models: Vec<String>,
+    tool_models: HashSet<String>,
+    pending: bool,
+}
+
+fn local_model_availability(state: &AppState, config: &ClientConfig) -> LocalModelAvailability {
     let (ready, pending) = state
         .local_channel_readiness
         .lock()
         .map(|readiness| {
-            let pending = crate::proxy::local_channels(&config)
+            let pending = crate::proxy::local_channels(config)
                 .any(|channel| !readiness.contains_key(&channel.id));
             let ready = readiness
                 .iter()
@@ -1703,56 +1716,56 @@ fn local_model_availability(state: &AppState) -> (Vec<String>, bool) {
             (ready, pending)
         })
         .unwrap_or_else(|_| (HashSet::new(), true));
-    let models = crate::proxy::local_model_entries(&config, &ready)
-        .into_iter()
-        .filter_map(|model| model.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    (models, pending)
-}
-
-fn configured_local_model_ids(state: &AppState) -> Vec<String> {
-    let config = state
-        .proxy_config
-        .lock()
-        .map(|config| config.clone())
-        .unwrap_or_else(|_| {
-            load_config_from_path(&state.config_path).unwrap_or_else(|_| crate::default_config())
-        });
-    let mut seen = HashSet::new();
-    config
-        .channels
-        .iter()
-        .filter(|channel| crate::proxy::channel_can_forward_locally(channel))
-        .flat_map(crate::proxy::visible_channel_models)
-        .filter_map(|model| {
-            let model = model.trim().to_string();
-            let key = normalize_model_name(&model);
-            if key.is_empty() || !seen.insert(key) {
-                return None;
+    let mut models = Vec::new();
+    let mut tool_models = HashSet::new();
+    for model in crate::proxy::local_model_entries(config, &ready) {
+        if let Some(id) = model["id"].as_str() {
+            if model["const_api"]["tool_calls"] == true {
+                tool_models.insert(normalize_model_name(id));
             }
-            Some(model)
-        })
-        .collect()
+            models.push(id.to_string());
+        }
+    }
+    LocalModelAvailability {
+        models,
+        tool_models,
+        pending,
+    }
 }
 
 fn catalog_models_for_payload(
-    state: &AppState,
+    config: &ClientConfig,
     profile: &LocalModelCompatibilityProfile,
+    local_tool_models: &HashSet<String>,
 ) -> Vec<ModelCompatibilityCatalogModel> {
     let mut models = profile.catalog_models.clone();
-    let mut seen = models
+    let mut seen = HashSet::new();
+    for model in &mut models {
+        let key = normalize_model_name(&model.id);
+        // Saving custom groups can persist local supplements from a previous
+        // snapshot. Only their tool support comes from the current ready routes.
+        if model.vendor == "local" {
+            model.tool_call = local_tool_models.contains(&key);
+        }
+        seen.insert(key);
+    }
+    let configured = config
+        .channels
         .iter()
-        .map(|model| normalize_model_name(&model.id))
-        .collect::<HashSet<_>>();
-    for id in configured_local_model_ids(state) {
-        let key = normalize_model_name(&id);
+        .filter(|channel| crate::proxy::channel_can_forward_locally(channel))
+        .flat_map(crate::proxy::visible_channel_models);
+    for model in configured {
+        let id = model.trim();
+        let key = normalize_model_name(id);
+        let tool_call = local_tool_models.contains(&key);
         if key.is_empty() || !seen.insert(key) {
             continue;
         }
         models.push(ModelCompatibilityCatalogModel {
-            display_name: id.clone(),
-            id,
+            display_name: id.to_string(),
+            id: id.to_string(),
             vendor: "local".to_string(),
+            tool_call,
             ..Default::default()
         });
     }
@@ -1775,6 +1788,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let config_path = temp.path().join("client.json");
         let mut config = crate::default_config();
+        config.allow_model_substitution = true;
         config.account_platform_id = "platform-1".to_string();
         config.account_user_id = "user-1".to_string();
         config.account_device_api_key = "saved-device-key".to_string();
@@ -1822,6 +1836,7 @@ mod tests {
 
     fn profile_config(groups: Vec<ModelCompatibilityGroupConfig>) -> ClientConfig {
         let mut config = crate::default_config();
+        config.allow_model_substitution = true;
         config.account_platform_id = "platform-1".to_string();
         config.account_user_id = "user-1".to_string();
         config.account_device_api_key = "sk-device".to_string();
@@ -1859,6 +1874,7 @@ mod tests {
     #[test]
     fn embedded_default_keeps_local_compatibility_available_before_login() {
         let mut config = crate::default_config();
+        config.allow_model_substitution = true;
         config.account_platform_id.clear();
         config.account_user_id.clear();
         config.model_compatibility_profiles.clear();
@@ -1866,11 +1882,12 @@ mod tests {
         assert_eq!(
             model_compatibility_candidates(&config, "claude-opus-5-5"),
             vec![
-                "claude-fable-5-2",
+                "claude-opus-5-6",
                 "gpt-6.3-astra",
+                "claude-fable-5-2",
+                "gemini-4-neon",
                 "gpt-6.2-astra",
-                "gpt-6-astra",
-                "gemini-4-carbon"
+                "gpt-6-astra"
             ]
         );
     }
@@ -2103,7 +2120,7 @@ mod tests {
         config.account_platform_id.clear();
         config.account_user_id.clear();
         config.model_compatibility_profiles.clear();
-        config.allow_model_equivalence = true;
+        config.allow_model_substitution = true;
         for (model, first) in [
             ("gpt-5.5", "gpt-6.1-terra"),
             ("deepseek-v4.1-flash-1017", "claude-haiku-5-5"),
@@ -2146,9 +2163,9 @@ mod tests {
             assert!(candidates.iter().any(|id| id == "gpt-6-astra"), "{model}");
             assert!(!candidates.iter().any(|id| id == "codex-auto-review"));
             assert!(!candidates.iter().any(|id| id == "gpt-5.2-codex"));
-            config.allow_model_equivalence = false;
+            config.allow_model_substitution = false;
             assert!(model_compatibility_candidates(&config, model).is_empty());
-            config.allow_model_equivalence = true;
+            config.allow_model_substitution = true;
         }
         for model in [
             "grok-4.6",
@@ -2190,7 +2207,7 @@ mod tests {
         config.account_platform_id.clear();
         config.account_user_id.clear();
         config.model_compatibility_profiles.clear();
-        config.allow_model_equivalence = true;
+        config.allow_model_substitution = true;
         let removed = [
             "gpt-5.4",
             "gemini-3.1-pro-preview-customtools",
@@ -2388,6 +2405,7 @@ mod tests {
     #[test]
     fn remote_server_snapshot_contributes_preferences_but_never_replaces_catalog() {
         let mut config = crate::default_config();
+        config.allow_model_substitution = true;
         config.account_platform_id = "platform-1".to_string();
         config.account_user_id = "user-1".to_string();
         config.account_device_api_key = "sk-device".to_string();
@@ -2515,36 +2533,114 @@ mod tests {
         let state = crate::runtime::create_runtime_state(config_path, config);
         let profile = client_default_model_compatibility_profile();
 
-        let catalog = catalog_models_for_payload(&state, &profile);
+        let config = state.proxy_config.snapshot().unwrap();
+        let local = local_model_availability(&state, &config);
+        let catalog = catalog_models_for_payload(&config, &profile, &local.tool_models);
+        assert!(catalog.iter().any(|model| model.id == "custom/local-gpt-6"
+            && model.vendor == "local"
+            && !model.tool_call));
         assert!(
-            catalog
+            !local
+                .models
                 .iter()
-                .any(|model| model.id == "custom/local-gpt-6" && model.vendor == "local")
+                .any(|model| model == "custom/local-gpt-6")
         );
-        let (available, pending) = local_model_availability(&state);
-        assert!(!available.iter().any(|model| model == "custom/local-gpt-6"));
-        assert!(!pending, "disabled channels have no pending check");
+        assert!(!local.pending, "disabled channels have no pending check");
         let channel_id = {
             let mut config = state.proxy_config.lock().unwrap();
             let channel = &mut config.channels[0];
             channel.enabled = true;
             channel.id.clone()
         };
-        assert!(local_model_availability(&state).1);
+        let config = state.proxy_config.snapshot().unwrap();
+        assert!(local_model_availability(&state, &config).pending);
         state
             .local_channel_readiness
             .lock()
             .unwrap()
             .insert(channel_id, false);
         assert!(
-            !local_model_availability(&state).1,
+            !local_model_availability(&state, &config).pending,
             "a completed unavailable check is definitive"
+        );
+    }
+
+    #[test]
+    fn compatibility_catalog_projects_ready_tool_support_only_for_local_supplements() {
+        use crate::model::ChannelCapabilityProfile;
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::default_config();
+        let channel = &mut config.channels[0];
+        channel.enabled = true;
+        channel.models = [
+            "gemini-helium",
+            "saved-local",
+            "image-only",
+            "catalog-no-tools",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        channel.supported_protocols = vec!["gemini_native".into()];
+        channel.capability_profiles = vec![
+            ChannelCapabilityProfile {
+                protocol: "gemini_native".into(),
+                tool_calls: true,
+                verification_state: "declared".into(),
+                ..Default::default()
+            },
+            ChannelCapabilityProfile {
+                protocol: "gemini_native".into(),
+                model_pattern: "image-only".into(),
+                catalog_metadata: true,
+                catalog_text_output: Some(false),
+                verification_state: "declared".into(),
+                ..Default::default()
+            },
+        ];
+        let id = channel.id.clone();
+        let state = crate::runtime::create_runtime_state(temp.path().join("client.json"), config);
+        let mut profile = client_default_model_compatibility_profile();
+        profile.catalog_models = vec![
+            ModelCompatibilityCatalogModel {
+                id: "catalog-no-tools".into(),
+                tool_call: false,
+                ..Default::default()
+            },
+            ModelCompatibilityCatalogModel {
+                id: "saved-local".into(),
+                vendor: "local".into(),
+                ..Default::default()
+            },
+        ];
+        state
+            .local_channel_readiness
+            .lock()
+            .unwrap()
+            .insert(id, true);
+        let payload = payload_from_profile(&state, None, &profile, None);
+        let models = payload["catalog_models"].as_array().unwrap();
+        let has_tools =
+            |id: &str| models.iter().find(|m| m["id"] == id).unwrap()["tool_call"] == true;
+        assert!(
+            payload["local_available_models"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("gemini-helium"))
+        );
+        assert!(has_tools("gemini-helium"));
+        assert!(has_tools("saved-local"));
+        assert!(!has_tools("image-only"));
+        assert!(!has_tools("catalog-no-tools"));
+        assert!(
+            !profile.catalog_models[1].tool_call,
+            "do not mutate the saved profile"
         );
     }
 
     #[test]
     fn codex_legacy_models_are_candidates_but_guardian_stays_request_only() {
         let mut config = crate::default_config();
+        config.allow_model_substitution = true;
         config.model_compatibility_profiles.clear();
         let profile = client_default_model_compatibility_profile();
         let standard = profile
@@ -2650,7 +2746,8 @@ mod tests {
 
     #[test]
     fn anthropic_routes_use_compatible_claude_names_for_non_anthropic_models() {
-        let config = crate::default_config();
+        let mut config = crate::default_config();
+        config.allow_model_substitution = true;
         let routes = anthropic_model_routes(
             &config,
             &[
@@ -2672,7 +2769,8 @@ mod tests {
 
     #[test]
     fn anthropic_routes_publish_lower_groups_when_higher_supply_is_live() {
-        let config = crate::default_config();
+        let mut config = crate::default_config();
+        config.allow_model_substitution = true;
         assert!(anthropic_model_routes(&config, &[]).is_empty());
 
         let routes = anthropic_model_routes(&config, &["gpt-5.6-sol".to_string()]);
@@ -2745,7 +2843,7 @@ mod tests {
     #[test]
     fn anthropic_routes_keep_native_models_without_equivalence() {
         let mut config = crate::default_config();
-        config.allow_model_equivalence = false;
+        config.allow_model_substitution = false;
 
         assert_eq!(
             anthropic_model_routes(

@@ -1365,6 +1365,11 @@ pub(crate) async fn send_supplier_message(
     if IN_PROCESS_SUPPLIER_OUTPUT.try_with(|local| local.same_channel(outbound)).unwrap_or(false) {
         return outbound.send(msg).await.map_err(|_| anyhow!("supplier turn closed"));
     }
+    if matches!(msg.kind.as_str(), "http_response" | "stream_start")
+        || (msg.kind == "duplex_server_frame" && msg.payload.get("turn_terminal").and_then(|v| v.as_bool()) == Some(true))
+    {
+        msg.payload.insert("public_search_v1".into(), serde_json::Value::Bool(true));
+    }
     let pending_supplier_output = crate::update_activity::track_supplier_output_before_send();
     reserve_supplier_output(outbound, &mut msg).await?;
     let request_id = msg.id.clone();

@@ -578,7 +578,7 @@ mod tests {
             ]
         );
         let mut config = crate::default_config();
-        config.allow_model_equivalence = false;
+        config.allow_model_substitution = false;
         for (public, wire) in [
             ("composer-2.5", "composer-2.5"),
             ("gemini-3-flash-preview", "gemini-3-flash"),

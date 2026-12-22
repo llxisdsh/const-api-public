@@ -103,6 +103,7 @@ mod kiro;
 mod lan_share;
 mod launch;
 mod legal_notice;
+mod local_pricing;
 mod logging;
 mod media_cli;
 mod media_models;
@@ -122,6 +123,7 @@ mod opencode;
 mod opencode_client;
 mod opendesign;
 mod outgoing_secrets;
+mod web_search;
 mod window_memory;
 
 mod media_request;
@@ -276,8 +278,8 @@ const GROK_MODELS_URL: &str = "https://cli-chat-proxy.grok.com/v1/models";
 const GROK_RESPONSES_URL: &str = "https://cli-chat-proxy.grok.com/v1/responses";
 const GROK_BILLING_CREDITS_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
 const GROK_BILLING_MONTHLY_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing";
-// Official https://x.ai/cli/stable, checked against the headless client on 2026-12-08.
-const GROK_CLI_VERSION: &str = "1.0.106";
+// Official https://x.ai/cli/stable, checked against the headless client on 2026-12-22.
+const GROK_CLI_VERSION: &str = "1.0.116";
 const GROK_CLI_CLIENT_IDENTIFIER: &str = "grok-shell";
 const ANTIGRAVITY_OAUTH_CLIENT_ID: &str = match option_env!("CONST_LOCAL_ANTIGRAVITY_CLIENT_ID") { Some(value) => value, None => "" };
 const ANTIGRAVITY_OAUTH_CLIENT_SECRET: &str = match option_env!("CONST_LOCAL_ANTIGRAVITY_CLIENT_SECRET") { Some(value) => value, None => "" };
@@ -289,8 +291,8 @@ const ANTIGRAVITY_DAILY_API_BASE_URL: &str = "https://daily-cloudcode-pa.googlea
 const ANTIGRAVITY_REDIRECT_URI: &str = "http://localhost:51121/oauth-callback";
 const ANTIGRAVITY_SCOPES: &str = "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs";
 // Current Antigravity Hub version used when an updater override is absent;
-// checked against the official updater manifest on 2026-12-12.
-const ANTIGRAVITY_DEFAULT_USER_AGENT_VERSION: &str = "2.40.0";
+// checked against the official updater manifest on 2026-12-22.
+const ANTIGRAVITY_DEFAULT_USER_AGENT_VERSION: &str = "2.42.0";
 const ANTIGRAVITY_GOOG_API_CLIENT: &str = "gl-node/22.21.1";
 const SKIP_LOCAL_SHORT_CIRCUIT_HEADER: &str = "x-const-api-skip-local";
 const USE_LOCAL_SHORT_CIRCUIT_HEADER: &str = "x-const-api-use-local";
@@ -1065,7 +1067,7 @@ async fn run_desktop_host(
             get_config,
             save_config,
             save_routing_preference,
-            set_development_request_route,
+            save_max_input_price_limit,
             image_cli::image_command_usage,
             save_supplier_config,
             save_supplier_channel,
@@ -1075,7 +1077,10 @@ async fn run_desktop_host(
             model_discovery::get_available_model_directory,
             tool_model_injection::get_tool_model_recommendations,
             tool_model_injection::save_tool_model_injection_settings,
-            tool_config::save_media_skill_tools,
+            tool_config::save_skill_tools,
+            tool_config::builtin_skill_content,
+            web_search::keys::search_key_status,
+            web_search::keys::save_search_keys,
             power_management::set_prevent_sleep_while_supplying,
             set_lan_share_connect_address,
             set_lan_share_models,
@@ -1612,15 +1617,26 @@ async fn save_supplier_channel(
     reuse_model_evidence: bool,
 ) -> Result<ChannelConfig, String> {
     let id = &channel.id;
+    let credentials_changed = channel.upstream_api_key != base_channel.upstream_api_key
+        || !channel_detection_inputs_match(&channel, &base_channel);
     let (saved, ()) = commit_config_update(&state.config_path, &state.proxy_config, |current| {
         apply_renderer_supplier_channel(current, &channel, &base_channel, reuse_model_evidence)
     })
     .map_err(|err| err.to_string())?;
-    saved
+    let saved_channel = saved
         .channels
         .into_iter()
         .find(|c| &c.id == id)
-        .ok_or_else(|| "saved channel missing from config".to_string())
+        .ok_or_else(|| "saved channel missing from config".to_string())?;
+    if credentials_changed {
+        let _ = supplier::reset_subscription_safety_state_for_channel(
+            &config::supplier_from_channel(&saved_channel),
+        );
+        if let Ok(mut routes) = state.local_model_quota_routes.lock() {
+            routes.retain(|key, _| key.split_once('\0').is_none_or(|(cid, _)| cid != id));
+        }
+    }
+    Ok(saved_channel)
 }
 
 fn apply_renderer_supplier_channel(
@@ -1656,7 +1672,7 @@ async fn save_local_channel_priorities(
     priorities: HashMap<String, std::num::NonZeroU32>,
 ) -> Result<(), String> {
     commit_config_update(&state.config_path, &state.proxy_config, |config| {
-        apply_local_channel_priorities(&mut config.channels, &priorities);
+        apply_local_channel_priorities(config, &priorities);
         Ok(())
     })
     .map(|_| ())
@@ -1664,25 +1680,43 @@ async fn save_local_channel_priorities(
 }
 
 fn apply_local_channel_priorities(
-    channels: &mut [ChannelConfig],
+    config: &mut ClientConfig,
     priorities: &HashMap<String, std::num::NonZeroU32>,
 ) {
-    for channel in channels.iter_mut() {
+    if let Some(platform_priority) = priorities.get(crate::proxy::PLATFORM_MARKET_PRIORITY_ID) {
+        config.platform_priority = Some(platform_priority.get());
+    }
+    for channel in config.channels.iter_mut() {
         if let Some(priority) = priorities.get(&channel.id) {
             channel.v2.local_priority = Some(priority.get());
         }
     }
     // Persist the tier order for older clients and keep ties stable.
-    channels.sort_by_key(|c| c.v2.local_priority);
+    config.channels.sort_by_key(|c| c.v2.local_priority);
+    if let Some(platform_priority) = config.platform_priority {
+        config.prefer_local_supply = config
+            .channels
+            .iter()
+            .filter(|channel| channel.enabled)
+            .any(|channel| {
+                channel
+                    .v2
+                    .local_priority
+                    .is_some_and(|p| p < platform_priority)
+            });
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RoutingPreference {
+    PlatformSupplyEnabled,
     PreferLocalSupply,
-    AllowModelEquivalence,
+    AllowModelSubstitution,
     ProtectOutgoingSecrets,
     ConfigureImageSkill,
+    ConfigureSessionSkill,
+    ConfigureSearchSkill,
 }
 
 #[tauri::command]
@@ -1710,35 +1744,53 @@ fn save_routing_preference_authoritatively(
     // configuration; routing reads its preferences on subsequent requests.
     let (config, ()) = commit_config_update(config_path, live_config, |config| {
         match preference {
+            RoutingPreference::PlatformSupplyEnabled => config.platform_supply_enabled = enabled,
+            // Older renderers can still save the legacy default. Never erase
+            // a market position the user already set in the channel list.
             RoutingPreference::PreferLocalSupply => config.prefer_local_supply = enabled,
-            RoutingPreference::AllowModelEquivalence => config.allow_model_equivalence = enabled,
+            RoutingPreference::AllowModelSubstitution => config.allow_model_substitution = enabled,
             RoutingPreference::ProtectOutgoingSecrets => config.protect_outgoing_secrets = enabled,
             RoutingPreference::ConfigureImageSkill => config.configure_image_skill = enabled,
+            RoutingPreference::ConfigureSessionSkill => config.configure_session_skill = enabled,
+            RoutingPreference::ConfigureSearchSkill => config.configure_search_skill = enabled,
         }
         Ok(())
     })?;
     Ok(match preference {
+        RoutingPreference::PlatformSupplyEnabled => config.platform_supply_enabled,
         RoutingPreference::PreferLocalSupply => config.prefer_local_supply,
-        RoutingPreference::AllowModelEquivalence => config.allow_model_equivalence,
+        RoutingPreference::AllowModelSubstitution => config.allow_model_substitution,
         RoutingPreference::ProtectOutgoingSecrets => config.protect_outgoing_secrets,
         RoutingPreference::ConfigureImageSkill => config.configure_image_skill,
+        RoutingPreference::ConfigureSessionSkill => config.configure_session_skill,
+        RoutingPreference::ConfigureSearchSkill => config.configure_search_skill,
     })
 }
 
 #[tauri::command]
-async fn set_development_request_route(
+async fn save_max_input_price_limit(
     state: State<'_, AppState>,
-    route: DevRequestRoute,
-) -> Result<DevRequestRoute, String> {
-    if !dev_request_route_available() {
-        return Err("request route testing requires the Dev profile".to_string());
-    }
-    let (config, ()) = commit_config_update(&state.config_path, &state.proxy_config, |config| {
-        config.development_request_route = route;
+    limit_usd_per_1m: Option<f64>,
+) -> Result<Option<f64>, String> {
+    save_max_input_price_limit_authoritatively(
+        &state.config_path,
+        &state.proxy_config,
+        limit_usd_per_1m,
+    )
+    .map_err(|err| err.to_string())
+}
+
+fn save_max_input_price_limit_authoritatively(
+    config_path: &std::path::PathBuf,
+    live_config: &Arc<crate::config::LiveClientConfig>,
+    limit_usd_per_1m: Option<f64>,
+) -> Result<Option<f64>> {
+    let normalized = crate::local_pricing::normalize_max_input_price_usd(limit_usd_per_1m)?;
+    let (config, ()) = commit_config_update(config_path, live_config, |config| {
+        config.max_input_price_usd_per_1m = normalized;
         Ok(())
-    })
-    .map_err(|err| err.to_string())?;
-    Ok(config.development_request_route)
+    })?;
+    Ok(config.max_input_price_usd_per_1m)
 }
 
 #[tauri::command]
@@ -1766,8 +1818,7 @@ fn save_config_authoritatively(
     config: AccessConfigUpdate,
 ) -> Result<ClientConfig> {
     let (authoritative, ()) = commit_config_update(config_path, live_config, move |current| {
-        apply_renderer_access_config(current, &config);
-        Ok(())
+        apply_renderer_access_config(current, &config)
     })?;
     Ok(authoritative)
 }
@@ -1910,23 +1961,46 @@ fn apply_renderer_supplier_config(
     }
 }
 
+fn deserialize_optional_nullable_f64<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<f64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<f64>::deserialize(deserializer)?))
+}
+
 #[derive(Debug, Deserialize)]
 struct AccessConfigUpdate {
     listen: String,
     allow_lan_access: bool,
     proxy_auto_start: bool,
     api_key: String,
-    allow_model_equivalence: bool,
+    #[serde(default)]
+    allow_model_substitution: bool,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_f64")]
+    max_input_price_usd_per_1m: Option<Option<f64>>,
     prefer_local_supply: bool,
 }
 
-fn apply_renderer_access_config(current: &mut ClientConfig, incoming: &AccessConfigUpdate) {
+fn apply_renderer_access_config(
+    current: &mut ClientConfig,
+    incoming: &AccessConfigUpdate,
+) -> Result<()> {
+    let next_limit = match incoming.max_input_price_usd_per_1m {
+        Some(value) => Some(crate::local_pricing::normalize_max_input_price_usd(value)?),
+        None => None,
+    };
     current.listen = incoming.listen.clone();
     current.allow_lan_access = incoming.allow_lan_access;
     current.proxy_auto_start = incoming.proxy_auto_start;
     current.api_key = incoming.api_key.clone();
-    current.allow_model_equivalence = incoming.allow_model_equivalence;
+    current.allow_model_substitution = incoming.allow_model_substitution;
+    if let Some(limit) = next_limit {
+        current.max_input_price_usd_per_1m = limit;
+    }
     current.prefer_local_supply = incoming.prefer_local_supply;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1936,7 +2010,8 @@ fn access_config_update(config: &ClientConfig) -> AccessConfigUpdate {
         allow_lan_access: config.allow_lan_access,
         proxy_auto_start: config.proxy_auto_start,
         api_key: config.api_key.clone(),
-        allow_model_equivalence: config.allow_model_equivalence,
+        allow_model_substitution: config.allow_model_substitution,
+        max_input_price_usd_per_1m: Some(config.max_input_price_usd_per_1m),
         prefer_local_supply: config.prefer_local_supply,
     }
 }
@@ -1944,9 +2019,6 @@ fn access_config_update(config: &ClientConfig) -> AccessConfigUpdate {
 fn config_for_renderer(config: &ClientConfig) -> Result<serde_json::Value, String> {
     let mut value = serde_json::to_value(config).map_err(|err| err.to_string())?;
     if let Some(object) = value.as_object_mut() {
-        if !dev_request_route_available() {
-            object.remove("development_request_route");
-        }
         object.remove("account_device_api_key");
         object.remove("model_compatibility_profiles");
         object.insert(
@@ -2503,13 +2575,29 @@ async fn validate_channel_upstream(
 ) -> Result<SupplierChannelValidationResult, String> {
     let enabled = channel.enabled;
     let share_enabled = channel.share_enabled;
-    let (mut channel, health) =
+    let matches_saved = state
+        .proxy_config
+        .snapshot()
+        .map_err(|err| err.to_string())?
+        .channels
+        .iter()
+        .any(|saved| {
+            saved.id == channel.id
+                && saved.upstream_api_key == channel.upstream_api_key
+                && channel_detection_inputs_match(saved, &channel)
+        });
+    let (mut channel, mut health) =
         supplier::health_recovery::check_channel(state.inner(), &channel, async {
             supplier::validate_supplier_channel(channel.clone(), SupplierCheckMode::FullInteractive)
                 .await
                 .map_err(|err| err.to_string())
         })
         .await?;
+    supplier::health_recovery::refresh_health_after_safety_recovery(
+        &channel,
+        &mut health,
+        !matches_saved,
+    );
     channel.enabled = enabled;
     channel.share_enabled = share_enabled;
     Ok(SupplierChannelValidationResult { channel, health })
@@ -3162,7 +3250,6 @@ async fn execute_tool_config_operation(
     protocol: Option<String>,
     claude_model_settings: Option<ClaudeModelSettings>,
     tool_model_mapping: Option<tool_model_mapping::ModelMap>,
-    codex_model_source: Option<CodexModelSource>,
     remove_mode: Option<String>,
     confirmation_token: Option<String>,
     restart: bool,
@@ -3220,7 +3307,6 @@ async fn execute_tool_config_operation(
                 action,
                 remove_mode,
                 protocol,
-                codex_model_source,
                 confirmation_token,
             )
             .await
@@ -3320,7 +3406,6 @@ async fn execute_codex_tool_config_operation_inner(
     action: ToolConfigAction,
     remove_mode: ToolConfigRemoveMode,
     protocol: Option<String>,
-    model_source: Option<CodexModelSource>,
     confirmation_token: Option<String>,
 ) -> Result<ToolConfigOperationResponse, String> {
     ensure_tool_config_operation_active(&operation, "configuration load")
@@ -3339,24 +3424,13 @@ async fn execute_codex_tool_config_operation_inner(
     } else {
         Some(resolve_tool_protocol("codex", protocol.as_deref()).map_err(|err| err.to_string())?)
     };
-    let model_source = if action == ToolConfigAction::Remove {
-        CodexModelSource::Codex
-    } else {
-        model_source.unwrap_or(current_codex_model_source().map_err(|err| err.to_string())?)
-    };
-    let models = if action == ToolConfigAction::Apply && model_source == CodexModelSource::Const {
-        let models = fetch_local_platform_models_for_operation(&cfg, &operation, "codex").await?;
-        if !models.iter().any(codex_catalog_model_eligible) {
-            return Err(model_refresh_unavailable_error(
-                &cfg, &operation, "codex", "Codex",
-            ));
-        }
-        models
+    let models = if action == ToolConfigAction::Apply {
+        require_tool_model_snapshot_for_operation(&cfg, &operation, "codex", "Codex").await?
     } else {
         Vec::new()
     };
-    let include_skill = media_skill_enabled(&cfg, "codex");
-    let model_context = format!("{model_source:?}:{models:?}:image_skill={}", include_skill);
+    let skills = BuiltinSkills::for_tool(&cfg, "codex");
+    let model_context = format!("{models:?}:skills={skills:?}");
     let context_digest = tool_config_operation_context_digest(
         &state.config_path,
         &api_key,
@@ -3373,15 +3447,14 @@ async fn execute_codex_tool_config_operation_inner(
     // complete atomic Codex operation off the async runtime that serves proxy
     // requests and supplier traffic.
     tauri::async_runtime::spawn_blocking(move || {
-        let catalog =
-            if action == ToolConfigAction::Apply && model_source == CodexModelSource::Const {
-                Some(
-                    build_codex_model_catalog(&models, &read_codex_cached_models())
-                        .map_err(|err| err.to_string())?,
-                )
-            } else {
-                None
-            };
+        let catalog = if action == ToolConfigAction::Apply {
+            Some(
+                build_codex_model_catalog(&models, &read_codex_cached_models())
+                    .map_err(|err| err.to_string())?,
+            )
+        } else {
+            None
+        };
         execute_atomic_tool_config_operation(
             &operation,
             protocol.map(ToolProtocol::as_str),
@@ -3393,26 +3466,25 @@ async fn execute_codex_tool_config_operation_inner(
                         &operation, stage, completed, total, ratio,
                     );
                 };
-                if action == ToolConfigAction::Remove {
+                if let Some(catalog) = &catalog {
+                    let mut result = apply_codex_config_with_catalog_and_progress(
+                        &urls.openai,
+                        &api_key,
+                        catalog,
+                        &mut report,
+                    )?;
+                    tool_config::sync_builtin_skills(&mut result, skills)?;
+                    if let Some(protocol) = protocol {
+                        attach_tool_protocol(&mut result, protocol);
+                    }
+                    Ok(result)
+                } else {
                     remove_codex_config_with_progress_and_mode(
                         &urls.openai,
                         &api_key,
                         remove_mode,
                         &mut report,
                     )
-                } else {
-                    let mut result = apply_codex_config_with_catalog_and_progress(
-                        &urls.openai,
-                        &api_key,
-                        Some(model_source),
-                        catalog.as_ref(),
-                        &mut report,
-                    )?;
-                    tool_config::sync_tool_image_skill(&mut result, include_skill)?;
-                    if let Some(protocol) = protocol {
-                        attach_tool_protocol(&mut result, protocol);
-                    }
-                    Ok(result)
                 }
             },
             |launch_context| launch_tool_program_for_atomic_operation("codex", launch_context),
@@ -3477,7 +3549,7 @@ async fn execute_tool_config_operation_inner(
     }
 
     let requested_protocol = protocol.as_deref();
-    let include_skill = media_skill_enabled(&cfg, tool);
+    let skills = BuiltinSkills::for_tool(&cfg, tool);
     let outcome = if tool == "claude" {
         let settings = claude_model_settings.unwrap_or_default();
         validate_claude_model_settings(&settings).map_err(|err| err.to_string())?;
@@ -3494,7 +3566,7 @@ async fn execute_tool_config_operation_inner(
         );
         execute_previewed_tool_config_operation(
             operation,
-            include_skill,
+            skills,
             Some(protocol.as_str()),
             &context_digest,
             confirmation_token.as_deref(),
@@ -3531,7 +3603,7 @@ async fn execute_tool_config_operation_inner(
         );
         execute_previewed_tool_config_operation(
             operation,
-            include_skill,
+            skills,
             Some(protocol.as_str()),
             &context_digest,
             confirmation_token.as_deref(),
@@ -3566,7 +3638,7 @@ async fn execute_tool_config_operation_inner(
         );
         execute_previewed_tool_config_operation(
             operation,
-            include_skill,
+            skills,
             Some(protocol.as_str()),
             &context_digest,
             confirmation_token.as_deref(),
@@ -3587,7 +3659,7 @@ async fn execute_tool_config_operation_inner(
         );
         execute_previewed_tool_config_operation(
             operation,
-            include_skill,
+            skills,
             Some(protocol.as_str()),
             &context_digest,
             confirmation_token.as_deref(),
@@ -3612,7 +3684,7 @@ async fn execute_tool_config_operation_inner(
         );
         execute_previewed_tool_config_operation(
             operation,
-            include_skill,
+            skills,
             Some(protocol.as_str()),
             &context_digest,
             confirmation_token.as_deref(),
@@ -3648,7 +3720,7 @@ async fn execute_tool_config_operation_inner(
         );
         execute_previewed_tool_config_operation(
             operation,
-            include_skill,
+            skills,
             Some(protocol.as_str()),
             &context_digest,
             confirmation_token.as_deref(),
@@ -3692,37 +3764,16 @@ async fn execute_tool_config_operation_inner(
             | "toonflow"
             | "antigravity-cli"
             | "t3-code"
+            | "omp"
+            | "crush"
+            | "kilo"
+            | "droid"
+            | "openclaude"
+            | "continue"
+            | "prime-agent"
+            | "jcode"
     ) {
-        let tool_label = match tool {
-            "copilot" => "GitHub Copilot CLI",
-            "copilot-desktop" => "GitHub Copilot",
-            "raven" => "Raven",
-            "pi" => "Pi",
-            "cline" => "Cline",
-            "reasonix" => "DeepSeek Reasonix",
-            "deepseek-harness" => "DeepSeek Harness",
-            "open-interpreter" => "Open Interpreter",
-            "anythingllm" => "AnythingLLM",
-            "goose" => "Goose",
-            "mistral-vibe" => "Mistral Vibe",
-            "grok-build" => "Grok Build",
-            "muse-code" => "Muse Code",
-            "minimax-code" => "MiniMax Code",
-            "open-design" => "Open Design",
-            "kimicode" => "Kimi Code",
-            "mimocode" => "MiMo Code",
-            "qwencode" => "Qwen Code",
-            "openscience" => "OpenScience",
-            "vibe-trading" => "Vibe-Trading",
-            "zcode" => "ZCode",
-            "qoder" => "Qoder",
-            "qoder-cn" => "Qoder CN",
-            "octop" => "Octop",
-            "toonflow" => "Toonflow",
-            "antigravity-cli" => "Antigravity CLI",
-            "t3-code" => "T3 Code",
-            _ => tool,
-        };
+        let tool_label = tool_runtime_display_name(tool);
         let models =
             additional_tool_model_snapshot_for_operation(&cfg, operation, tool, tool_label).await?;
         let protocol = resolve_tool_protocol_for_models(tool, requested_protocol, &models)
@@ -3736,7 +3787,7 @@ async fn execute_tool_config_operation_inner(
         );
         execute_previewed_tool_config_operation(
             operation,
-            include_skill,
+            skills,
             Some(protocol.as_str()),
             &context_digest,
             confirmation_token.as_deref(),
@@ -3792,7 +3843,7 @@ async fn execute_tool_config_operation_inner(
         );
         execute_previewed_tool_config_operation(
             operation,
-            include_skill,
+            skills,
             Some(protocol.as_str()),
             &context_digest,
             confirmation_token.as_deref(),
@@ -3822,7 +3873,7 @@ async fn execute_tool_config_operation_inner(
         );
         execute_previewed_tool_config_operation(
             operation,
-            include_skill,
+            skills,
             Some(protocol.as_str()),
             &context_digest,
             confirmation_token.as_deref(),
@@ -3891,7 +3942,7 @@ fn tool_config_operation_context_digest(
 
 fn execute_previewed_tool_config_operation<A, L>(
     operation: &ToolConfigOperationControl,
-    configure_image_skill: bool,
+    skills: BuiltinSkills,
     protocol: Option<&str>,
     context_digest: &str,
     confirmation_token: Option<&str>,
@@ -3904,10 +3955,10 @@ where
 {
     let apply_with_skill = || {
         let mut result = apply()?;
-        tool_config::sync_tool_image_skill(&mut result, configure_image_skill)?;
+        tool_config::sync_builtin_skills(&mut result, skills)?;
         Ok(result)
     };
-    let context_digest = format!("{context_digest}:image_skill={configure_image_skill}");
+    let context_digest = format!("{context_digest}:skills={skills:?}");
     execute_atomic_tool_config_operation_with_preview(
         operation,
         protocol,
@@ -3990,7 +4041,12 @@ async fn check_tool_config(
     tool: String,
     claude_model_settings: Option<ClaudeModelSettings>,
 ) -> Result<ToolApplyResult, String> {
-    let cfg = load_config_from_path(&state.config_path).map_err(|err| err.to_string())?;
+    // A dock refresh checks every visible tool. get_config and committed changes
+    // publish one shared snapshot, so don't parse the whole catalog per tool.
+    let cfg = state
+        .proxy_config
+        .snapshot()
+        .map_err(|err| err.to_string())?;
     let api_key = cfg.api_key.trim().to_string();
     let urls = tool_config_urls(&cfg)?;
     let root_url = tool_config_root_for_tool(&urls, &tool);
@@ -4027,7 +4083,7 @@ async fn check_tool_config(
     tool_config::attach_tool_config_presence(&mut result).map_err(|err| err.to_string())?;
     if result.already_configured {
         preview_tool_config_apply(|| {
-            tool_config::sync_tool_image_skill(&mut result, media_skill_enabled(&cfg, &tool))
+            tool_config::sync_builtin_skills(&mut result, BuiltinSkills::for_tool(&cfg, &tool))
         })
         .map_err(|err| err.to_string())?;
     }
@@ -4217,9 +4273,7 @@ fn model_refresh_unavailable_error(
 }
 
 fn existing_model_tool_config_is_ready(cfg: &ClientConfig, tool: &str) -> bool {
-    if tool_model_sync_policy(tool) == ToolModelSyncPolicy::None
-        && !(tool == "codex" && current_codex_model_source().ok() == Some(CodexModelSource::Const))
-    {
+    if tool_model_sync_policy(tool) == ToolModelSyncPolicy::None {
         return false;
     }
     let Ok(urls) = tool_config_urls(cfg) else {
@@ -4230,6 +4284,7 @@ fn existing_model_tool_config_is_ready(cfg: &ClientConfig, tool: &str) -> bool {
         return false;
     }
     let checked = match tool {
+        "codex" => check_codex_launch_config(&urls.openai, api_key),
         "opencode" => check_opencode_config(&urls.openai, api_key),
         "vscode" => check_vscode_config(&urls.openai, api_key),
         "claude-desktop" => check_claude_desktop_config(&urls.anthropic, api_key),
@@ -4365,10 +4420,20 @@ async fn fetch_supplier_route_plan_inner(
         .post(url)
         .header("Authorization", local_proxy_auth_header(&cfg))
         .header("Content-Type", "application/json");
-    if cfg.allow_model_equivalence {
+    if cfg.allow_model_substitution {
         req = req
             .header("x-const-api-allow-model-substitution", "1")
             .header("x-const-api-allow-model-equivalence", "1");
+    }
+    if let Some(limit) = cfg
+        .max_input_price_usd_per_1m
+        .and_then(|value| crate::local_pricing::normalize_max_input_price_usd(Some(value)).ok())
+        .flatten()
+    {
+        req = req.header(
+            crate::local_pricing::MAX_INPUT_PRICE_USD_HEADER,
+            limit.to_string(),
+        );
     }
     let resp = req
         .json(&serde_json::json!({

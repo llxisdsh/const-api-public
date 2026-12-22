@@ -1,7 +1,8 @@
 import { describe, expect, test } from "vitest";
 import {
   DEFAULT_TOOL_PROTOCOLS,
-  codexModelSourceFromStatus,
+  TOOL_PROTOCOL_SELECTIONS_STORAGE_KEY,
+  readToolProtocolSelections,
   toolConfigDetailState,
   toolConfigCheckFailed,
   toolConfigCapabilityWarning,
@@ -10,7 +11,13 @@ import {
   toolPrimaryAction,
   toolProtocolMenuState,
   toolSyncsModelsOnLaunch,
+  writeToolProtocolSelections,
 } from "./toolMenuPresentation";
+import {
+  CLAUDE_DESKTOP_MODEL_MAPPING_KEY,
+  readClaudeDesktopModelMapping,
+  writeClaudeDesktopModelMapping,
+} from "./claudeModelSettings";
 
 describe("tool menu presentation", () => {
   test("reports a vision limitation without treating usable text configuration as missing", () => {
@@ -36,11 +43,42 @@ describe("tool menu presentation", () => {
       selected: "anthropic_messages", configured: "anthropic_messages", changed: false,
     });
   });
-  test("Codex injection is opt-in and follows the applied configuration", () => {
-    expect(codexModelSourceFromStatus(undefined)).toBe("codex");
-    expect(codexModelSourceFromStatus({ details: {} })).toBe("codex");
-    expect(codexModelSourceFromStatus({ details: { codex_model_source: "const" } })).toBe("const");
-    expect(codexModelSourceFromStatus({ details: { codex_model_source: "future" } })).toBe("codex");
+  test("persists CONST-owned tool menu preferences with strict validation", () => {
+    localStorage.removeItem(TOOL_PROTOCOL_SELECTIONS_STORAGE_KEY);
+    localStorage.removeItem(CLAUDE_DESKTOP_MODEL_MAPPING_KEY);
+    try {
+      writeToolProtocolSelections({
+        ...DEFAULT_TOOL_PROTOCOLS,
+        opencode: "anthropic_messages",
+        codex: "openai_chat" as never, // unsupported for codex, must be ignored
+      });
+      const protocols = readToolProtocolSelections();
+      expect(protocols.opencode).toBe("anthropic_messages");
+      expect(protocols.codex).toBe("openai_responses");
+      localStorage.setItem(TOOL_PROTOCOL_SELECTIONS_STORAGE_KEY, "{bad-json");
+      expect(readToolProtocolSelections().opencode).toBe(DEFAULT_TOOL_PROTOCOLS.opencode);
+
+      expect(readClaudeDesktopModelMapping()).toBeNull();
+      writeClaudeDesktopModelMapping({
+        main: "gemini-4-neon",
+        opus: "gpt-6.2-astra",
+        fable: "",
+        sonnet: "",
+        haiku: "claude-haiku-4-5",
+      });
+      expect(readClaudeDesktopModelMapping()).toEqual({
+        main: "gemini-4-neon",
+        opus: "gpt-6.2-astra",
+        fable: "",
+        sonnet: "",
+        haiku: "claude-haiku-4-5",
+      });
+      localStorage.setItem(CLAUDE_DESKTOP_MODEL_MAPPING_KEY, "{bad-json");
+      expect(readClaudeDesktopModelMapping()).toBeNull();
+    } finally {
+      localStorage.removeItem(TOOL_PROTOCOL_SELECTIONS_STORAGE_KEY);
+      localStorage.removeItem(CLAUDE_DESKTOP_MODEL_MAPPING_KEY);
+    }
   });
   test("uses the strongest native protocol available by default", () => {
     expect(DEFAULT_TOOL_PROTOCOLS.opencode).toBe("openai_responses");

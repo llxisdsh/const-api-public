@@ -404,7 +404,7 @@ pub(crate) fn append_subscription_usage(
         "ts": ts_ms / 1000,
         "ts_ms": ts_ms,
         "direction": "local_supplier",
-        "ingress": "supplier_agent",
+        "ingress": http_usage::INGRESS.try_with(|value| *value).ok(),
         "provider": subscription_provider_from_config(config),
         "channel_id": config.channel_id,
         "supplier_unit_id": config.node_id,

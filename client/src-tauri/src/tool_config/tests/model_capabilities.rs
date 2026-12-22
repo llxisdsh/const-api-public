@@ -23,6 +23,49 @@ fn capability_test_models() -> Vec<ToolModelInfo> {
 }
 
 #[test]
+fn vscode_custom_endpoint_requires_finite_editor_budgets_for_partial_metadata() {
+    let entry = |model: &ToolModelInfo| {
+        vscode_model_entry(
+            model,
+            "http://localhost/anthropic/v1/messages",
+            "fixture",
+            ToolProtocol::AnthropicMessages,
+        )
+        .unwrap()
+    };
+    let mut model = ToolModelInfo {
+        id: "unlisted".into(),
+        ..Default::default()
+    };
+    let unknown = entry(&model);
+    assert_eq!(unknown["contextWindow"], 128_000);
+    assert_eq!(unknown["maxInputTokens"], 100_000);
+    assert_eq!(unknown["maxOutputTokens"], 8192);
+    assert_eq!(model.maximum_context_tokens(), None);
+
+    model.context_tokens = Some(4096);
+    let small = entry(&model);
+    assert_eq!(small["contextWindow"], 4096);
+    assert_eq!(small["maxOutputTokens"], 2048);
+    assert_eq!(small["maxInputTokens"], 2048);
+
+    model.input_tokens = Some(4096);
+    model.output_tokens = Some(1024);
+    let separate = entry(&model);
+    assert!(separate.get("contextWindow").is_none());
+    assert_eq!(separate["maxInputTokens"], 4096);
+    assert_eq!(separate["maxOutputTokens"], 1024);
+
+    model.context_tokens = None;
+    model.input_tokens = None;
+    model.output_tokens = Some(131_072);
+    let output_only = entry(&model);
+    assert!(output_only.get("contextWindow").is_none());
+    assert_eq!(output_only["maxInputTokens"], 100_000);
+    assert_eq!(output_only["maxOutputTokens"], 131_072);
+}
+
+#[test]
 fn context_limits_are_written_in_each_tools_own_units() {
     let model = ToolModelInfo {
         context_tokens: Some(272000),

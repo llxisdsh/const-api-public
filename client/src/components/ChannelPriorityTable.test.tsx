@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { applyLocalPriorities } from "../channelOrdering";
 import { ChannelPriorityTable } from "./ChannelPriorityTable";
 
-const initial = [
+const initial: { id: string; name: string; local_priority: number; enabled: boolean; solo?: boolean }[] = [
   { id: "a", name: "Account A", local_priority: 1, enabled: true },
   { id: "b", name: "Account B", local_priority: 1, enabled: true },
   { id: "c", name: "Backup", local_priority: 3, enabled: false },
@@ -377,5 +377,49 @@ describe("inline channel priority drag", () => {
     fireEvent.keyDown(handle("Backup"), { key: "ArrowUp" });
     fireEvent.keyDown(handle("Backup"), { key: "Enter" });
     await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({ c: 2 }));
+  });
+  test("solo Model Marketplace row cannot be joined on drag and moves cleanly via keyboard", async () => {
+    const save = vi.fn().mockResolvedValue(true);
+    const items = [
+      { id: "a", name: "Account A", local_priority: 1, enabled: true },
+      { id: "market", name: "CONST Model Marketplace", local_priority: 2, enabled: true, solo: true },
+      { id: "c", name: "Backup", local_priority: 3, enabled: true },
+    ];
+    const { container } = render(<Harness save={save} items={items} />);
+    // Dragging Backup onto the solo row's priority number inserts instead of joining.
+    begin("Backup", 250);
+    move(190);
+    expect(container.querySelector(".priority-drop-join")).toBeNull();
+    drop(190);
+    await waitFor(() => expect(save).toHaveBeenCalledWith({ c: 2, market: 3 }));
+
+    // Keyboard ArrowUp then ArrowDown cancels back to a no-op; ArrowUp + Enter saves cleanly.
+    save.mockClear();
+    fireEvent.keyDown(handle("CONST Model Marketplace"), { key: "ArrowUp" });
+    expect(handle("CONST Model Marketplace")).toHaveTextContent("2");
+    fireEvent.keyDown(handle("CONST Model Marketplace"), { key: "ArrowDown" });
+    expect(handle("CONST Model Marketplace")).toHaveTextContent("3");
+    fireEvent.keyDown(handle("CONST Model Marketplace"), { key: "Enter" });
+    expect(save).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(handle("CONST Model Marketplace"), { key: "ArrowUp" });
+    fireEvent.keyDown(handle("CONST Model Marketplace"), { key: "Enter" });
+    await waitFor(() => expect(save).toHaveBeenCalledWith({ market: 2, c: 3 }));
+  });
+  test("keyboard ArrowUp from a tied local tier directly below solo Model Marketplace crosses it cleanly", async () => {
+    const save = vi.fn().mockResolvedValue(true);
+    const items = [
+      { id: "market", name: "CONST Model Marketplace", local_priority: 1, enabled: true, solo: true },
+      { id: "a", name: "Account A", local_priority: 2, enabled: true },
+      { id: "b", name: "Account B", local_priority: 2, enabled: true },
+      { id: "c", name: "Backup", local_priority: 3, enabled: true },
+    ];
+    render(<Harness save={save} items={items} />);
+    fireEvent.keyDown(handle("Account A"), { key: "ArrowUp" });
+    expect(handle("Account A")).toHaveTextContent("1");
+    expect(handle("CONST Model Marketplace")).toHaveTextContent("2");
+    expect(handle("Account B")).toHaveTextContent("3");
+    fireEvent.keyDown(handle("Account A"), { key: "Enter" });
+    await waitFor(() => expect(save).toHaveBeenCalledWith({ a: 1, market: 2, b: 3, c: 4 }));
   });
 });

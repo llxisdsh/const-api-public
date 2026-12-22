@@ -801,7 +801,10 @@ fn conversion_warning_log_level(
     // reasoning-history loss remain warnings; do not demote all unsupported features wholesale.
     if issue.code == "provider_extension_omitted"
         || (issue.code == "unsupported_feature_omitted"
-            && matches!(issue.feature, Some(Feature::CacheControl | Feature::UserIdentity)))
+            && matches!(
+                issue.feature,
+                Some(Feature::CacheControl | Feature::UserIdentity | Feature::ReasoningSummary)
+            ))
     {
         log::Level::Debug
     } else {
@@ -940,6 +943,8 @@ mod conversion_advisory_log_tests {
         issues[0].feature = Some(crate::protocol::capability::Feature::CacheControl);
         assert_eq!(conversion_warning_log_level(&issues[0]), log::Level::Debug);
         issues[0].feature = Some(crate::protocol::capability::Feature::UserIdentity);
+        assert_eq!(conversion_warning_log_level(&issues[0]), log::Level::Debug);
+        issues[0].feature = Some(crate::protocol::capability::Feature::ReasoningSummary);
         assert_eq!(conversion_warning_log_level(&issues[0]), log::Level::Debug);
         issues[0].feature = None;
         assert_eq!(conversion_warning_log_level(&issues[0]), log::Level::Warn);

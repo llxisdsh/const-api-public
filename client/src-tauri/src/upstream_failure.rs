@@ -29,7 +29,9 @@ pub(crate) fn responses_terminal_request_status(code: &str) -> Option<u16> {
         | "missing_audio_sample_rate"
         | "invalid_access_program"
         | "unsupported_access_program" => Some(400),
-        "access_program_not_enabled" | "inference_hook_denied" => Some(403),
+        "access_program_not_enabled"
+        | "inference_hook_denied"
+        | "daybreak_red_strong_session_required" => Some(403),
         _ => None,
     }
 }
@@ -514,6 +516,11 @@ pub(crate) fn observe_value(status: u16, value: &Value, model: Option<&str>) -> 
     };
     let (cause, scope, rule) = match kind {
         "__invalid_credential__" => ("auth_error", "channel", "auth.credential.v1"),
+        // Codex 0.179 reports this as a sign-in requirement in a stream or
+        // HTTP 403. An explicit 5xx still describes a service failure.
+        "daybreak_red_strong_session_required" if classification_status >= 500 => {
+            scoped_message(classification_status, &message_lower, model)
+        }
         code if responses_terminal_request_status(code).is_some() => (
             "request_invalid",
             "request",
@@ -922,6 +929,7 @@ mod tests {
             ("unsupported_access_program", 400),
             ("access_program_not_enabled", 403),
             ("inference_hook_denied", 403),
+            ("daybreak_red_strong_session_required", 403),
         ] {
             let error = serde_json::json!({
                 "type": "server_error", "code": code, "headers": {"Retry-After": "300"}
@@ -952,6 +960,14 @@ mod tests {
                 assert!(payload.get("model_failure_soft").is_none());
             }
         }
+        let unavailable = serde_json::json!({
+            "error": {"code": "daybreak_red_strong_session_required"}
+        });
+        let observed = observe_value(503, &unavailable, None).unwrap();
+        assert_eq!(observed.effective_status(), 503);
+        assert_eq!(observed.cause, "provider_overload");
+        assert!(observed.safe_to_retry());
+
         let ordinary = serde_json::json!({
             "type": "response.output_text.delta",
             "body": {"error": {"code": "budget_reached"}}

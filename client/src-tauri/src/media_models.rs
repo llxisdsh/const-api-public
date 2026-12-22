@@ -33,14 +33,14 @@ pub(crate) fn catalog_declares_gemini_image(
 }
 
 fn catalog_declares_openrouter_music(p: &crate::model::ChannelCapabilityProfile) -> bool {
-    // These two Chat models generate a track. Other audio outputs can be speech or conversation.
+    // These Chat models generate a track. Other audio outputs can be speech or conversation.
     p.catalog_metadata
         && p.protocol == "openai_chat"
         && p.audio_output
         && p.catalog_protocol_supported == Some(true)
         && matches!(
             p.catalog_source_model.as_deref(),
-            Some("google/lyria-3-clip-preview" | "google/lyria-3-pro-preview")
+            Some("google/lyria-3-clip-preview" | "google/lyria-3-pro-preview" | "google/lyria-4")
         )
 }
 

@@ -2,9 +2,11 @@ import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { useAppController } from "./appController";
-import { MediaSkillToolsDialog } from "./components/MediaSkillToolsDialog";
+import { SkillToolsDialog } from "./components/SkillToolsDialog";
 import { TOOL_CATALOG, TOOL_CATALOG_ORDER } from "./toolCatalog";
-import mediaSkillTools from "../tool-media-skill-tools.json";
+import { toolConfigCapabilityWarning } from "./toolMenuPresentation";
+import sources from "../session-sources.json";
+import builtinSkillTools from "../builtin-skill-tools.json";
 import { emptyConfig } from "./appHelpers";
 import { emptyAccountStatus } from "./account/accountTypes";
 import { sourceDriverAllowsMarketSharing, sourceDriverById, sourceDriverInitialChannelV5 } from "./sourceDrivers";
@@ -31,16 +33,13 @@ describe("channel refresh and inference command boundaries", () => {
     vi.mocked(invoke).mockReset().mockImplementation(async (command, args) => {
       const input = args as Record<string, unknown> | undefined;
       if (command === "get_config") return structuredClone(wire);
-      if (command === "set_development_request_route") {
-        wire.development_request_route = input?.route as typeof wire.development_request_route;
-        return wire.development_request_route;
-      }
-      if (command === "save_media_skill_tools") {
-        wire = { ...wire, media_skill_tools: [...input?.tools as string[]].sort() };
-        return wire.media_skill_tools;
+      if (command === "save_skill_tools") {
+        const field = `${input?.skill as "media" | "session" | "search"}_skill_tools` as const;
+        wire = { ...wire, [field]: [...input?.tools as string[]].sort() };
+        return wire[field];
       }
       if (command === "save_routing_preference") {
-        const preference = input?.preference as "prefer_local_supply" | "allow_model_equivalence" | "configure_image_skill";
+        const preference = input?.preference as "platform_supply_enabled" | "prefer_local_supply" | "allow_model_substitution" | "configure_image_skill" | "configure_session_skill" | "configure_search_skill";
         wire = { ...wire, [preference]: input?.enabled as boolean };
         return wire[preference];
       }
@@ -66,6 +65,9 @@ describe("channel refresh and inference command boundaries", () => {
       }
       if (command === "save_local_channel_priorities") {
         const patch = input?.priorities as Record<string, number>;
+        if (typeof patch.__const_platform_market__ === "number") {
+          wire.platform_priority = patch.__const_platform_market__;
+        }
         wire.channels = wire.channels.map((c, i) => ({ ...c, local_priority: patch[c.id] ?? c.local_priority ?? i + 1 }))
           .sort((a, b) => a.local_priority - b.local_priority);
         return;
@@ -283,21 +285,21 @@ describe("channel refresh and inference command boundaries", () => {
   it("shows the default media skill choices before installation and keeps edits when saved preferences arrive", async () => {
     const onSave = vi.fn(async (_tools: string[]) => {});
     const props = { onSave, onClose: vi.fn() };
-    const { rerender } = render(<MediaSkillToolsDialog {...props} selected={emptyConfig.media_skill_tools} />);
+    const { rerender } = render(<SkillToolsDialog skill="media" {...props} selected={emptyConfig.media_skill_tools} />);
     const boxes = screen.getAllByRole<HTMLInputElement>("checkbox");
-    expect(boxes).toHaveLength(Object.keys(mediaSkillTools).length);
-    for (const [id, enabled] of Object.entries(mediaSkillTools)) {
-      const box = screen.getByRole<HTMLInputElement>("checkbox", { name: TOOL_CATALOG[id as keyof typeof mediaSkillTools].title });
+    expect(boxes).toHaveLength(Object.keys(builtinSkillTools).length);
+    for (const [id, enabled] of Object.entries(builtinSkillTools)) {
+      const box = screen.getByRole<HTMLInputElement>("checkbox", { name: TOOL_CATALOG[id as keyof typeof builtinSkillTools].title });
       expect(box).toBeEnabled();
-      expect(box.checked).toBe(enabled);
+      expect(box.checked).toBe(enabled.media);
     }
     const save = screen.getByRole("button", { name: "保存" });
     expect(save).toBeDisabled();
-    rerender(<MediaSkillToolsDialog {...props} selected={[]} />);
+    rerender(<SkillToolsDialog skill="media" {...props} selected={[]} />);
     expect(boxes.every((box) => !box.checked)).toBe(true);
     expect(save).toBeDisabled();
     fireEvent.click(screen.getByRole("checkbox", { name: "WorkBuddy" }));
-    rerender(<MediaSkillToolsDialog {...props} selected={["hermes"]} />);
+    rerender(<SkillToolsDialog skill="media" {...props} selected={["hermes"]} />);
     expect(screen.getByRole("checkbox", { name: "Hermes" })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: "WorkBuddy" })).toBeChecked();
     fireEvent.click(save);
@@ -312,10 +314,10 @@ describe("channel refresh and inference command boundaries", () => {
     const before = structuredClone(wire.tool_model_injection);
     await act(() => result.current.saveRoutingPreference("configure_image_skill", false));
     const onClose = vi.fn();
-    render(<MediaSkillToolsDialog selected={result.current.config.media_skill_tools}
-      onSave={result.current.saveMediaSkillTools} onClose={onClose} />);
-    const available = TOOL_CATALOG_ORDER.filter((id) => id in mediaSkillTools);
-    const other = TOOL_CATALOG_ORDER.filter((id) => !(id in mediaSkillTools));
+    render(<SkillToolsDialog skill="media" selected={result.current.config.media_skill_tools}
+      onSave={(tools) => result.current.saveSkillTools("media", tools)} onClose={onClose} />);
+    const available = TOOL_CATALOG_ORDER.filter((id) => id in builtinSkillTools);
+    const other = TOOL_CATALOG_ORDER.filter((id) => !(id in builtinSkillTools));
     const boxes = screen.getAllByRole("checkbox");
     expect(boxes).toHaveLength(available.length);
     available.forEach((id, index) => expect(boxes[index]).toHaveAccessibleName(TOOL_CATALOG[id].title));
@@ -333,21 +335,115 @@ describe("channel refresh and inference command boundaries", () => {
     expect(invoke).not.toHaveBeenCalledWith("save_tool_model_injection_settings", expect.anything());
   });
 
-  it("switches the Dev test route immediately without changing the normal preference", async () => {
+  it("reads skills before supplier status, checks tools once, and keeps a newer switch save", async () => {
+    wire.api_key = "fixture-key";
+    Reflect.deleteProperty(wire, "configure_session_skill");
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    let releaseConfig!: () => void;
+    let releaseStatus!: () => void;
+    const config = new Promise<void>((resolve) => { releaseConfig = resolve; });
+    const status = new Promise<void>((resolve) => { releaseStatus = resolve; });
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "get_config") await config;
+      if (command === "supplier_status") await status;
+      return base(command, args);
+    });
+    const checks = () => vi.mocked(invoke).mock.calls
+      .filter(([command]) => command === "check_tool_config")
+      .map(([, args]) => (args as { tool: string }).tool);
     const { result } = renderHook(() => useAppController());
-    await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
-    const original = wire.prefer_local_supply;
-    for (const route of ["platform_only", "local_only", "auto"] as const) {
-      vi.mocked(invoke).mockClear();
-      await act(async () => { await result.current.saveRoutingPreference("development_request_route", route); });
-      expect(invoke).toHaveBeenCalledExactlyOnceWith("set_development_request_route", { route });
-      expect(result.current.config.development_request_route).toBe(route);
-      expect(wire.prefer_local_supply).toBe(original);
-      expect(result.current.hasChanges).toBe(false);
-    }
+    expect(result.current.configLoadState).toBe("loading");
+    expect(checks()).toHaveLength(0);
+    await act(async () => { releaseConfig(); });
+    expect(result.current.configLoadState).toBe("ready");
+    expect(result.current.config.configure_session_skill).toBe(true);
+    expect(result.current.localEntryStatusReady).toBe(false);
+    await act(async () => { await result.current.saveRoutingPreference("configure_session_skill", false); });
+    await act(async () => { releaseStatus(); });
+    expect(result.current.localEntryStatusReady).toBe(true);
+    expect(result.current.config.configure_session_skill).toBe(false);
+    expect(checks().sort()).toEqual(result.current.visibleToolCards.map(({ tool }) => tool).sort());
   });
 
-  it.each(["prefer_local_supply", "allow_model_equivalence", "configure_image_skill"] as const)(
+  it("recovers from an initial settings read failure without checking tools with defaults", async () => {
+    wire.configure_session_skill = false;
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    let fail = true;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "get_config" && fail) throw new Error("unavailable");
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.configLoadState).toBe("failed"));
+    expect(invoke).not.toHaveBeenCalledWith("check_tool_config", expect.anything());
+    fail = false;
+    await act(async () => { await result.current.retryConfigLoad(); });
+    expect(result.current.configLoadState).toBe("ready");
+    expect(result.current.config.configure_session_skill).toBe(false);
+  });
+
+  it("separates handoff destinations from history sources and media preferences", async () => {
+    wire.configure_session_skill = false;
+    wire.session_skill_tools = ["workbuddy"];
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
+    const media = [...wire.media_skill_tools];
+    expect(result.current.config.configure_session_skill).toBe(false);
+    const onClose = vi.fn();
+    render(<SkillToolsDialog skill="session" selected={result.current.config.session_skill_tools}
+      onSave={(tools) => result.current.saveSkillTools("session", tools)} onClose={onClose} />);
+    fireEvent.click(screen.getByText(/可读取哪些工具的对话/));
+    const names = screen.getByText(/Antigravity \(App \/ IDE \/ CLI\)/);
+    for (const source of sources.filter((id) => id !== "antigravity")) {
+      expect(names).toHaveTextContent(TOOL_CATALOG[source as keyof typeof TOOL_CATALOG].title);
+    }
+    fireEvent.click(screen.getByRole("checkbox", { name: "WorkBuddy AI" }));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(result.current.config.session_skill_tools).toEqual(["workbuddy", "workbuddy-ai"]);
+    expect(result.current.config.media_skill_tools).toEqual(media);
+    expect(result.current.config.configure_session_skill).toBe(false);
+    expect(toolConfigCapabilityWarning({ details: { session_skill: "user_managed", image_skill: "user_managed" } }))
+      .toMatch(/媒体技能.*对话接续技能/);
+  });
+
+  it("defaults web search on and keeps its installation list independent", async () => {
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
+    expect(result.current.config.configure_search_skill).toBe(true);
+    expect(result.current.config.search_skill_tools).toContain("workbuddy");
+    const session = [...wire.session_skill_tools];
+    const media = [...wire.media_skill_tools];
+    await act(async () => { await result.current.saveSkillTools("search", ["workbuddy"]); });
+    expect(result.current.config.search_skill_tools).toEqual(["workbuddy"]);
+    expect(result.current.config.session_skill_tools).toEqual(session);
+    expect(result.current.config.media_skill_tools).toEqual(media);
+    expect(result.current.config.configure_search_skill).toBe(true);
+    expect(toolConfigCapabilityWarning({ details: { search_skill: "user_managed" } })).toMatch(/联网搜索技能/);
+  });
+
+  it.each(["media", "session", "search"] as const)("copies the matching manual %s skill without changing any settings", async (skill) => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    render(<SkillToolsDialog skill={skill} selected={[]} onSave={vi.fn()} onClose={vi.fn()} />);
+    fireEvent.click(screen.getByText("手动接入其他工具"));
+    expect(screen.getByText(/Antigravity 桌面版/)).toHaveTextContent(
+      "~/.gemini/config/skills/const-api-" + (skill === "media" ? "image" : skill) + "/SKILL.md",
+    );
+    vi.mocked(invoke).mockResolvedValueOnce("fixture skill");
+    fireEvent.click(screen.getByRole("button", { name: "复制 SKILL.md" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("fixture skill"));
+    const prompt = screen.queryByRole("button", { name: "复制交接提问" });
+    if (skill === "session") {
+      fireEvent.click(prompt!);
+      await waitFor(() => expect(writeText).toHaveBeenLastCalledWith(expect.stringContaining("已完成的工作")));
+    } else {
+      expect(prompt).toBeNull();
+    }
+    expect(invoke).toHaveBeenCalledExactlyOnceWith("builtin_skill_content", { skill });
+  });
+
+  it.each(["prefer_local_supply", "allow_model_substitution", "configure_image_skill", "configure_session_skill", "configure_search_skill"] as const)(
     "immediately saves %s without restarting access or saving other pages", async (preference) => {
       const { result } = renderHook(() => useAppController());
       await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
@@ -378,23 +474,23 @@ describe("channel refresh and inference command boundaries", () => {
       return base(command, args);
     });
     const localEnabled = !result.current.config.prefer_local_supply;
-    const compatibilityEnabled = !result.current.config.allow_model_equivalence;
+    const compatibilityEnabled = !result.current.config.allow_model_substitution;
     let localSave!: Promise<void>;
     let compatibilitySave!: Promise<void>;
     act(() => {
       localSave = result.current.saveRoutingPreference("prefer_local_supply", localEnabled);
-      compatibilitySave = result.current.saveRoutingPreference("allow_model_equivalence", compatibilityEnabled);
+      compatibilitySave = result.current.saveRoutingPreference("allow_model_substitution", compatibilityEnabled);
       void result.current.saveRoutingPreference("prefer_local_supply", !localEnabled);
     });
     expect(invoke).toHaveBeenCalledTimes(2);
     expect(result.current.configActionBusy).toBe(false);
-    expect(result.current.routingPreferenceSaving).toEqual({ prefer_local_supply: true, allow_model_equivalence: true });
+    expect(result.current.routingPreferenceSaving).toEqual({ prefer_local_supply: true, allow_model_substitution: true });
     await act(async () => { releaseCompatibility(); await compatibilitySave; });
-    expect(result.current.routingPreferenceSaving).toEqual({ prefer_local_supply: true, allow_model_equivalence: false });
-    expect(result.current.config.allow_model_equivalence).toBe(compatibilityEnabled);
+    expect(result.current.routingPreferenceSaving).toEqual({ prefer_local_supply: true, allow_model_substitution: false });
+    expect(result.current.config.allow_model_substitution).toBe(compatibilityEnabled);
     await act(async () => { releaseLocal(); await localSave; });
     expect(result.current.config.prefer_local_supply).toBe(localEnabled);
-    expect(result.current.config.allow_model_equivalence).toBe(compatibilityEnabled);
+    expect(result.current.config.allow_model_substitution).toBe(compatibilityEnabled);
     expect(result.current.configActionBusy).toBe(false);
     expect(result.current.hasChanges).toBe(false);
   });
@@ -451,7 +547,7 @@ describe("channel refresh and inference command boundaries", () => {
     act(() => { saving = result.current.saveRoutingPreference("prefer_local_supply", enabled); });
     expect(result.current.configActionBusy).toBe(false);
     expect(result.current.routingPreferenceSaving.prefer_local_supply).toBe(true);
-    expect(result.current.routingPreferenceSaving.allow_model_equivalence).toBeFalsy();
+    expect(result.current.routingPreferenceSaving.allow_model_substitution).toBeFalsy();
     expect(result.current.config.prefer_local_supply).not.toBe(enabled);
     act(() => result.current.setConfig((current) => ({
       ...current, listen: "127.0.0.1:39999", api_key: "draft-local-key",
@@ -498,18 +594,18 @@ describe("channel refresh and inference command boundaries", () => {
   it("keeps the confirmed routing preference and reports a persistence failure", async () => {
     const { result } = renderHook(() => useAppController());
     await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
-    const original = result.current.config.allow_model_equivalence;
+    const original = result.current.config.allow_model_substitution;
     const base = vi.mocked(invoke).getMockImplementation()!;
     vi.mocked(invoke).mockImplementation(async (command, args) => {
       if (command === "save_routing_preference") throw new Error("fixture disk unavailable");
       return base(command, args);
     });
-    await act(async () => { await result.current.saveRoutingPreference("allow_model_equivalence", !original); });
-    expect(result.current.config.allow_model_equivalence).toBe(original);
-    expect(wire.allow_model_equivalence).toBe(original);
+    await act(async () => { await result.current.saveRoutingPreference("allow_model_substitution", !original); });
+    expect(result.current.config.allow_model_substitution).toBe(original);
+    expect(wire.allow_model_substitution).toBe(original);
     expect(result.current.hasChanges).toBe(false);
     expect(result.current.configActionBusy).toBe(false);
-    expect(result.current.routingPreferenceSaving.allow_model_equivalence).toBe(false);
+    expect(result.current.routingPreferenceSaving.allow_model_substitution).toBe(false);
     expect(result.current.toast?.text).toContain("fixture disk unavailable");
   });
 
@@ -526,6 +622,29 @@ describe("channel refresh and inference command boundaries", () => {
     expect(invoke).toHaveBeenCalledWith("save_local_channel_priorities", { priorities: { "priority-second": 1 } });
     expect(vi.mocked(invoke).mock.calls.some(([command]) => ["validate_channel_upstream", "start_supplier", "stop_supplier", "start_proxy", "stop_proxy"].includes(command))).toBe(false);
     expect(result.current.selectedChannelHasChanges).toBe(false);
+
+    vi.mocked(invoke).mockClear();
+    await act(async () => {
+      expect(await result.current.saveLocalChannelPriorities({
+        __const_platform_market__: 2,
+        "priority-second": 3,
+      })).toBe(true);
+    });
+    expect(result.current.config.platform_priority).toBe(2);
+    expect(result.current.displayChannels.map((c) => c.local_priority)).toEqual([1, 3]);
+    expect(invoke).toHaveBeenCalledWith("save_local_channel_priorities", {
+      priorities: { __const_platform_market__: 2, "priority-second": 3 },
+    });
+
+    vi.mocked(invoke).mockClear();
+    await act(async () => {
+      await result.current.saveRoutingPreference("platform_supply_enabled", false);
+    });
+    expect(invoke).toHaveBeenCalledWith("save_routing_preference", {
+      preference: "platform_supply_enabled",
+      enabled: false,
+    });
+    expect(result.current.config.platform_supply_enabled).toBe(false);
   });
 
   it("rolls back failed priority persistence and leaves channel edits unsaved", async () => {
@@ -992,7 +1111,7 @@ describe("channel refresh and inference command boundaries", () => {
     },
   );
 
-  it("saves the agy prompt choice on the selected channel without running a probe", async () => {
+  it("saves system forwarding on the selected channel without running a probe", async () => {
     wire.channels = ["agy-a", "agy-b"].map((id) => {
       const channel = sourceDriverInitialChannelV5(sourceDriverById("gemini_subscription"), {
         id, name: id, credentialRef: "same-fixture-account",

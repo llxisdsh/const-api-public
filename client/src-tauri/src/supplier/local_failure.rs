@@ -157,6 +157,82 @@ impl Reporter {
                     || report.observed >= started
             });
     }
+
+    /// Drop older unsent local failure reports superseded by a passing recovery check.
+    pub(super) fn clear_for_recovery(
+        &self,
+        observation: &health_recovery::HealthObservation,
+        known_windows: &[QuotaWindow],
+        started: Instant,
+    ) {
+        let now = now_unix();
+        let account_quota_recovered = official_quota_windows_confirm_account_recovery(
+            &observation.quota_windows,
+            known_windows,
+            now,
+        );
+        reports()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(id, identity, route_model), report| {
+                if id != &self.channel_id
+                    || identity != &self.identity
+                    || report.observed >= started
+                {
+                    return true;
+                }
+                let kind = report
+                    .payload
+                    .get("error_kind")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let is_network =
+                    matches!(kind, "network_error" | "timeout" | "ambiguous_transport");
+                if route_model.is_empty() {
+                    if !observation.models.is_empty() {
+                        return false;
+                    }
+                    if observation.reachable && is_network {
+                        return false;
+                    }
+                    if kind == "quota_exhausted" && account_quota_recovered {
+                        return false;
+                    }
+                    return true;
+                }
+                if observation
+                    .models
+                    .iter()
+                    .any(|tested| normalize_model_name(tested) == *route_model)
+                {
+                    return false;
+                }
+                if observation.reachable && is_network {
+                    return false;
+                }
+                if kind == "quota_exhausted" {
+                    let matches_model = |window: &&QuotaWindow| {
+                        window
+                            .model
+                            .as_deref()
+                            .is_some_and(|name| normalize_model_name(name) == *route_model)
+                    };
+                    let model_quota_recovered = scoped_quota_summary(
+                        observation.quota_windows.iter().filter(matches_model),
+                    )
+                    .is_some_and(|summary| matches!(summary.status.as_str(), "available" | "low"))
+                        && known_windows
+                            .iter()
+                            .filter(matches_model)
+                            .filter(|w| quota_window_limits_supply(w))
+                            .all(|w| observation.quota_windows.contains(w));
+                    if model_quota_recovered {
+                        return false;
+                    }
+                }
+                true
+            });
+    }
 }
 
 #[cfg(test)]

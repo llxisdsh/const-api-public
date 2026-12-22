@@ -151,7 +151,7 @@ describe("tool config operation IPC", () => {
       /launch_tool_program_for_atomic_operation/,
     ]);
     expectSteps(rustFunction("execute_previewed_tool_config_operation"), [
-      /let apply_with_skill = \|\| \{[\s\S]*?apply\(\)\?[\s\S]*?sync_tool_image_skill\(/,
+      /let apply_with_skill = \|\| \{[\s\S]*?apply\(\)\?[\s\S]*?sync_builtin_skills\(&mut result, skills\)/,
       /execute_atomic_tool_config_operation_with_preview\(\s*operation,\s*protocol,\s*&context_digest,\s*confirmation_token,/,
       /\|\| preview_tool_config_apply\(&?apply_with_skill\),\s*&?apply_with_skill,\s*launch,/,
     ]);
@@ -199,7 +199,7 @@ describe("tool config operation IPC", () => {
       /action === "locate"[\s\S]*?openToolLocator\(tool, title, true\)/,
     );
     expect(sharedUseSource).toMatch(
-      /action === "configure_and_launch"[\s\S]*?launchToolConfig\(tool, title\)/,
+      /action === "configure_and_launch"[\s\S]*?launchToolConfig\(tool, title, status\)/,
     );
     expect(mainSource).toMatch(
       /onConfigure=\{\(\) => \{[\s\S]*?prepareToolUse\(\)[\s\S]*?applyToolConfig\(card\.tool, card\.title\)/,
@@ -212,13 +212,14 @@ describe("tool config operation IPC", () => {
     expect(controllerSource).not.toContain("stableErrorCode(error)");
   });
 
-  it("applies and removes Claude model choices through the shared configuration actions", () => {
+  it("applies Claude model choices through the shared configuration actions and preserves menu preferences on removal", () => {
     expect(controllerSource).toMatch(
       /effectiveClaudeSettings = tool === "claude"[\s\S]*?claudeSettings \?\? claudeModelDraft/,
     );
     expect(controllerSource).toMatch(
-      /resetClaudeSettings = tool === "claude"[\s\S]*?DEFAULT_CLAUDE_MODEL_SETTINGS[\s\S]*?storeAppliedClaudeModelSettings\(resetClaudeSettings\)/,
+      /async function removeToolConfig[\s\S]*?refreshSingleToolConfigStatus\(tool, undefined, false\)[\s\S]*?preserveToolMenuPreferencesOnRemoval\(tool, preRemovalStatus, !toolHasManagedConfig\(checked\), preRemovalDesktopDraft\)/,
     );
+    expect(controllerSource).not.toContain("resetClaudeSettings");
     expect(rendererSource).not.toContain("applyClaudeModelSettings");
     expect(rendererSource).not.toContain("launchClaudeCodeRuntime");
   });
@@ -228,7 +229,7 @@ describe("tool config operation IPC", () => {
       expect(toolOperationExports.toolConfigSuccessNotice("配置完成。", tool)).toContain("恢复官方默认");
     }
     expect(toolOperationExports.toolConfigSuccessNotice("配置完成。", "vscode")).toContain("取消配置");
-    expect(sharedUseSource).toContain("launchToolConfig(tool, title)");
+    expect(sharedUseSource).toContain("launchToolConfig(tool, title, status)");
     expect(mainSource).toContain("applyToolConfig(card.tool, card.title)");
     expect(controllerSource).toMatch(
       /async function configureTool[\s\S]*?showConfiguredResult[\s\S]*?toolConfigSuccessNotice/,

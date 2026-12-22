@@ -75,6 +75,10 @@ pub(crate) fn scoped_subscription_cache_identity(
 
 pub(crate) fn derived_subscription_cache_root(body: &str) -> Option<String> {
     let payload: serde_json::Value = serde_json::from_str(body).ok()?;
+    derived_subscription_cache_root_from_value(&payload)
+}
+
+pub(crate) fn derived_subscription_cache_root_from_value(payload: &serde_json::Value) -> Option<String> {
     let object = payload.as_object()?;
     let mut instructions = Vec::with_capacity(4);
     for key in [

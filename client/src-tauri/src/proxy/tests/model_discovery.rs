@@ -11,6 +11,7 @@ async fn openrouter_account_refresh_reaches_compact_media_discovery_with_skill_d
         {"id":"alibaba/wan-3.0","architecture":{"output_modalities":["video"]}},
         {"id":"heygen/heygen-voice-1-turbo:free","architecture":{"output_modalities":["speech"]}},
         {"id":"example/audio-chat","architecture":{"output_modalities":["text","audio"]}},
+        {"id":"google/lyria-4","architecture":{"output_modalities":["text","audio"]},"endpoints":["/api/v1/chat/completions"]},
         {"id":"google/lyria-3-clip-preview","architecture":{"output_modalities":["text","audio"]},"endpoints":["/api/v1/chat/completions"]},
         {"id":"example/video-reader","architecture":{"input_modalities":["video"],"output_modalities":["text"]}}
     ]});
@@ -79,7 +80,7 @@ async fn openrouter_account_refresh_reaches_compact_media_discovery_with_skill_d
     let found = crate::media_cli::discovery(&catalog).unwrap();
     assert_eq!(found["video"], json!(["wan-3.0"]));
     assert_eq!(found["speech"], json!(["heygen-voice-1-turbo:free"]));
-    assert_eq!(found["native_operations"][crate::media_models::CHAT_MUSIC], json!(["lyria-3-clip-preview"]));
+    assert_eq!(found["native_operations"][crate::media_models::CHAT_MUSIC], json!(["lyria-3-clip-preview","lyria-4"]));
     assert!(found["declared_outputs"]["audio"].as_array().unwrap().contains(&json!("audio-chat")));
     let images: std::collections::BTreeMap<_, _> = crate::image_models::catalog_models(&catalog).unwrap()
         .map(|m| (m.id, (m.operations.generate, m.operations.edit))).collect();
@@ -145,7 +146,7 @@ async fn native_media_directory_is_available_with_no_skill_or_local_supplier() {
 #[tokio::test]
 async fn model_discovery_rules_survive_local_merge_on_all_surfaces() {
     let mut config = default_config();
-    config.allow_model_equivalence = false;
+    config.allow_model_substitution = false;
     for surface in [
         crate::surface::ApiSurface::OpenAi,
         crate::surface::ApiSurface::Anthropic,
@@ -211,7 +212,7 @@ async fn model_discovery_rules_survive_local_merge_on_all_surfaces() {
 }
 
 #[tokio::test]
-async fn dev_local_tool_catalog_reads_admin_rules_without_importing_platform_models() {
+async fn paused_market_tool_catalog_reads_admin_rules_without_importing_platform_models() {
     use crate::model_discovery::{self, CATALOG_HEADER, POLICY_SOURCE_FIELD};
     use crate::tool_model_injection::ToolModelInjectionSettings;
     use serde_json::{Value, json};
@@ -240,8 +241,8 @@ async fn dev_local_tool_catalog_reads_admin_rules_without_importing_platform_mod
     let shared = model_catalog_test_shared(upstream, Duration::from_secs(2));
     {
         let mut cfg = shared.live_config.lock().unwrap();
-        cfg.development_request_route = DevRequestRoute::LocalOnly;
-        cfg.allow_model_equivalence = false;
+        cfg.platform_supply_enabled = false;
+        cfg.allow_model_substitution = false;
         cfg.channels = vec![local_model_channel(&["local-new", "local-old", "unlisted"], "http://127.0.0.1:9/v1")];
     }
     let (address, server) = crate::bind_ephemeral!(crate::proxy_routes(shared.clone()), ([127,0,0,1], 0));
@@ -270,11 +271,19 @@ async fn dev_local_tool_catalog_reads_admin_rules_without_importing_platform_mod
         assert!(entries.iter().all(|entry| entry["const_api"]["operations_by_source"].get("platform").is_none()));
     }
     assert_eq!(reads.load(SeqCst), 2, "reuse the successful compact platform snapshot");
-    shared.live_config.lock().unwrap().development_request_route = DevRequestRoute::PlatformOnly;
+    {
+        let mut live = shared.live_config.lock().unwrap();
+        live.platform_supply_enabled = true;
+        live.channels[0].enabled = false;
+    }
     let payload = settings_read().await;
     assert_eq!(payload["data"].as_array().unwrap().len(), 1);
     assert_eq!(payload["data"][0]["id"], "platform-only");
-    shared.live_config.lock().unwrap().development_request_route = DevRequestRoute::LocalOnly;
+    {
+        let mut live = shared.live_config.lock().unwrap();
+        live.platform_supply_enabled = false;
+        live.channels[0].enabled = true;
+    }
     shared.platform_api_key.lock().unwrap().clear();
     assert_eq!(settings_read().await[POLICY_SOURCE_FIELD], "fallback");
     assert_eq!(reads.load(SeqCst), 2);

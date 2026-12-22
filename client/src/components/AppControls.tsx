@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  EyeOff,
   Plus,
   RotateCcw,
   Search,
@@ -16,6 +17,7 @@ import abacusIconUrl from "../assets/tool-icons/abacus.png";
 import antigravityIconUrl from "../assets/tool-icons/antigravity.svg";
 import commandCodeIconUrl from "../assets/tool-icons/commandcode.svg";
 import groqIconUrl from "../assets/tool-icons/groq.svg";
+import kiloCodeIconUrl from "../assets/tool-icons/kilo-code.svg";
 import kiloIconUrl from "../assets/tool-icons/kilo.svg";
 import kiroIconUrl from "../assets/tool-icons/kiro.svg";
 import anythingllmIconUrl from "../assets/tool-icons/anythingllm.svg";
@@ -47,6 +49,13 @@ import openCodeIconUrl from "../assets/tool-icons/opencode.svg";
 import openScienceIconUrl from "../assets/tool-icons/open-science.webp";
 import octopIconUrl from "../assets/tool-icons/octop.svg";
 import toonflowIconUrl from "../assets/tool-icons/toonflow.svg";
+import ompIconUrl from "../assets/tool-icons/omp.svg";
+import crushIconUrl from "../assets/tool-icons/crush.svg";
+import droidIconUrl from "../assets/tool-icons/droid.svg";
+import openclaudeIconUrl from "../assets/tool-icons/openclaude.svg";
+import continueIconUrl from "../assets/tool-icons/continue.svg";
+import primeAgentIconUrl from "../assets/tool-icons/prime-agent.svg";
+import jcodeIconUrl from "../assets/tool-icons/jcode.svg";
 import t3CodeIconUrl from "../assets/tool-icons/t3-code.svg";
 import qwenIconUrl from "../assets/tool-icons/qwen.svg";
 import qoderIconUrl from "../assets/tool-icons/qoder.svg";
@@ -69,7 +78,6 @@ import {
   toolConfigDetailState,
   toolProtocolMenuState,
   toolRemovalCopy,
-  type CodexModelSource,
   type ToolConfigTone,
   type ToolProtocolId,
 } from "../toolMenuPresentation";
@@ -257,13 +265,14 @@ export type CompactChoiceOption<T extends string> = {
 
 type CompactChoiceFloatingPlacement = {
   left: number;
-  top: number;
+  top: number | "auto";
+  bottom: number | "auto";
   width: number;
   maxHeight: number;
 };
 
 function resolveCompactChoiceFloatingPlacement(
-  trigger: HTMLButtonElement | null,
+  trigger: HTMLElement | null,
   optionCount: number,
 ): CompactChoiceFloatingPlacement | null {
   if (!trigger) return null;
@@ -280,10 +289,9 @@ function resolveCompactChoiceFloatingPlacement(
   const placeBelow = spaceBelow >= desiredHeight || spaceBelow >= spaceAbove;
   const availableHeight = placeBelow ? spaceBelow : spaceAbove;
   const maxHeight = Math.max(36, Math.min(desiredHeight, availableHeight));
-  const top = placeBelow
-    ? Math.min(rect.bottom + gap, viewportHeight - edge - maxHeight)
-    : Math.max(edge, rect.top - gap - maxHeight);
-  return { left, top, width, maxHeight };
+  const top = Math.min(rect.bottom + gap, viewportHeight - edge - maxHeight);
+  const bottom = Math.min(viewportHeight - rect.top + gap, viewportHeight - edge - maxHeight);
+  return { left, top: placeBelow ? top : "auto", bottom: placeBelow ? "auto" : bottom, width, maxHeight };
 }
 
 export function CompactChoiceMenu<T extends string>({
@@ -292,6 +300,7 @@ export function CompactChoiceMenu<T extends string>({
   ariaLabel,
   disabled = false,
   floating = false,
+  search,
   title,
   className,
   onChange,
@@ -301,17 +310,30 @@ export function CompactChoiceMenu<T extends string>({
   ariaLabel: string;
   disabled?: boolean;
   floating?: boolean;
+  search?: { placeholder: string; noMatches: string };
   title?: string;
   className?: string;
   onChange: (value: T) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [highlight, setHighlight] = useState<T | null>(null);
   const [floatingPlacement, setFloatingPlacement] = useState<CompactChoiceFloatingPlacement | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const listboxId = `compact-choice-${useId().replace(/:/g, "")}`;
   const selectedOption = options.find((option) => option.value === value) ?? options[0];
+  const term = open && search ? query.trim().toLowerCase() : "";
+  const visibleOptions = term ? options.filter((option) => option.label.toLowerCase().includes(term)) : options;
+  let activeIndex = -1;
+  if (open && search) {
+    activeIndex = visibleOptions.findIndex((option) => !option.disabled && (
+      highlight === null ? option.label.toLowerCase() === term : option.value === highlight
+    ));
+    if (activeIndex === -1) activeIndex = visibleOptions.findIndex((option) => !option.disabled);
+  }
 
   useEffect(() => {
     if (!open) return;
@@ -322,10 +344,11 @@ export function CompactChoiceMenu<T extends string>({
     return () => document.removeEventListener("pointerdown", closeFromOutside, true);
   }, [open]);
 
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     if (!open || !floating) return;
     const updatePlacement = () => {
-      setFloatingPlacement(resolveCompactChoiceFloatingPlacement(triggerRef.current, options.length));
+      // Anchor to the same side of the field as the search narrows the list.
+      setFloatingPlacement(resolveCompactChoiceFloatingPlacement(triggerRef.current ?? rootRef.current, options.length));
     };
     updatePlacement();
     window.addEventListener("resize", updatePlacement);
@@ -335,6 +358,10 @@ export function CompactChoiceMenu<T extends string>({
       window.removeEventListener("scroll", updatePlacement, true);
     };
   }, [floating, open, options.length]);
+
+  React.useLayoutEffect(() => {
+    if (activeIndex >= 0) optionRefs.current[activeIndex]?.scrollIntoView?.({ block: "nearest" });
+  }, [activeIndex, term, floatingPlacement?.maxHeight]);
 
   const afterRender = (callback: () => void) => {
     if (typeof window.requestAnimationFrame === "function") {
@@ -351,10 +378,12 @@ export function CompactChoiceMenu<T extends string>({
     focusSelected = true,
   ) => {
     if (disabled) return;
-    if (floating) {
-      setFloatingPlacement(resolveCompactChoiceFloatingPlacement(triggerRef.current, options.length));
-    }
     setOpen(true);
+    if (search) {
+      setQuery("");
+      setHighlight(value);
+      return;
+    }
     if (!focusSelected) return;
     const enabledIndex = options[preferredIndex]?.disabled
       ? options.findIndex((option) => !option.disabled)
@@ -363,16 +392,22 @@ export function CompactChoiceMenu<T extends string>({
   };
   const closeMenu = (restoreFocus = false) => {
     setOpen(false);
-    if (restoreFocus) afterRender(() => triggerRef.current?.focus());
+    if (!restoreFocus) return;
+    if (!search) afterRender(() => triggerRef.current?.focus());
+    else afterRender(() => {
+      if (document.activeElement === inputRef.current) inputRef.current?.select();
+    });
   };
   const moveOptionFocus = (currentIndex: number, direction: 1 | -1) => {
-    const enabledIndices = options
+    const enabledIndices = visibleOptions
       .map((option, index) => option.disabled ? -1 : index)
       .filter((index) => index >= 0);
     const currentPosition = enabledIndices.indexOf(currentIndex);
     if (currentPosition < 0 || enabledIndices.length === 0) return;
     const nextPosition = (currentPosition + direction + enabledIndices.length) % enabledIndices.length;
-    optionRefs.current[enabledIndices[nextPosition]]?.focus();
+    const nextIndex = enabledIndices[nextPosition];
+    if (search) setHighlight(visibleOptions[nextIndex].value);
+    else optionRefs.current[nextIndex]?.focus();
   };
   const selectOption = (option: CompactChoiceOption<T>) => {
     if (option.disabled) return;
@@ -385,42 +420,91 @@ export function CompactChoiceMenu<T extends string>({
       ref={rootRef}
       className={`compact-choice ${open ? "is-open" : ""} ${className ?? ""}`.trim()}
     >
-      <button
-        ref={triggerRef}
-        type="button"
-        className="compact-choice-trigger"
-        aria-label={ariaLabel}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-controls={open ? listboxId : undefined}
-        disabled={disabled}
-        title={title ?? selectedOption?.label ?? value}
-        onClick={() => open ? closeMenu() : openMenu(undefined, false)}
-        onKeyDown={(event) => {
-          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-            event.preventDefault();
-            openMenu(event.key === "ArrowDown" ? 0 : options.length - 1);
-          }
-          if (event.key === "Escape" && open) {
-            event.preventDefault();
-            closeMenu(true);
-          }
-        }}
-      >
-        <span>{selectedOption?.label ?? value}</span>
-        <ChevronDown size={12} aria-hidden="true" />
-      </button>
+      {search ? (
+        <label className="compact-choice-trigger compact-choice-search">
+          <input
+            ref={inputRef}
+            role="combobox"
+            aria-label={ariaLabel}
+            aria-autocomplete="list"
+            aria-expanded={open}
+            aria-controls={open ? listboxId : undefined}
+            aria-activedescendant={activeIndex >= 0 ? `${listboxId}-${activeIndex}` : undefined}
+            autoComplete="off"
+            spellCheck={false}
+            disabled={disabled}
+            title={title ?? selectedOption?.label ?? value}
+            placeholder={search.placeholder}
+            value={open ? query : selectedOption?.label ?? value}
+            onFocus={() => openMenu()}
+            onClick={() => { if (!open) openMenu(); }}
+            onBlur={() => closeMenu()}
+            onChange={(event) => {
+              setOpen(true);
+              setQuery(event.target.value);
+              setHighlight(null);
+            }}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                event.stopPropagation();
+                return;
+              }
+              if (event.key === "Escape" && open) {
+                event.preventDefault();
+                event.stopPropagation();
+                closeMenu(true);
+              } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                if (!open) openMenu();
+                else moveOptionFocus(activeIndex, event.key === "ArrowDown" ? 1 : -1);
+              } else if (event.key === "Enter") {
+                event.preventDefault();
+                if (!open) openMenu();
+                else if (activeIndex >= 0) selectOption(visibleOptions[activeIndex]);
+              }
+            }}
+          />
+          <ChevronDown size={12} aria-hidden="true" />
+        </label>
+      ) : (
+        <button
+          ref={triggerRef}
+          type="button"
+          className="compact-choice-trigger"
+          aria-label={ariaLabel}
+          aria-haspopup="listbox"
+          aria-expanded={open}
+          aria-controls={open ? listboxId : undefined}
+          disabled={disabled}
+          title={title ?? selectedOption?.label ?? value}
+          onClick={() => open ? closeMenu() : openMenu(undefined, false)}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault();
+              openMenu(event.key === "ArrowDown" ? 0 : options.length - 1);
+            }
+            if (event.key === "Escape" && open) {
+              event.preventDefault();
+              closeMenu(true);
+            }
+          }}
+        >
+          <span>{selectedOption?.label ?? value}</span>
+          <ChevronDown size={12} aria-hidden="true" />
+        </button>
+      )}
       {open && (
         <div
           id={listboxId}
           className={`compact-choice-list ${floating ? "is-floating" : ""}`.trim()}
           role="listbox"
           aria-label={ariaLabel}
+          onMouseDown={search ? (event) => event.preventDefault() : undefined}
           style={floating && floatingPlacement ? {
             position: "fixed",
             left: floatingPlacement.left,
             top: floatingPlacement.top,
-            bottom: "auto",
+            bottom: floatingPlacement.bottom,
             width: floatingPlacement.width,
             minWidth: floatingPlacement.width,
             maxWidth: floatingPlacement.width,
@@ -428,12 +512,17 @@ export function CompactChoiceMenu<T extends string>({
             overflowY: "auto",
           } : undefined}
         >
-          {options.map((option, index) => (
+          {search && !visibleOptions.length && (
+            <div className="compact-choice-empty" role="status">{search.noMatches}</div>
+          )}
+          {visibleOptions.map((option, index) => (
             <button
               key={option.value}
+              id={search ? `${listboxId}-${index}` : undefined}
+              tabIndex={search ? -1 : undefined}
               ref={(element) => { optionRefs.current[index] = element; }}
               type="button"
-              className="compact-choice-option"
+              className={activeIndex === index ? "compact-choice-option is-highlighted" : "compact-choice-option"}
               role="option"
               aria-selected={option.value === value}
               title={option.label}
@@ -599,38 +688,6 @@ export function ToolProtocolPanel({
   );
 }
 
-export function CodexModelSourcePanel({ value, disabled, onChange }: {
-  value: CodexModelSource;
-  disabled: boolean;
-  onChange: (value: CodexModelSource) => void;
-}) {
-  const { t } = useTranslation();
-  return (
-    <div className="tool-model-settings">
-      <div className="tool-dock-protocol-field">
-        <strong title={t("access.codexModels.title")}>{t("access.codexModels.title")}</strong>
-        <div className="tool-protocol-panel">
-          <CompactChoiceMenu
-            className="tool-menu-choice"
-            ariaLabel={t("access.codexModels.title")}
-            value={value}
-            disabled={disabled}
-            floating
-            options={[
-              { value: "codex", label: t("access.codexModels.default") },
-              { value: "const", label: t("access.codexModels.inject") },
-            ]}
-            onChange={onChange}
-          />
-          <small>{t(value === "const" ? "access.codexModels.injectHint" : "access.codexModels.hint")}</small>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-type ClaudeModelRole = Exclude<keyof ClaudeModelSettings, "main">;
-
 export function ClaudeModelSettingsPanel({
   desktop = false,
   settings,
@@ -666,6 +723,10 @@ export function ClaudeModelSettingsPanel({
     { value: CLAUDE_MODEL_AUTO, label: t(desktop ? "access.claudeModels.noMapping" : "access.claudeModels.auto") },
     ...Array.from(availableModels.values(), model => ({ value: model, label: model })),
   ], [availableModels, desktop, t]);
+  const search = {
+    placeholder: t("access.claudeModels.search"),
+    noMatches: t("access.claudeModels.noMatches"),
+  };
   const choiceFor = (saved: string) => {
     const listed = availableModels.get(saved.toLowerCase());
     if (!saved || listed) return { value: listed ?? saved, options: modelOptions };
@@ -679,57 +740,42 @@ export function ClaudeModelSettingsPanel({
       }, ...modelOptions],
     };
   };
-  const roles: Array<{ id: ClaudeModelRole; label: string }> = [
+  const fields: Array<{ id: keyof ClaudeModelSettings; label: string }> = [
+    { id: "main", label: t("access.claudeModels.main") },
     { id: "opus", label: "Opus" },
     { id: "fable", label: "Fable" },
     { id: "sonnet", label: "Sonnet" },
     { id: "haiku", label: "Haiku" },
   ];
+  const hasUnsetRole = fields.some(({ id }) => id !== "main" && !settings[id]);
   return (
     <div className="tool-model-settings">
       <div className="claude-model-settings-heading">
         <span className="tool-model-settings-title">{t(desktop ? "access.claudeModels.mappingTitle" : "access.claudeModels.title")}</span>
         {changed && <small>{t("labels.toolMenu.pendingApply")}</small>}
       </div>
-      <div className="claude-model-field">
-        <span title={t("access.claudeModels.main")}>{t("access.claudeModels.main")}</span>
-        <CompactChoiceMenu
-          className="tool-menu-choice"
-          ariaLabel={t(desktop ? "access.claudeModels.desktopMainAria" : "access.claudeModels.mainAria")}
-          {...choiceFor(settings.main)}
-          disabled={disabled}
-          floating
-          onChange={(main) => onChange({ ...settings, main })}
-        />
-      </div>
-      <details className="claude-role-models">
-        <summary>
-          <span title={t("access.claudeModels.roles")}>{t("access.claudeModels.roles")}</span>
-        </summary>
-        <div className="claude-role-model-fields">
-          {roles.map(({ id, label }) => {
-            const value = settings[id];
-            return (
-              <div className="claude-model-field claude-role-model-field" key={id}>
-                <span title={label}>{label}</span>
-                <CompactChoiceMenu
-                  className="tool-menu-choice"
-                  ariaLabel={t("access.claudeModels.roleAria", { role: label })}
-                  {...choiceFor(value)}
-                  disabled={disabled}
-                  floating
-                  onChange={(nextValue) => onChange({ ...settings, [id]: nextValue })}
-                />
-              </div>
-            );
-          })}
+      {fields.map(({ id, label }) => (
+        <div className="claude-model-field" key={id}>
+          <span title={label}>{label}</span>
+          <CompactChoiceMenu
+            className="tool-menu-choice"
+            ariaLabel={id === "main"
+              ? t(desktop ? "access.claudeModels.desktopMainAria" : "access.claudeModels.mainAria")
+              : t("access.claudeModels.roleAria", { role: label })}
+            {...choiceFor(settings[id])}
+            search={search}
+            disabled={disabled}
+            floating
+            onChange={(nextValue) => onChange({ ...settings, [id]: nextValue })}
+          />
         </div>
-      </details>
+      ))}
       <p className="claude-model-settings-hint">
         {mappingNeedsRepair ? t("access.claudeModels.repairMapping")
           : modelStatus === "error" ? t("access.claudeModels.unconfirmed")
           : modelStatus === "idle" || modelStatus === "loading" ? t("access.claudeModels.loading")
           : availableModels.size === 0 ? t("access.claudeModels.empty")
+          : hasUnsetRole ? t(desktop ? "access.claudeModels.unmappedHint" : "access.claudeModels.unspecifiedHint")
           : t(desktop ? "access.claudeModels.mappingHint" : "access.claudeModels.settingsHint")}
       </p>
     </div>
@@ -858,7 +904,7 @@ export function ToolConfigPathField({
           aria-label={t("labels.toolMenu.configPath")}
           title={state.primaryPath}
         >
-          {state.primaryPath}
+          <bdi dir="ltr">{state.primaryPath}</bdi>
         </span>
         <button
           type="button"
@@ -982,6 +1028,8 @@ export function QuickCard({
   const menuOpen = toolMenu.openMenuId === menuId;
   const menuTargeting = toolMenu.openMenuId !== null;
   const dockRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const contextRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressStartRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
@@ -1002,6 +1050,12 @@ export function QuickCard({
   const visibleLabelCount = visibleLabelMatch?.[2] || "";
   const primaryPanel = panels[0] ?? null;
   const activePanel = toolMenu.contextPanelOpen ? primaryPanel : null;
+  const expanded = Boolean(activePanel);
+  React.useLayoutEffect(() => {
+    if (!menuOpen) return;
+    if (expanded) contextRef.current?.focus({ preventScroll: true });
+    menuRef.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [menuOpen, expanded]);
   useEffect(() => {
     if (disabled && menuOpen) toolMenu.closeMenu();
   }, [disabled, menuOpen, toolMenu.closeMenu]);
@@ -1211,6 +1265,7 @@ export function QuickCard({
       </small>
       {menuOpen && !disabled && (
         <div
+          ref={menuRef}
           className={`quick-card-menu-panel tool-dock-menu ${activePanel ? "has-context" : ""}`}
           id={id ? `${id}-tool-menu` : undefined}
           style={{
@@ -1238,6 +1293,17 @@ export function QuickCard({
                   )}
                 </div>
               </div>
+              {onHide && (
+                <button
+                  type="button"
+                  className="tool-dock-hide-action"
+                  aria-label={t("labels.toolMenu.hide")}
+                  title={t("labels.toolMenu.hide")}
+                  onClick={() => runMenuAction(onHide)}
+                >
+                  <EyeOff size={15} aria-hidden="true" />
+                </button>
+              )}
             </div>
             <div className="tool-dock-menu-actions">
               <button
@@ -1250,24 +1316,14 @@ export function QuickCard({
               </button>
               {onRemoveConfig && <button type="button" onClick={() => runMenuAction(onRemoveConfig)}>{t(toolRemovalCopy(id).action)}</button>}
               <button type="button" onClick={() => runMenuAction(onLocate)}>{t("labels.toolMenu.locateProgram")}</button>
-              {onHide && (
-                <button type="button" className="tool-dock-hide-action" onClick={() => runMenuAction(onHide)}>
-                  {t("labels.toolMenu.hide")}
-                </button>
-              )}
-              {primaryPanel && (
+              {primaryPanel && !expanded && (
                 <button
                   type="button"
-                  className={`tool-dock-context-toggle ${activePanel ? "active" : ""}`}
-                  aria-label={activePanel
-                    ? t("labels.toolMenu.collapsePanel", { panel: primaryPanel.label })
-                    : `${title} ${primaryPanel.label}`}
-                  aria-expanded={Boolean(activePanel)}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    const nextOpen = !toolMenu.contextPanelOpen;
-                    updateMenuPlacement(nextOpen);
-                    toolMenu.setContextPanelOpen(nextOpen);
+                  className="tool-dock-context-toggle"
+                  aria-label={`${title} ${primaryPanel.label}`}
+                  onClick={() => {
+                    updateMenuPlacement(true);
+                    toolMenu.setContextPanelOpen(true);
                   }}
                 >
                   <span>{primaryPanel.label}</span>
@@ -1277,7 +1333,7 @@ export function QuickCard({
             </div>
           </div>
           {activePanel && (
-            <div className="tool-dock-context" role="group" aria-label={`${title} ${activePanel.label}`}>
+            <div ref={contextRef} tabIndex={-1} className="tool-dock-context" role="group" aria-label={`${title} ${activePanel.label}`}>
               <div className="tool-dock-context-body">{activePanel.content}</div>
             </div>
           )}
@@ -1289,6 +1345,7 @@ export function QuickCard({
 
 type HiddenToolCard = {
   tool: ToolCatalogId;
+  searchAliases?: ToolCatalogEntry["searchAliases"];
   title: string;
   description?: string;
   badge?: ToolCatalogEntry["badge"];
@@ -1361,7 +1418,8 @@ export function HiddenToolMenu({
 
   const normalizedSearchQuery = searchQuery.trim().toLocaleLowerCase();
   const filteredCards = normalizedSearchQuery
-    ? cards.filter((card) => `${card.title} ${card.tool}`.toLocaleLowerCase().includes(normalizedSearchQuery))
+    ? cards.filter((card) => [card.title, card.tool, ...(card.searchAliases ?? [])]
+        .some((term) => term.toLocaleLowerCase().includes(normalizedSearchQuery)))
     : cards;
 
   const toggleMenu = () => {
@@ -1591,6 +1649,8 @@ export function customBrandIconUrl(icon: CustomBrandIcon) {
       return commandCodeIconUrl;
     case "groq":
       return groqIconUrl;
+    case "kilo-code":
+      return kiloCodeIconUrl;
     case "kilo":
       return kiloIconUrl;
     case "kiro":
@@ -1652,6 +1712,20 @@ export function customBrandIconUrl(icon: CustomBrandIcon) {
       return octopIconUrl;
     case "toonflow":
       return toonflowIconUrl;
+    case "omp":
+      return ompIconUrl;
+    case "crush":
+      return crushIconUrl;
+    case "droid":
+      return droidIconUrl;
+    case "openclaude":
+      return openclaudeIconUrl;
+    case "continue":
+      return continueIconUrl;
+    case "prime-agent":
+      return primeAgentIconUrl;
+    case "jcode":
+      return jcodeIconUrl;
     case "t3-code":
       return t3CodeIconUrl;
     case "qwen":

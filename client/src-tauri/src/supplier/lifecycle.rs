@@ -26,14 +26,29 @@ pub(crate) async fn start_supplier_inner(
         }
     }
 
+    let single_channel = (requested_channel_ids.len() == 1)
+        .then(|| {
+            cfg.channels
+                .iter()
+                .find(|channel| channel.id == requested_channel_ids[0])
+                .cloned()
+        })
+        .flatten();
+    let check_mode = match single_channel.as_ref() {
+        Some(channel) => activation_check_mode_for_channel(state, channel).await,
+        None => SupplierCheckMode::Activation,
+    };
+
     let observed_health = match tokio::time::timeout(
         SUPPLIER_START_PROBE_TIMEOUT,
         crate::detection::with_channel_check_deadline(
             SUPPLIER_START_PROBE_TIMEOUT - Duration::from_secs(2),
-            prepare_supplier_channels_with_mode(
+            prepare_channels_with_mode(
                 &mut cfg,
                 &requested_channel_ids,
-                SupplierCheckMode::Activation,
+                check_mode,
+                crate::source_driver::channel_shares_to_market,
+                ChannelCheckObserver::Lifecycle(state),
             ),
         ),
     )
@@ -446,6 +461,7 @@ pub(crate) async fn activate_supplier_channel_inner(
         return Err("channel must be saved as disabled before atomic activation".to_string());
     }
     channel.enabled = true;
+    let target_channel = channel.clone();
     let publish = crate::source_driver::channel_shares_to_market(channel);
     let selected_ids = vec![channel_id];
     {
@@ -456,11 +472,18 @@ pub(crate) async fn activate_supplier_channel_inner(
         runtime.starting = true;
     }
 
+    let check_mode = activation_check_mode_for_channel(state, &target_channel).await;
     let observed_health = match tokio::time::timeout(
         SUPPLIER_ACTIVATION_PROBE_TIMEOUT,
         crate::detection::with_channel_check_deadline(
             SUPPLIER_ACTIVATION_PROBE_TIMEOUT - Duration::from_secs(2),
-            prepare_channels_with_mode(&mut cfg, &selected_ids, SupplierCheckMode::Activation, |_| true, None),
+            prepare_channels_with_mode(
+                &mut cfg,
+                &selected_ids,
+                check_mode,
+                |_| true,
+                ChannelCheckObserver::Lifecycle(state),
+            ),
         ),
     )
     .await
@@ -583,7 +606,13 @@ pub(crate) async fn recover_supplier_channel_inner(
         SUPPLIER_ACTIVATION_PROBE_TIMEOUT,
         crate::detection::with_channel_check_deadline(
             SUPPLIER_ACTIVATION_PROBE_TIMEOUT - Duration::from_secs(2),
-            prepare_supplier_channels_with_mode(&mut cfg, &selected_ids, check_mode),
+            prepare_channels_with_mode(
+                &mut cfg,
+                &selected_ids,
+                check_mode,
+                crate::source_driver::channel_shares_to_market,
+                ChannelCheckObserver::Lifecycle(state),
+            ),
         ),
     )
     .await
@@ -652,6 +681,11 @@ pub(crate) enum SupplierCheckMode {
     Cached,
     // Reuse prior checks; only a never-checked identity needs initial validation.
     Activation,
+    // Lightweight live verification when explicitly re-enabling a faulted channel.
+    RecoveryProbe {
+        probe_model: bool,
+        pure_quota_fault: bool,
+    },
 }
 
 #[cfg(test)]
@@ -680,12 +714,25 @@ pub(crate) async fn prepare_supplier_channels(
     prepare_supplier_channels_with_mode(cfg, channel_ids, SupplierCheckMode::FullInteractive).await
 }
 
+enum ChannelCheckObserver<'a> {
+    None,
+    QuotaMonitor(&'a StdMutex<SupplierTransportSnapshot>),
+    Lifecycle(&'a AppState),
+}
+
+#[cfg(test)]
 pub(crate) async fn prepare_supplier_channels_with_mode(
     cfg: &mut ClientConfig,
     channel_ids: &[String],
     mode: SupplierCheckMode,
 ) -> Result<Vec<SupplierChannelHealth>> {
-    prepare_channels_with_mode(cfg, channel_ids, mode, crate::source_driver::channel_shares_to_market, None)
+    prepare_channels_with_mode(
+        cfg,
+        channel_ids,
+        mode,
+        crate::source_driver::channel_shares_to_market,
+        ChannelCheckObserver::None,
+    )
     .await
 }
 
@@ -694,7 +741,7 @@ async fn prepare_channels_with_mode(
     channel_ids: &[String],
     mode: SupplierCheckMode,
     include_channel: impl Fn(&ChannelConfig) -> bool,
-    quota_monitor: Option<&StdMutex<SupplierTransportSnapshot>>,
+    observer: ChannelCheckObserver<'_>,
 ) -> Result<Vec<SupplierChannelHealth>> {
     let enabled_ids: std::collections::HashSet<String> = cfg
         .channels
@@ -733,9 +780,28 @@ async fn prepare_channels_with_mode(
             continue;
         }
         let check = Box::pin(probe_order.clone().scope(validate_supplier_channel(channel.clone(), mode)));
-        let result = match quota_monitor {
-            Some(transport) => health_recovery::monitor_quota(transport, &channel, check).await,
-            None => check.await,
+        let result = match observer {
+            ChannelCheckObserver::None => check.await,
+            ChannelCheckObserver::QuotaMonitor(transport) => {
+                health_recovery::monitor_quota(transport, &channel, check).await
+            }
+            ChannelCheckObserver::Lifecycle(state) => {
+                let effective = supplier_effective_check_mode(&channel, mode, now_unix());
+                let allow_agy = !matches!(effective, SupplierCheckMode::Cached);
+                health_recovery::observe_lifecycle_check(state, &channel, allow_agy, async {
+                    check.await.map_err(|err| err.to_string())
+                })
+                .await
+                .map_err(anyhow::Error::msg)
+                .map(|(next_channel, mut channel_health)| {
+                    health_recovery::refresh_health_after_safety_recovery(
+                        &next_channel,
+                        &mut channel_health,
+                        false,
+                    );
+                    (next_channel, channel_health)
+                })
+            }
         };
         match result {
             Ok((next_channel, channel_health)) => {
@@ -830,12 +896,16 @@ pub(crate) async fn validate_supplier_channel(
         })
     } else if mode == SupplierCheckMode::Snapshot {
         snapshot_channel(channel.clone()).await
+    } else if matches!(mode, SupplierCheckMode::RecoveryProbe { .. }) {
+        refresh_channel(channel.clone()).await
     } else {
         detect_channel(channel.clone()).await
     }
     .with_context(|| format!("{} detection failed", channel.name))?;
     let mut next_channel = channel.clone();
-    merge_channel_detection_result(&mut next_channel, &detection);
+    if mode != SupplierCheckMode::Cached {
+        merge_channel_detection_result(&mut next_channel, &detection);
+    }
     if let Some(health) = crate::openrouter::empty_catalog_health(&next_channel, 0, now_unix()) {
         return Ok((next_channel, health));
     }
@@ -861,9 +931,35 @@ pub(crate) async fn validate_supplier_channel(
         false
     };
 
+    let observed_quota = health_recovery::observed_quota_windows();
+    let quota_recovered_account = match mode {
+        SupplierCheckMode::RecoveryProbe {
+            pure_quota_fault: true,
+            ..
+        } if retained_subscription && !observed_quota.is_empty() => {
+            subscription_safety_state_for_channel(&supplier_config)
+                .ok()
+                .is_some_and(|state| {
+                    official_quota_windows_confirm_account_recovery(
+                        &observed_quota,
+                        &state.quota_windows,
+                        now_unix(),
+                    )
+                })
+        }
+        _ => false,
+    };
+    let run_model_probe = match mode {
+        SupplierCheckMode::FullInteractive => true,
+        SupplierCheckMode::RecoveryProbe { probe_model, .. } => {
+            probe_model && !quota_recovered_account
+        }
+        _ => false,
+    };
+
     // Catalog/credential validation can admit an image-only channel, but must
     // not silently purchase a generation. Explicit model testing is separate.
-    let test = if mode == SupplierCheckMode::FullInteractive && !quota_reserve_blocked
+    let test = if run_model_probe && !quota_reserve_blocked
         && !channel_has_only_non_text_models(&next_channel) {
         if let Some(report) = &detection.availability {
             report.test.clone()
@@ -1020,6 +1116,146 @@ pub(crate) async fn validate_supplier_channel(
             rpm_remaining,
         },
     ))
+}
+
+fn active_server_fault_for_channel(
+    snapshot: &SupplierTransportSnapshot,
+    channel_id: &str,
+) -> Option<RememberedServerFault> {
+    snapshot
+        .nodes
+        .values()
+        .filter_map(|node| node.route_status.as_ref())
+        .find(|route| {
+            route.channel_id == channel_id
+                && !matches!(
+                    route.state.trim().to_ascii_lowercase().as_str(),
+                    "removed" | "deleted"
+                )
+                && !matches!(
+                    route.reason.trim().to_ascii_lowercase().as_str(),
+                    "removed" | "unregistered"
+                )
+        })
+        .map(|route| RememberedServerFault {
+            recovery_token: route.recovery_token.clone(),
+            state: route.state.trim().to_ascii_lowercase(),
+            reason: route.reason.trim().to_ascii_lowercase(),
+            cooldown_until_unix: route.cooldown_until_unix,
+        })
+        .or_else(|| snapshot.remembered_server_faults.get(channel_id).cloned())
+}
+
+async fn activation_check_mode_for_channel(
+    state: &AppState,
+    channel: &ChannelConfig,
+) -> SupplierCheckMode {
+    let now = now_unix();
+    if !supplier_channel_has_validation(channel, now) && !availability::has_check_snapshot(channel) {
+        return SupplierCheckMode::Activation;
+    }
+    let remembered_fault = {
+        let runtime = state.supplier.lock().await;
+        let snapshot = runtime
+            .transport_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active_server_fault_for_channel(&snapshot, &channel.id)
+    };
+    let retained_subscription = lifecycle_channel_execution_kind(channel)
+        .map(|kind| kind != ExecutionKind::HttpSurface)
+        .unwrap_or(false)
+        || crate::coding_plan::has_quota(channel.source_driver());
+    let safety = if retained_subscription {
+        subscription_safety_state_for_channel(&supplier_from_channel(channel)).ok()
+    } else {
+        None
+    };
+    let known_windows = safety
+        .as_ref()
+        .map(|state| state.quota_windows.clone())
+        .unwrap_or_default();
+    let server_fault_active = remembered_fault.as_ref().is_some_and(|fault| {
+        let state_name = fault.state.trim().to_ascii_lowercase();
+        let reason = fault.reason.trim().to_ascii_lowercase();
+        let admission_only = matches!(
+            reason.as_str(),
+            "model_not_supported" | "models_partially_supported" | "pricing_fallback"
+        );
+        let fault_pending = !admission_only
+            && (state_name == "fallback"
+                || state_name == "degraded"
+                || fault.cooldown_until_unix > now
+                || (state_name == "ready" && reason == "recovering"));
+        fault_pending
+            && !availability::health_observation(channel).is_some_and(|observation| {
+                health_recovery::observation_satisfies_server_fault(
+                    &observation,
+                    fault,
+                    &known_windows,
+                    now,
+                )
+            })
+    });
+    let local_safety_fault = safety.as_ref().is_some_and(|state| state.state != "active");
+    let (local_model_fault, local_model_network_only) = state
+        .local_model_quota_routes
+        .lock()
+        .ok()
+        .map(|routes| {
+            let mut has_fault = false;
+            let mut network_only = true;
+            for (key, route) in routes.iter() {
+                if key
+                    .split_once('\0')
+                    .is_some_and(|(id, _)| id == channel.id)
+                    && route.has_runtime_failure()
+                {
+                    has_fault = true;
+                    if !route.runtime_network_failure {
+                        network_only = false;
+                    }
+                }
+            }
+            (has_fault, network_only)
+        })
+        .unwrap_or((false, true));
+    if !server_fault_active && !local_safety_fault && !local_model_fault {
+        return SupplierCheckMode::Activation;
+    }
+    let effective_models = availability::effective_models(channel, channel.models.clone());
+    let admission_blocked = availability::admission_pending(channel)
+        || (!channel.models.is_empty() && effective_models.is_empty());
+    if admission_blocked {
+        return SupplierCheckMode::FullInteractive;
+    }
+    let server_reason = remembered_fault
+        .as_ref()
+        .map(|fault| fault.reason.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let local_reason = safety
+        .as_ref()
+        .map(|state| state.last_error_kind.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let server_network_only =
+        !server_fault_active || health_recovery::is_network_fault_reason(&server_reason);
+    let safety_network_only = !local_safety_fault
+        || (safety
+            .as_ref()
+            .is_some_and(|state| state.state == "cooldown")
+            && health_recovery::is_network_fault_reason(&local_reason));
+    let network_only =
+        server_network_only && safety_network_only && (!local_model_fault || local_model_network_only);
+    let pure_quota_fault = !local_model_fault
+        && (!server_fault_active || server_reason == "quota_exhausted")
+        && (!local_safety_fault
+            || safety
+                .as_ref()
+                .is_some_and(|state| state.state == "quota_exhausted"));
+    SupplierCheckMode::RecoveryProbe {
+        probe_model: !network_only,
+        pure_quota_fault,
+    }
 }
 
 fn supplier_effective_check_mode(
@@ -1492,11 +1728,11 @@ mod lifecycle_config_tests {
         detected.channels[0].models = vec!["detected-model".to_string()];
 
         let mut unchanged = original.clone();
-        unchanged.allow_model_equivalence = true;
+        unchanged.allow_model_substitution = true;
         let merged = merge_detected_channels(&mut unchanged, &original, &detected, &[]);
         assert_eq!(merged.committed, vec![original.channels[0].id.clone()]);
         assert!(merged.conflicted.is_empty());
-        assert!(unchanged.allow_model_equivalence);
+        assert!(unchanged.allow_model_substitution);
         assert_eq!(unchanged.channels[0].models, detected.channels[0].models);
 
         let mut edited = original.clone();
@@ -1612,7 +1848,10 @@ async fn refresh_monitored_channel_health(
         &channel_ids,
         SupplierCheckMode::Snapshot,
         |channel| scope.includes(channel),
-        quota_monitor,
+        match quota_monitor {
+            Some(transport) => ChannelCheckObserver::QuotaMonitor(transport),
+            None => ChannelCheckObserver::None,
+        },
     )
     .await?;
     let mut health = successful_supplier_monitor_health(&observed_health);
@@ -2115,13 +2354,34 @@ pub(crate) fn update_supplier_route_state(
     if key.is_empty() {
         return;
     }
+    let mut clear_observations_for = None;
     if let Ok(mut snapshot) = state.lock() {
+        let channel_id = {
+            let direct = route_status.channel_id.trim();
+            if !direct.is_empty() {
+                direct.to_string()
+            } else {
+                snapshot
+                    .nodes
+                    .get(&key)
+                    .and_then(|node| node.route_status.as_ref())
+                    .map(|status| status.channel_id.trim().to_string())
+                    .unwrap_or_default()
+            }
+        };
+        if sync_remembered_server_fault(&mut snapshot, &channel_id, &route_status) {
+            clear_observations_for = Some(channel_id);
+        }
         let node = snapshot.nodes.entry(key).or_default();
         if node
             .route_status
             .as_ref()
             .is_some_and(|current| supplier_route_status_semantically_equal(current, &route_status))
         {
+            drop(snapshot);
+            if let Some(channel_id) = clear_observations_for {
+                availability::clear_health_observations_for_channel(&channel_id);
+            }
             return;
         }
         if route_status.updated_at_unix <= 0 {
@@ -2129,6 +2389,77 @@ pub(crate) fn update_supplier_route_state(
         }
         node.route_status = Some(route_status);
     }
+    if let Some(channel_id) = clear_observations_for {
+        availability::clear_health_observations_for_channel(&channel_id);
+    }
+}
+
+fn sync_remembered_server_fault(
+    snapshot: &mut SupplierTransportSnapshot,
+    channel_id: &str,
+    route_status: &SupplierNodeRouteStatus,
+) -> bool {
+    let channel_id = channel_id.trim();
+    if channel_id.is_empty() {
+        return false;
+    }
+    let state_name = route_status.state.trim().to_ascii_lowercase();
+    let reason = route_status.reason.trim().to_ascii_lowercase();
+    let token = route_status.recovery_token.trim().to_string();
+    if matches!(state_name.as_str(), "removed" | "deleted")
+        || matches!(reason.as_str(), "removed" | "unregistered")
+    {
+        // Stopping or withdrawing a channel does not clear server-retained failure state.
+        if !token.is_empty() {
+            let entry = snapshot
+                .remembered_server_faults
+                .entry(channel_id.to_string())
+                .or_default();
+            entry.recovery_token = token;
+        }
+        return false;
+    }
+    if state_name == "ready" && reason.is_empty() {
+        if token.is_empty() {
+            snapshot.remembered_server_faults.remove(channel_id);
+            return true;
+        }
+        snapshot.remembered_server_faults.insert(
+            channel_id.to_string(),
+            RememberedServerFault {
+                recovery_token: token,
+                state: state_name,
+                reason,
+                cooldown_until_unix: 0,
+            },
+        );
+        return false;
+    }
+    if matches!(state_name.as_str(), "fallback" | "degraded")
+        || (state_name == "ready" && reason == "recovering")
+        || route_status.cooldown_until_unix > 0
+        || !token.is_empty()
+    {
+        let previous_token = snapshot
+            .remembered_server_faults
+            .get(channel_id)
+            .map(|fault| fault.recovery_token.clone())
+            .unwrap_or_default();
+        snapshot.remembered_server_faults.insert(
+            channel_id.to_string(),
+            RememberedServerFault {
+                recovery_token: if token.is_empty() {
+                    previous_token
+                } else {
+                    token
+                },
+                state: state_name,
+                reason,
+                cooldown_until_unix: route_status.cooldown_until_unix,
+            },
+        );
+    }
+    false
 }
 
 pub(crate) fn clear_supplier_registration_lifecycle_route_state(

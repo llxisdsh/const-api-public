@@ -326,7 +326,7 @@ pub(crate) fn prepare(
                                 match artifact.kind {
                                     ArtifactKind::AnthropicThinkingSignature => {
                                         reasoning = Some(json!({"reasoningText":{
-                                        "text":r.text.as_deref().unwrap_or(""),"signature":artifact.payload}}))
+                                        "text":r.display_text().unwrap_or_default(),"signature":artifact.payload}}))
                                     }
                                     ArtifactKind::AnthropicRedactedThinking
                                     | ArtifactKind::OpenAiEncryptedReasoning => {
@@ -338,7 +338,8 @@ pub(crate) fn prepare(
                                     ),
                                 }
                             }
-                            if reasoning.is_none() && r.text.as_ref().is_some_and(|t| !t.is_empty())
+                            if reasoning.is_none()
+                                && r.display_text().is_some_and(|t| !t.is_empty())
                             {
                                 adjustments.push("Unsigned reasoning history is not replayed as assistant output".into());
                             }

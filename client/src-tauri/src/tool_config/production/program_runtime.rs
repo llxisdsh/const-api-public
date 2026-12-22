@@ -1098,7 +1098,11 @@ fn launch_tool_program_inner(
                 &path,
                 launch_args,
                 &[],
-                &[],
+                if matches!(tool, "openclaude" | "jcode" | "kilo") {
+                    tool_external_environment_names(tool)
+                } else {
+                    &[]
+                },
                 launch_context,
             )?;
             Ok(("Configure and restart".to_string(), path))
@@ -3922,6 +3926,7 @@ fn command_search_dirs(home: &Path) -> Vec<PathBuf> {
         push_unique_path(&mut paths, home.join("Library/pnpm"));
         push_unique_path(&mut paths, home.join(".bun/bin"));
         push_unique_path(&mut paths, home.join(".opencode/bin"));
+        push_unique_path(&mut paths, home.join(".kilo/bin"));
         push_unique_path(&mut paths, home.join(".hermes/node/bin"));
         push_unique_path(&mut paths, home.join(".kimi-code/bin"));
         push_unique_path(&mut paths, home.join(".mimocode/bin"));
@@ -3936,8 +3941,10 @@ fn command_search_dirs(home: &Path) -> Vec<PathBuf> {
     }
 
     if !test_home_active() {
-        if let Some(root) = nonempty_env_path("MUSE_INSTALL_DIR").map(expand_tool_home_path) {
-            push_unique_path(&mut paths, root);
+        for variable in ["MUSE_INSTALL_DIR", "PI_INSTALL_DIR", "JCODE_INSTALL_DIR"] {
+            if let Some(root) = nonempty_env_path(variable).map(expand_tool_home_path) {
+                push_unique_path(&mut paths, root);
+            }
         }
         if let Some(root) = nonempty_env_path("MCODE_INSTALL_DIR").map(expand_tool_home_path) {
             push_unique_path(&mut paths, root.join("bin"));
@@ -3965,6 +3972,8 @@ fn command_search_dirs(home: &Path) -> Vec<PathBuf> {
         }
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
             push_unique_path(&mut paths, local_app_data.join("pnpm"));
+            push_unique_path(&mut paths, local_app_data.join("omp"));
+            push_unique_path(&mut paths, local_app_data.join("jcode/bin"));
             push_unique_path(&mut paths, local_app_data.join("Volta/bin"));
             push_unique_path(&mut paths, local_app_data.join("Microsoft/WinGet/Links"));
             for python in ["Python313", "Python312", "Python311", "Python310"] {
@@ -3978,6 +3987,7 @@ fn command_search_dirs(home: &Path) -> Vec<PathBuf> {
                 );
             }
         }
+        push_unique_path(&mut paths, home.join("bin")); // Factory Droid installer
         push_unique_path(&mut paths, home.join("scoop/shims"));
         push_unique_path(&mut paths, PathBuf::from("C:\\Program Files\\nodejs"));
     }

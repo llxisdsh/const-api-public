@@ -175,7 +175,7 @@ where
         )
         .await;
     }
-    if config.development_request_route == DevRequestRoute::PlatformOnly {
+    if request_skips_local(&headers) {
         return Ok(error_response(StatusCode::NOT_IMPLEMENTED, "this streaming upload requires a local channel"));
     }
     let ready_channel_ids = shared.ready_local_channel_ids();

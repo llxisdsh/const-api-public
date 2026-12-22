@@ -775,7 +775,25 @@ fn anthropic_reasoning_signature_stays_ordered_and_uses_validated_cross_protocol
                 _ => None,
             })
             .unwrap_or_else(|| panic!("{target} reasoning"));
-        assert_eq!(reasoning.text.as_deref(), Some("Check first."), "{target}");
+        assert_eq!(
+            reasoning.display_text().as_deref(),
+            Some("Check first."),
+            "{target}"
+        );
+        if target == ProtocolKind::OpenAiResponses {
+            assert!(
+                reasoning.text.is_none(),
+                "cross-protocol Responses should not duplicate summary into raw content"
+            );
+            assert_eq!(reasoning.summary.len(), 1);
+            assert_eq!(reasoning.summary[0].text, "Check first.");
+            assert!(wire_text.contains("event: response.reasoning_summary_part.added"));
+            assert!(wire_text.contains("event: response.reasoning_summary_text.delta"));
+            assert!(wire_text.contains("event: response.reasoning_summary_text.done"));
+            assert!(wire_text.contains("event: response.reasoning_summary_part.done"));
+        } else {
+            assert_eq!(reasoning.text.as_deref(), Some("Check first."), "{target}");
+        }
         if target == ProtocolKind::AnthropicMessages {
             assert!(reasoning.artifacts.iter().any(|artifact| {
                 artifact.kind == ArtifactKind::AnthropicThinkingSignature
@@ -1950,3 +1968,294 @@ use serde_json::json;
 use crate::protocol::adapters::{AdapterContext, ProviderDialect};
 use crate::protocol::capability::CapabilityProfile;
 use crate::protocol::conversion::{ConversionPolicy, IssuerIdentity};
+
+fn parse_sse_json_events(wire: &[u8]) -> Vec<serde_json::Value> {
+    decode_sse_frames(wire)
+        .expect("sse frames")
+        .into_iter()
+        .filter_map(|(_, data)| serde_json::from_str::<serde_json::Value>(&data).ok())
+        .collect()
+}
+
+#[test]
+fn cross_protocol_reasoning_streams_as_responses_summary_parts_and_same_protocol_keeps_raw_text() {
+    let sources = [
+        (
+            ProtocolKind::GeminiNative,
+            concat!(
+                r#"data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"Step "}]}}]}"#,
+                "\n\n",
+                r#"data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"one."}]}}]}"#,
+                "\n\n",
+                r#"data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Done."}]},"finishReason":"STOP"}]}"#,
+                "\n\n",
+            ),
+        ),
+        (
+            ProtocolKind::AnthropicMessages,
+            concat!(
+                "event: message_start\n",
+                r#"data: {"type":"message_start","message":{"id":"m1","model":"claude"}}"#,
+                "\n\n",
+                "event: content_block_start\n",
+                r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+                "\n\n",
+                "event: content_block_delta\n",
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Step "}}"#,
+                "\n\n",
+                "event: content_block_delta\n",
+                r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"one."}}"#,
+                "\n\n",
+                "event: content_block_stop\n",
+                r#"data: {"type":"content_block_stop","index":0}"#,
+                "\n\n",
+                "event: content_block_start\n",
+                r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+                "\n\n",
+                "event: content_block_delta\n",
+                r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Done."}}"#,
+                "\n\n",
+                "event: content_block_stop\n",
+                r#"data: {"type":"content_block_stop","index":1}"#,
+                "\n\n",
+                "event: message_delta\n",
+                r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+                "\n\n",
+                "event: message_stop\n",
+                r#"data: {"type":"message_stop"}"#,
+                "\n\n",
+            ),
+        ),
+        (
+            ProtocolKind::OpenAiChat,
+            concat!(
+                r#"data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"reasoning_content":null,"reasoning_text":"Step "},"finish_reason":null}]}"#,
+                "\n\n",
+                r#"data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"reasoning_content":"one."},"finish_reason":null}]}"#,
+                "\n\n",
+                r#"data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}]}"#,
+                "\n\n",
+                "data: [DONE]\n\n",
+            ),
+        ),
+    ];
+    for (source, raw) in sources {
+        let mut converter = stream_converter(source, ProtocolKind::OpenAiResponses, "target-model");
+        // The caller must see a summary while the upstream is still thinking.
+        let first_step = raw.find("Step ").unwrap();
+        let split = first_step + raw[first_step..].find("\n\n").unwrap() + 2;
+        let mut wire = converter.push(&raw.as_bytes()[..split]).to_vec();
+        assert!(
+            parse_sse_json_events(&wire).iter().any(|event| {
+                event["type"] == "response.reasoning_summary_text.delta"
+                    && event["delta"] == "Step "
+            }),
+            "{source}"
+        );
+        wire.extend_from_slice(&converter.push(&raw.as_bytes()[split..]));
+        wire.extend_from_slice(&converter.finish());
+        let notices = converter.take_notices();
+        assert!(
+            notices.is_empty(),
+            "{source}: unexpected stream notices {notices:?}"
+        );
+        let events = parse_sse_json_events(&wire);
+        let added = events
+            .iter()
+            .find(|event| event["type"] == "response.reasoning_summary_part.added")
+            .unwrap_or_else(|| panic!("{source}: missing summary_part.added"));
+        let item_id = added["item_id"].as_str().expect("item_id");
+        assert!(!item_id.is_empty(), "{source}");
+        assert_eq!(added["summary_index"], 0, "{source}");
+        let deltas: Vec<_> = events
+            .iter()
+            .filter(|event| event["type"] == "response.reasoning_summary_text.delta")
+            .collect();
+        assert_eq!(deltas.len(), 2, "{source}");
+        assert!(
+            deltas
+                .iter()
+                .all(|event| event["item_id"] == item_id && event["summary_index"] == 0)
+        );
+        let combined: String = deltas
+            .iter()
+            .filter_map(|event| event["delta"].as_str())
+            .collect();
+        assert_eq!(combined, "Step one.", "{source}");
+        assert!(events.iter().any(|event| {
+            event["type"] == "response.reasoning_summary_text.done"
+                && event["item_id"] == item_id
+                && event["text"] == "Step one."
+        }));
+        assert!(events.iter().any(|event| {
+            event["type"] == "response.reasoning_summary_part.done"
+                && event["item_id"] == item_id
+                && event["part"]["text"] == "Step one."
+        }));
+        let item_done = events
+            .iter()
+            .find(|event| {
+                event["type"] == "response.output_item.done" && event["item"]["type"] == "reasoning"
+            })
+            .unwrap_or_else(|| panic!("{source}: missing reasoning output_item.done"));
+        assert_eq!(
+            item_done["item"]["summary"][0]["text"], "Step one.",
+            "{source}"
+        );
+        assert!(
+            item_done["item"].get("content").is_none(),
+            "{source}: must not duplicate into raw content"
+        );
+    }
+
+    // Same-protocol Responses preserves raw reasoning_text.delta with item_id and content_index.
+    let raw_responses = concat!(
+        "event: response.created\n",
+        r#"data: {"type":"response.created","response":{"id":"resp_raw","model":"m"}}"#,
+        "\n\n",
+        "event: response.reasoning_text.delta\n",
+        r#"data: {"type":"response.reasoning_text.delta","output_index":0,"content_index":0,"delta":"raw thought"}"#,
+        "\n\n",
+        "event: response.completed\n",
+        r#"data: {"type":"response.completed","response":{"id":"resp_raw","status":"completed","output":[{"id":"rs_0","type":"reasoning","status":"completed","summary":[],"content":[{"type":"reasoning_text","text":"raw thought"}]}]}}"#,
+        "\n\n",
+    );
+    let mut same = stream_converter(
+        ProtocolKind::OpenAiResponses,
+        ProtocolKind::OpenAiResponses,
+        "target-model",
+    );
+    let mut same_wire = same.push(raw_responses.as_bytes()).to_vec();
+    same_wire.extend_from_slice(&same.finish());
+    let same_events = parse_sse_json_events(&same_wire);
+    let raw_delta = same_events
+        .iter()
+        .find(|event| event["type"] == "response.reasoning_text.delta")
+        .expect("same-protocol reasoning_text.delta");
+    assert_eq!(raw_delta["content_index"], 0);
+    assert!(
+        raw_delta["item_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    assert_eq!(raw_delta["delta"], "raw thought");
+    assert!(
+        same_events
+            .iter()
+            .any(|event| event["type"] == "response.reasoning_text.done")
+    );
+
+    // Gemini signature-only thought part does not emit an empty summary_text part.
+    let sig_only = concat!(
+        r#"data: {"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"","thoughtSignature":"gem-sig-1"},{"text":"Hi"}]},"finishReason":"STOP"}]}"#,
+        "\n\n",
+    );
+    let mut sig_conv = stream_converter(
+        ProtocolKind::GeminiNative,
+        ProtocolKind::OpenAiResponses,
+        "target-model",
+    );
+    let mut sig_wire = sig_conv.push(sig_only.as_bytes()).to_vec();
+    sig_wire.extend_from_slice(&sig_conv.finish());
+    let sig_events = parse_sse_json_events(&sig_wire);
+    assert!(
+        !sig_events
+            .iter()
+            .any(|e| e["type"] == "response.reasoning_summary_part.added")
+    );
+    let sig_item = sig_events
+        .iter()
+        .find(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "reasoning")
+        .expect("reasoning carrier item");
+    assert_eq!(sig_item["item"]["summary"], json!([]));
+    assert!(
+        sig_item["item"]["encrypted_content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("const-api-continuation-v1:"))
+    );
+}
+
+#[test]
+fn anthropic_signed_thinking_round_trips_through_responses_summary_replay() {
+    let raw = concat!(
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"id":"msg-rt","model":"claude-opus-4-6"}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Verify first."}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-roundtrip"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Ready."}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":1}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    );
+    let mut converter = stream_converter(
+        ProtocolKind::AnthropicMessages,
+        ProtocolKind::OpenAiResponses,
+        "claude-opus-4-6",
+    );
+    let mut wire = converter.push(raw.as_bytes()).to_vec();
+    wire.extend_from_slice(&converter.finish());
+    let events = parse_sse_json_events(&wire);
+    let reasoning_item = events
+        .iter()
+        .find(|e| e["type"] == "response.output_item.done" && e["item"]["type"] == "reasoning")
+        .expect("reasoning output_item.done")["item"]
+        .clone();
+    assert_eq!(reasoning_item["summary"][0]["text"], "Verify first.");
+
+    // Next turn: Responses caller replays the reasoning item (summary + encrypted_content).
+    let next_turn = json!({
+        "model": "claude-opus-4-6",
+        "input": [
+            {"role": "user", "content": "Check it."},
+            reasoning_item,
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Ready."}]},
+            {"role": "user", "content": "Continue."}
+        ]
+    });
+    let source_ctx = AdapterContext::runtime(
+        "openai",
+        "client-endpoint",
+        Some("client-account".to_string()),
+        "claude-opus-4-6",
+    );
+    let target_ctx =
+        AdapterContext::runtime("anthropic", "anthropic-endpoint", None, "claude-opus-4-6");
+    let converted = convert_non_stream(
+        ProtocolKind::OpenAiResponses,
+        ProtocolKind::AnthropicMessages,
+        &next_turn,
+        &source_ctx,
+        &target_ctx,
+        &CapabilityProfile::default(),
+        ConversionPolicy::Production,
+    )
+    .expect("replay conversion");
+    let assistant_content = converted.body["messages"][1]["content"]
+        .as_array()
+        .expect("assistant blocks");
+    assert_eq!(assistant_content[0]["type"], "thinking");
+    assert_eq!(assistant_content[0]["thinking"], "Verify first.");
+    assert_eq!(assistant_content[0]["signature"], "sig-roundtrip");
+}

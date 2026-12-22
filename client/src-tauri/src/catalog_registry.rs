@@ -70,11 +70,12 @@ pub(crate) struct CatalogToolRelease {
     pub(crate) delivery_source: String,
     pub(crate) delivery_sources: Vec<String>,
     tool_raw: Vec<u8>,
+    pricing: Option<std::sync::Arc<crate::local_pricing::InputPriceCatalog>>,
 }
 
 impl CatalogToolRelease {
     pub(crate) fn install(&self) -> Result<()> {
-        crate::tool_model_metadata::install_tool_model_metadata(
+        crate::tool_model_metadata::install_catalog_release(
             &self.tool_raw,
             &self.compatibility_version_id,
             crate::tool_model_metadata::ModelCatalogVersionInfo {
@@ -86,7 +87,9 @@ impl CatalogToolRelease {
                 delivery_source: self.delivery_source.clone(),
                 delivery_sources: self.delivery_sources.clone(),
             },
-        )
+            self.pricing.clone(),
+        )?;
+        Ok(())
     }
 }
 
@@ -208,12 +211,14 @@ async fn refresh_catalog_tool_from_source(
         .context("refresh catalog registry manifest")?;
     validate_final_https(response.url(), "catalog manifest")?;
     if response.status() == StatusCode::NOT_MODIFIED {
-        let cached = cached_raw
+        let verified_manifest = cached_raw
             .as_deref()
             .context("catalog registry returned 304 without a cache")
-            .and_then(|raw| verify_manifest(raw, &keys, minimum_sequence, false))
-            .and_then(|manifest| release_from_cache(&paths, manifest, delivery_sources.to_vec()));
-        if let Ok(mut release) = cached {
+            .and_then(|raw| verify_manifest(raw, &keys, minimum_sequence, false));
+        let cached = verified_manifest.as_ref().ok().and_then(|manifest| {
+            release_from_cache(&paths, manifest.clone(), delivery_sources.to_vec()).ok()
+        });
+        if let Some(mut release) = cached.filter(|release| release.pricing.is_some()) {
             release.delivery_source = manifest_url.to_string();
             return Ok(CatalogRefresh {
                 release,
@@ -284,6 +289,16 @@ async fn refresh_catalog_tool_from_source(
         Some(&manifest.compatibility_version_id),
     )?;
 
+    let price_raw = load_or_fetch_component(
+        &paths,
+        manifest_url,
+        component_base_url,
+        &manifest.components.pricing_catalog,
+    )
+    .await
+    .context("load input prices")?;
+    let pricing =
+        crate::local_pricing::InputPriceCatalog::parse(&price_raw, &manifest.pricing_version_id)?;
     atomic_write(&paths.manifest, &raw)?;
     let state = serde_json::to_vec(&HttpCacheState {
         source_url: manifest_url.to_string(),
@@ -303,6 +318,7 @@ async fn refresh_catalog_tool_from_source(
             delivery_source: manifest_url.to_string(),
             delivery_sources: delivery_sources.to_vec(),
             tool_raw,
+            pricing: Some(pricing),
         },
         changed,
     })
@@ -318,6 +334,13 @@ fn release_from_cache(
         &tool_raw,
         Some(&manifest.compatibility_version_id),
     )?;
+    // Upgrades can have a valid signed model cache without prices. Keep that
+    // model list available offline and repair its missing component on refresh.
+    let pricing = read_cached_component(paths, &manifest.components.pricing_catalog)
+        .and_then(|raw| {
+            crate::local_pricing::InputPriceCatalog::parse(&raw, &manifest.pricing_version_id)
+        })
+        .ok();
     Ok(CatalogToolRelease {
         sequence: manifest.sequence,
         release_id: manifest.release_id,
@@ -326,6 +349,7 @@ fn release_from_cache(
         delivery_source: "local-cache".to_string(),
         delivery_sources,
         tool_raw,
+        pricing,
     })
 }
 
@@ -798,6 +822,36 @@ mod tests {
                 .to_string()
                 .contains("conflicts with the packaged catalog identity")
         );
+    }
+
+    #[test]
+    fn cached_model_release_requires_matching_verified_input_prices() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = cache_paths(&root.path().join("client.json")).unwrap();
+        let tools = include_bytes!("../resources/tool-model-metadata.json");
+        let raw = signed_manifest(9, "2030-01-01T00:00:00Z", tools);
+        let mut manifest = verify_manifest(&raw, &[pinned_key()], 9, false).unwrap();
+        manifest.compatibility_version_id =
+            env!("CONST_API_PACKAGED_COMPATIBILITY_VERSION_ID").into();
+        let prices =
+            br#"{"schema_version":1,"version_id":"pricing-9","currency":"USD","text_prices":[]}"#;
+        manifest.components.pricing_catalog =
+            serde_json::from_value(component("https://cdn.example/pricing.json", prices)).unwrap();
+        atomic_write(
+            &component_path(&paths, &manifest.components.tool_metadata),
+            tools,
+        )
+        .unwrap();
+        let price_path = component_path(&paths, &manifest.components.pricing_catalog);
+        let cached = |doc| release_from_cache(&paths, doc, Vec::new()).unwrap().pricing;
+        assert!(cached(manifest.clone()).is_none());
+        atomic_write(&price_path, prices).unwrap();
+        assert!(cached(manifest.clone()).is_some());
+        let mut wrong_version = manifest.clone();
+        wrong_version.pricing_version_id = "wrong".into();
+        assert!(cached(wrong_version).is_none());
+        atomic_write(&price_path, b"truncated").unwrap();
+        assert!(cached(manifest).is_none());
     }
 
     #[test]

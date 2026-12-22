@@ -510,11 +510,11 @@ impl Session {
         } else {
             "exec \"$CONST_AGY_GATE_EXE\" --internal-agy-tool-gate"
         };
+        let gate = json!([{"matcher":"*","hooks":[{"type":"command","command":gate_command,"timeout":10}]}]);
+        let hooks = json!({"PreToolUse":gate});
         std::fs::write(
             agent_dir.join("hooks.json"),
-            serde_json::to_vec(&json!({"const-api":{
-                "PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":gate_command,"timeout":10}]}]
-            }}))?,
+            serde_json::to_vec(&json!({"const-api":hooks}))?,
         )?;
         command
             .args(["acp", "--include-default-customizations=false"])

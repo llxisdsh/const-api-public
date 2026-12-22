@@ -38,7 +38,9 @@ import { useTranslation } from "react-i18next";
 import { AppErrorBoundary, RendererFailure } from "./AppErrorBoundary";
 import { DialogBackdrop } from "./DialogBackdrop";
 import { AccessPageHeader } from "./components/AccessPageHeader";
+import { BuiltinSkillSetting } from "./components/BuiltinSkillSetting";
 import { ToolModelInjectionSettings } from "./components/ToolModelInjectionSettings";
+import { InputPriceLimitSetting } from "./components/InputPriceLimitSetting";
 import {
   LegalNotice,
   LegalNoticeLoading,
@@ -59,6 +61,12 @@ import { SupplierModelPoolSummary } from "./components/SupplierModelPoolSummary"
 import { resolveSupplierModelPoolDetails } from "./supplierModelPool";
 import { SupplierRouteNotice } from "./components/SupplierRouteNotice";
 import { ChannelPriorityTable } from "./components/ChannelPriorityTable";
+import {
+  PLATFORM_MARKET_PRIORITY_ID,
+  buildModelMarketPriorityItems,
+  finalizePrioritySavePatch,
+} from "./channelOrdering";
+import constLogoUrl from "./assets/logo.png";
 import { OpenDesignImport } from "./components/OpenDesignImport";
 import { AntigravityCliSetup } from "./components/AntigravityCliSetup";
 import { DeviceCodeAuthorization } from "./components/DeviceCodeAuthorization";
@@ -145,10 +153,7 @@ import {
   updateSourceNote,
   updateStatusLabel
 } from "./appHelpers";
-import type {
-  DebugProtocol,
-  DevRequestRoute
-} from "./appTypes";
+import type { BuiltinSkill, DebugProtocol } from "./appTypes";
 import {
   CallLogModal,
   formatByteCount,
@@ -160,7 +165,6 @@ import {
   BlockingConfirmDialog,
   CapabilityProfileList,
   ClaudeModelSettingsPanel,
-  CodexModelSourcePanel,
   HiddenToolMenu,
   ModelInput,
   QuickCard,
@@ -237,7 +241,6 @@ import {
 import { toolCatalogEntry } from "./toolCatalog";
 import {
   DEFAULT_TOOL_PROTOCOLS,
-  codexModelSourceFromStatus,
   toolConfigDetailState,
   toolConfigurationActionKey,
   toolHasManagedConfig,
@@ -276,8 +279,8 @@ const MarketPricesModal = React.lazy(() => import("./MarketPricesModal")
   .then((module) => ({ default: module.MarketPricesModal })));
 const ModelCompatibilityEditor = React.lazy(() => import("./components/ModelCompatibilityEditor")
   .then((module) => ({ default: module.ModelCompatibilityEditor })));
-const MediaSkillToolsDialog = React.lazy(() => import("./components/MediaSkillToolsDialog")
-  .then((module) => ({ default: module.MediaSkillToolsDialog })));
+const SkillToolsDialog = React.lazy(() => import("./components/SkillToolsDialog")
+  .then((module) => ({ default: module.SkillToolsDialog })));
 const OperationCapabilityMatrix = React.lazy(() => import("./components/OperationCapabilityMatrix")
   .then((module) => ({ default: module.OperationCapabilityMatrix })));
 const SupplierModelPoolDialog = React.lazy(() => import("./components/SupplierModelPoolDialog")
@@ -386,13 +389,17 @@ function ProductApp({
   const [localModeChosen, setLocalModeChosen] = useState(() => hasChosenLocalMode());
   const [onboardingGuideCollapsed, setOnboardingGuideCollapsed] = useState(false);
   const [toolModelInjectionEditorOpen, setToolModelInjectionEditorOpen] = useState(false);
-  const [mediaSkillToolsOpen, setMediaSkillToolsOpen] = useState(false);
+  const [skillEditor, setSkillEditor] = useState<BuiltinSkill | null>(null);
   const mediaSkillSettingRef = useRef<HTMLInputElement>(null);
+  const [focusMediaSkill, setFocusMediaSkill] = useState(false);
   const {
     tab,
     setTab,
     config,
     setConfig,
+    configLoadState,
+    retryConfigLoad,
+    localEntryStatusReady,
     status,
     supplierStatus,
     account,
@@ -402,19 +409,17 @@ function ProductApp({
     refreshVsCodeExtensionConfigStatuses,
     saveToolModelInjectionSettings,
     saveRoutingPreference,
-    saveMediaSkillTools,
-    toolProtocolDraftTouchedRef,
+    saveMaxInputPriceLimit,
+    saveSkillTools,
     toolProtocolSelections,
-    codexModelSource,
-    changeCodexModelSource,
-    setToolProtocolSelections,
+    changeToolProtocolSelection,
     claudeModelSettings,
     claudeModelDraft,
-    setClaudeModelDraft,
+    changeClaudeModelSettings,
     savedDesktopMapping,
     desktopMappingChanged,
     desktopMappingDraft,
-    setDesktopMappingDraft,
+    changeDesktopMapping,
     toolLaunching,
     toolOperationLabels,
     toolOperationProgress,
@@ -522,6 +527,8 @@ function ProductApp({
     savedChannels,
     displayChannels,
     priorityChannels,
+    pendingPriorities,
+    pendingPlatformPriority,
     priorityReorderDisabled,
     selectedChannel,
     selectedApiFormat,
@@ -924,6 +931,7 @@ function ProductApp({
   }, [marketPriceCache, marketPriceScope]);
   const [supplierModelPoolOpen, setSupplierModelPoolOpen] = useState(false);
   const [lanSharingOpen, setLanSharingOpen] = useState(false);
+  const [platformMarketDetailOpen, setPlatformMarketDetailOpen] = useState(false);
   const experimentalToolsUnlockedRef = useRef(clientModePolicy.experimental.toolsUnlocked);
   const selectedChannelTransport = channelIsPlatformPooled(selectedChannel)
     ? supplierChannelTransportForChannel(supplierStatus, selectedChannel.id)
@@ -944,11 +952,32 @@ function ProductApp({
     if (!supplierDetailOpen) setSupplierModelPoolOpen(false);
   }, [supplierDetailOpen]);
   useEffect(() => {
-    if (tab !== "supplier") setLanSharingOpen(false);
+    if (tab !== "supplier") {
+      setLanSharingOpen(false);
+      setPlatformMarketDetailOpen(false);
+    }
   }, [tab]);
+  useEffect(() => {
+    if (!signedIn || supplierDetailOpen) setPlatformMarketDetailOpen(false);
+  }, [signedIn, supplierDetailOpen]);
   useEffect(() => {
     if (tab !== "access") setShowAccessAdvanced(false);
   }, [tab, setShowAccessAdvanced]);
+  useEffect(() => {
+    if (!focusMediaSkill) return;
+    if (!showAccessAdvanced) {
+      setFocusMediaSkill(false);
+      return;
+    }
+    if (configLoadState !== "ready") return;
+    const frame = window.requestAnimationFrame(() => {
+      const input = mediaSkillSettingRef.current;
+      input?.focus({ preventScroll: true });
+      input?.scrollIntoView({ block: "center" });
+      setFocusMediaSkill(false);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [focusMediaSkill, showAccessAdvanced, configLoadState]);
   useEffect(() => {
     if (!clientModePolicy.presentation.showDebugConsole && debugConsoleOpen) {
       setDebugConsoleOpen(false);
@@ -980,6 +1009,7 @@ function ProductApp({
     || supplierAddOpen
     || subscriptionWizardOpen
     || supplierDetailOpen
+    || platformMarketDetailOpen
     || modelAliasPreviewOpen
     || toolModelInjectionEditorOpen
     || debugConsoleOpen
@@ -1005,6 +1035,8 @@ function ProductApp({
       setLogOpen(false);
     } else if (debugConsoleOpen) {
       setDebugConsoleOpen(false);
+    } else if (platformMarketDetailOpen) {
+      setPlatformMarketDetailOpen(false);
     } else if (supplierDetailOpen) {
       void closeSupplierDetail();
     } else if (subscriptionWizardOpen && !subscriptionWizardBusy) {
@@ -1047,8 +1079,6 @@ function ProductApp({
       ? updateCheckedAt ? t("about.latest") : t("about.notChecked")
       : updateStatusLabel(updateState);
   const aboutUpdateDetail = aboutUpdateHint(updateState, appMeta.updateLastCheckedAt);
-  const devRequestRoute = clientModePolicy.runtime.developmentProfile ? config.development_request_route : undefined;
-  const devRouteOverride = devRequestRoute !== undefined && devRequestRoute !== "auto";
   const showInstallUpdateAction = clientModePolicy.capabilities.releaseUpdates
     && (updateState.status === "ready" || updateState.status === "ready_waiting_idle" || updateState.status === "installing");
   const activeLanguage = currentAppLanguage();
@@ -1127,11 +1157,9 @@ function ProductApp({
                   );
                   const protocolChanged = protocolState.changed;
                   const modelSettingsChanged = card.tool === "claude"
-                    ? !claudeModelSettingsEqual(claudeModelSettings, claudeModelDraft)
+                    ? hasConfiguration && !claudeModelSettingsEqual(claudeModelSettings, claudeModelDraft)
                     : card.tool === "claude-desktop" && desktopMappingChanged;
-                  const codexModelsChanged = card.tool === "codex"
-                    && codexModelSource !== codexModelSourceFromStatus(configStatus);
-                  const configurationChanged = protocolChanged || modelSettingsChanged || codexModelsChanged;
+                  const configurationChanged = protocolChanged || modelSettingsChanged;
                   const configDetail = toolConfigDetailState(
                     configStatus,
                     toolConfigChecking,
@@ -1209,10 +1237,7 @@ function ProductApp({
                                     state={protocolState}
                                     configuredProtocol={configuredProtocol}
                                     disabled={disabled}
-                                    onSelect={(protocol) => {
-                                      toolProtocolDraftTouchedRef.current[card.tool] = true;
-                                      setToolProtocolSelections((current) => ({ ...current, [card.tool]: protocol }));
-                                    }}
+                                    onSelect={(protocol) => changeToolProtocolSelection(card.tool, protocol)}
                                   />
                                 </div>
                               </div>
@@ -1238,17 +1263,8 @@ function ProductApp({
                                     models={claudeModelOptions}
                                     modelStatus={claudeModelListStatus(modelCompatibilityPolicy, signedIn || account.status.state === "refreshing", account.statusReady)}
                                     changed={modelSettingsChanged}
-                                    disabled={disabled || (card.tool === "claude-desktop" && !configStatus)}
-                                    onChange={card.tool === "claude" ? setClaudeModelDraft : setDesktopMappingDraft}
-                                  />
-                                </div>
-                              )}
-                              {card.tool === "codex" && (
-                                <div className="tool-dock-combined-section">
-                                  <CodexModelSourcePanel
-                                    value={codexModelSource}
-                                    disabled={disabled}
-                                    onChange={changeCodexModelSource}
+                                    disabled={disabled || ((card.tool === "claude" || card.tool === "claude-desktop") && !configStatus)}
+                                    onChange={card.tool === "claude" ? changeClaudeModelSettings : changeDesktopMapping}
                                   />
                                 </div>
                               )}
@@ -1304,6 +1320,16 @@ function ProductApp({
                     <h2 id="access-settings-title">{t("access.settingsTitle")}</h2>
                     <ModalCloseButton onClick={() => setShowAccessAdvanced(false)} />
                   </div>
+                  {configLoadState !== "ready" ? (
+                    <div className="drawer-section" role="status">
+                      {configLoadState === "loading" ? t("common.loading") : (
+                        <div className="control-strip">
+                          {t("diagnostics.configLoadFailed")}
+                          <button type="button" className="quiet" onClick={() => void retryConfigLoad()}>{t("common.retry")}</button>
+                        </div>
+                      )}
+                    </div>
+                  ) : <>
                   <div className="drawer-section advanced-local-section">
                     <div className="control-strip">
                       <div className="advanced-section-copy">
@@ -1311,7 +1337,7 @@ function ProductApp({
                           <h2>{t("access.localConnection")}</h2>
                           <span className={`access-api-status ${status.running ? "running" : "stopped"}`}>
                             <span className="local-entry-state-dot" aria-hidden="true" />
-                            {t(status.running ? "access.running" : "access.notRunning")}
+                            {localEntryStatusReady ? t(status.running ? "access.running" : "access.notRunning") : t("common.loading")}
                           </span>
                         </div>
                         <p>{t("access.localConnectionHint")}</p>
@@ -1323,7 +1349,7 @@ function ProductApp({
                             <Terminal size={16} />{t("access.debugConsole")}
                           </button>
                         )}
-                        {status.running ? (
+                        {localEntryStatusReady && (status.running ? (
                           <>
                             {hasChanges && (
                               <>
@@ -1343,7 +1369,7 @@ function ProductApp({
                             )}
                             <button className="start" onClick={start} disabled={configActionBusy}><Play size={16} />{t("access.startConnection")}</button>
                           </>
-                        )}
+                        ))}
                       </div>
                     </div>
                     <div className="grid advanced-local-fields">
@@ -1351,13 +1377,13 @@ function ProductApp({
                         {t("access.listenAddress")}
                         <input value={config.listen} onChange={(e) => setConfig({ ...config, listen: e.target.value })} />
                       </label>
-                      <label>
-                        {t("access.apiKey")}
-                        <div className="copy-input">
-                          <input value={config.api_key} onChange={(e) => setConfig({ ...config, api_key: e.target.value })} />
+                      <div className="local-access-key-field">
+                        <label htmlFor="local-access-key">{t("access.apiKey")}</label>
+                        <div className="supplier-market-control-row">
+                          <input id="local-access-key" value={config.api_key} onChange={(e) => setConfig({ ...config, api_key: e.target.value })} />
                           <button
                             type="button"
-                            className="icon-button local-access-reset-button"
+                            className="quiet access-field-action"
                             onClick={() => setConfig((current) => ({
                               ...current,
                               listen: emptyConfig.listen,
@@ -1369,57 +1395,30 @@ function ProductApp({
                               && config.api_key === emptyConfig.api_key
                               && config.allow_lan_access === emptyConfig.allow_lan_access
                             }
-                            aria-label={t("access.restoreDefaults")}
                             title={t("access.restoreDefaults")}
                           >
-                            <Undo2 size={15} strokeWidth={1.8} />
+                            {t("common.reset")}
                           </button>
                         </div>
-                      </label>
+                      </div>
                     </div>
                   </div>
                   <div className="drawer-section advanced-routing-section">
                     <h2>{t("access.accessAndRouting")}</h2>
                     <div className="advanced-routing-options">
+                      {false && (<InputPriceLimitSetting
+                        valueUSD={config.max_input_price_usd_per_1m}
+                        cnyPerUSD={cnyPerUSD}
+                        disabled={configActionBusy || Boolean(routingPreferenceSaving.max_input_price_usd_per_1m)}
+                        onSave={saveMaxInputPriceLimit}
+                      />)}
                       <div className="model-equivalence-toggle advanced-strategy-toggle">
                         <div className="model-equivalence-check">
                           <input
                             type="checkbox"
-                            checked={Boolean(config.prefer_local_supply)}
-                            onChange={(event) => void saveRoutingPreference("prefer_local_supply", event.target.checked)}
-                            disabled={configActionBusy || routingPreferenceSaving.prefer_local_supply || devRouteOverride}
-                            aria-label={t("access.preferLocal")}
-                          />
-                          <span>
-                            <strong>{t("access.preferLocal")}</strong>
-                            <small>{t("access.preferLocalHint")}</small>
-                            {devRequestRoute && (clientModePolicy.presentation.showDevelopmentTools || devRouteOverride) && (
-                              <span className="dev-request-route">
-                                <label htmlFor="dev-request-route">{t("access.devRequestRoute")}</label>
-                                <select
-                                  id="dev-request-route"
-                                  aria-describedby="dev-request-route-hint"
-                                  value={devRequestRoute}
-                                  onChange={(event) => void saveRoutingPreference("development_request_route", event.target.value as DevRequestRoute)}
-                                  disabled={configActionBusy || routingPreferenceSaving.development_request_route}
-                                >
-                                  <option value="auto">{t("access.devRouteAuto")}</option>
-                                  <option value="platform_only">{t("access.devRoutePlatform")}</option>
-                                  <option value="local_only">{t("access.devRouteLocal")}</option>
-                                </select>
-                                <small id="dev-request-route-hint">{t("access.devRouteHint")}</small>
-                              </span>
-                            )}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="model-equivalence-toggle advanced-strategy-toggle">
-                        <div className="model-equivalence-check">
-                          <input
-                            type="checkbox"
-                            checked={config.allow_model_equivalence}
-                            onChange={(event) => void saveRoutingPreference("allow_model_equivalence", event.target.checked)}
-                            disabled={configActionBusy || routingPreferenceSaving.allow_model_equivalence}
+                            checked={config.allow_model_substitution}
+                            onChange={(event) => void saveRoutingPreference("allow_model_substitution", event.target.checked)}
+                            disabled={configActionBusy || routingPreferenceSaving.allow_model_substitution}
                             aria-label={t("access.compatibleFallback")}
                           />
                           <span>
@@ -1459,36 +1458,33 @@ function ProductApp({
                           </span>
                         </div>
                       </div>
-                      <div className="model-equivalence-toggle advanced-strategy-toggle">
-                        <div className="model-equivalence-check">
-                          <input
-                            type="checkbox"
-                            ref={mediaSkillSettingRef}
-                            checked={config.configure_image_skill}
-                            onChange={(event) => void saveRoutingPreference("configure_image_skill", event.target.checked)}
-                            disabled={configActionBusy || routingPreferenceSaving.configure_image_skill}
-                            aria-label={t("access.toolImageSkill")}
-                            aria-describedby="tool-image-skill-hint"
-                          />
-                          <span>
-                            <span className="model-equivalence-heading">
-                              <strong>{t("access.toolImageSkill")}</strong>
-                              <button type="button" className="inline-text-link model-alias-preview-button"
-                                onClick={() => setMediaSkillToolsOpen(true)}>{t("access.mediaSkillTools")}</button>
-                            </span>
-                            <small id="tool-image-skill-hint">{t("access.toolImageSkillHint")}</small>
-                          </span>
-                        </div>
-                      </div>
                     </div>
                   </div>
+                  <div className="drawer-section">
+                    <h2>{t("access.builtinSkills")}</h2>
+                    <p className="section-hint">{t("access.builtinSkillsHint")}</p>
+                    <div className="advanced-routing-options">
+                      {(["search", "media", "session"] as const).map((skill) => {
+                        const media = skill === "media";
+                        const setting = `configure_${media ? "image" : skill}_skill` as const;
+                        return <BuiltinSkillSetting key={skill} skill={skill}
+                          inputRef={media ? mediaSkillSettingRef : undefined}
+                          checked={config[setting]} disabled={configActionBusy || routingPreferenceSaving[setting]}
+                          onChange={(checked) => saveRoutingPreference(setting, checked)}
+                          onOpenTools={() => setSkillEditor(skill)}
+                          copiedField={copiedField} onCopy={copyValue} />;
+                      })}
+                    </div>
+                  </div>
+                  </>}
                 </div>
                 </DialogBackdrop>
               )}
 
-              {showAccessAdvanced && mediaSkillToolsOpen && (
-                <React.Suspense fallback={null}><MediaSkillToolsDialog selected={config.media_skill_tools}
-                  onSave={saveMediaSkillTools} onClose={() => setMediaSkillToolsOpen(false)} /></React.Suspense>
+              {showAccessAdvanced && skillEditor && (
+                <React.Suspense fallback={null}><SkillToolsDialog skill={skillEditor}
+                  selected={config[`${skillEditor}_skill_tools`]}
+                  onSave={(tools) => saveSkillTools(skillEditor, tools)} onClose={() => setSkillEditor(null)} /></React.Suspense>
               )}
               {accessGuideOpen && (
                 <React.Suspense fallback={null}><ConnectionGuideModal
@@ -1507,7 +1503,7 @@ function ProductApp({
                   onOpenMediaSkillSettings={() => {
                     setAccessGuideOpen(false);
                     setShowAccessAdvanced(true);
-                    window.requestAnimationFrame(() => mediaSkillSettingRef.current?.focus());
+                    setFocusMediaSkill(true);
                   }}
                   onCopyImageCommand={async () => {
                     try {
@@ -1524,7 +1520,7 @@ function ProductApp({
 
               {modelAliasPreviewOpen && (
                 <React.Suspense fallback={null}><ModelCompatibilityEditor
-                  enabled={config.allow_model_equivalence}
+                  enabled={config.allow_model_substitution}
                   policy={modelCompatibilityPolicy}
                   draft={modelCompatibilityDraft}
                   setDraft={setModelCompatibilityDraft}
@@ -1782,89 +1778,255 @@ function ProductApp({
                   </div>
                 </div>
                 {supplierStartupIssue && <DiagnosticNotice issue={supplierStartupIssue} />}
-                <ChannelPriorityTable
-                  channels={displayChannels}
-                  allChannels={priorityChannels}
-                  disabled={priorityReorderDisabled}
-                  selectedId={supplierDetailOpen ? selectedChannelRowId : ""}
-                  name={channelDisplayName}
-                  onOpen={(id) => void openSupplierChannel(id)}
-                  onSave={saveLocalChannelPriorities}
-                  empty={t("supplier.noChannels")}
-                  header={<>
-                    <span className="priority">{t("supplier.localPriority")}</span>
-                    <span>{t("supplier.channel")}</span>
-                    <span>{t("supplier.status")}</span>
-                    <span>{t("supplier.model")}</span>
-                    <span className="latency">{t("supplier.latency")}</span>
-                    <span className="active-requests">{t("supplier.activeRequests")}</span>
-                    <span />
-                  </>}
-                >
-                  {(channel, priorityHandle) => {
-                    const health = supplierStatus.channels?.find((item) => item.channel_id === channel.id);
-                    const routeStatus = channelIsPlatformPooled(channel) ? supplierRouteStatusForChannel(supplierStatus, channel.id) : undefined;
-                    const routeDetail = supplierRouteStatusDetail(routeStatus);
-                    const stateTone = channelStateTone(channel, health, supplierStatus, supplierStartingChannelId, pendingSupplierChannelIds);
-                    const statusLabel = channelStatusLabel(channel, health, supplierStatus, supplierStartingChannelId, pendingSupplierChannelIds);
-                    const channelIssue = supplierChannelDiagnostic(channel, supplierStatus, pendingSupplierChannelIds);
-                    const statusTooltip = [statusLabel, channelIssue?.message, routeDetail]
-                      .filter(Boolean).join(t("supplierRoute.detailSeparator"));
-                    const routeAcceptedModelCount = routeStatus?.accepted_models?.length ?? 0;
-                    const totalModelCount = supplierChannelModelCount(channel, health, routeStatus);
-                    const onlineModelCount = routeStatus?.accepted_models
-                      ? routeAcceptedModelCount
-                      : statusLabel === t("labels.channel.platformOnline")
-                        ? totalModelCount
-                        : 0;
-                    const modelCountLabel = totalModelCount > 0 ? `${onlineModelCount}/${totalModelCount}` : "-";
-                    const metrics = supplierChannelMetrics(supplierStatus, channel.id);
-                    const driver = sourceDriverById(channel.source_driver);
-                    const displayName = sourceDriverDisplayName(driver, channel.name, channel.id);
-                    return (
-                      <>
-                        {priorityHandle}
-                        <div className="channel-identity">
-                          <BrandBadge {...sourceDriverCardPresentation(driver)} />
-                          <div className="channel-main">
-                            <strong>{displayName}</strong>
-                            <small>{channelKindLabel(channel.kind)} · {modelDisplayName(channel.upstream_model || channel.public_model) || t("supplier.notSelected")}</small>
+                {(() => {
+                  const platformMarketEnabled = config.platform_supply_enabled !== false;
+                  const platformMarketEndpointState = account.status.endpoint_state;
+                  const platformMarketStatusLabel = !platformMarketEnabled
+                    ? t("supplier.platformMarket.statusDisabled")
+                    : platformMarketEndpointState === "offline"
+                      ? t("supplier.platformMarket.statusOffline")
+                      : platformMarketEndpointState === "checking"
+                        ? t("supplier.platformMarket.statusChecking")
+                        : t("supplier.platformMarket.statusEnabled");
+                  const platformMarketStatusTone = routingPreferenceSaving.platform_supply_enabled
+                    ? "pending"
+                    : !platformMarketEnabled
+                      ? "muted"
+                      : platformMarketEndpointState === "offline"
+                        ? "muted"
+                        : platformMarketEndpointState === "checking"
+                          ? "pending"
+                          : "good";
+                  const priorityTableModel = buildModelMarketPriorityItems({
+                    allLocal: priorityChannels,
+                    visibleLocal: displayChannels,
+                    includePlatformMarket: signedIn,
+                    platformEnabled: platformMarketEnabled,
+                    persistedPlatformPriority: config.platform_priority,
+                    preferLocalSupply: Boolean(config.prefer_local_supply),
+                    pendingPlatformPriority,
+                  });
+                  return <>
+                    <ChannelPriorityTable
+                      channels={priorityTableModel.displayItems}
+                      allChannels={priorityTableModel.allItems}
+                      disabled={priorityReorderDisabled}
+                      selectedId={platformMarketDetailOpen ? PLATFORM_MARKET_PRIORITY_ID : (supplierDetailOpen ? selectedChannelRowId : "")}
+                      name={(row) => (row.isPlatformMarket ? t("supplier.platformMarket.title") : channelDisplayName(row))}
+                      onOpen={(id) => {
+                        if (id === PLATFORM_MARKET_PRIORITY_ID) {
+                          setPlatformMarketDetailOpen(true);
+                          return;
+                        }
+                        setPlatformMarketDetailOpen(false);
+                        void openSupplierChannel(id);
+                      }}
+                      onSave={(dropPatch) => {
+                        const normalizedPatch = finalizePrioritySavePatch(
+                          priorityTableModel.allItems,
+                          channels,
+                          config.platform_priority,
+                          dropPatch,
+                          signedIn,
+                          pendingPriorities,
+                        );
+                        if (Object.keys(normalizedPatch).length > 0) {
+                          void saveLocalChannelPriorities(normalizedPatch);
+                        }
+                      }}
+                      empty={t("supplier.noChannels")}
+                      header={<>
+                        <span className="priority">{t("supplier.localPriority")}</span>
+                        <span>{t("supplier.channel")}</span>
+                        <span>{t("supplier.status")}</span>
+                        <span>{t("supplier.model")}</span>
+                        <span className="latency">{t("supplier.latency")}</span>
+                        <span className="active-requests">{t("supplier.activeRequests")}</span>
+                        <span />
+                      </>}
+                    >
+                      {(row, priorityHandle) => {
+                        if (row.isPlatformMarket) {
+                          const marketTitle = t("supplier.platformMarket.title");
+                          return (
+                            <>
+                              {priorityHandle}
+                              <div className="channel-identity">
+                                <div className="brand-badge brand-badge-const-market" aria-hidden="true">
+                                  <img src={constLogoUrl} alt="" />
+                                </div>
+                                <div className="channel-main">
+                                  <strong>{marketTitle}</strong>
+                                  <small>{t("supplier.platformMarket.subtitle")}</small>
+                                </div>
+                              </div>
+                              <div className="channel-stat online">
+                                <small>{t("supplier.status")}</small>
+                                <span className={`channel-value-chip ${platformMarketStatusTone}`}>
+                                  <i className="channel-state" aria-hidden="true" />{platformMarketStatusLabel}
+                                </span>
+                              </div>
+                              <div className="channel-stat models">
+                                <small>{t("supplier.model")}</small>
+                                <span>-</span>
+                              </div>
+                              <div className="channel-stat latency">
+                                <small>{t("supplier.latency")}</small>
+                                <span>-</span>
+                              </div>
+                              <div className="channel-stat active-requests">
+                                <small>{t("supplier.activeRequests")}</small>
+                                <span>-</span>
+                              </div>
+                              <button
+                                type="button"
+                                className="supplier-channel-expand"
+                                aria-label={`${t("common.open")} ${marketTitle}`}
+                                title={`${t("common.open")} ${marketTitle}`}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  setPlatformMarketDetailOpen(true);
+                                }}
+                              >
+                                <ChevronRight size={18} />
+                              </button>
+                            </>
+                          );
+                        }
+                        const channel = row;
+                        const health = supplierStatus.channels?.find((item) => item.channel_id === channel.id);
+                        const routeStatus = channelIsPlatformPooled(channel) ? supplierRouteStatusForChannel(supplierStatus, channel.id) : undefined;
+                        const routeDetail = supplierRouteStatusDetail(routeStatus);
+                        const stateTone = channelStateTone(channel, health, supplierStatus, supplierStartingChannelId, pendingSupplierChannelIds);
+                        const statusLabel = channelStatusLabel(channel, health, supplierStatus, supplierStartingChannelId, pendingSupplierChannelIds);
+                        const channelIssue = supplierChannelDiagnostic(channel, supplierStatus, pendingSupplierChannelIds);
+                        const statusTooltip = [statusLabel, channelIssue?.message, routeDetail]
+                          .filter(Boolean).join(t("supplierRoute.detailSeparator"));
+                        const routeAcceptedModelCount = routeStatus?.accepted_models?.length ?? 0;
+                        const totalModelCount = supplierChannelModelCount(channel, health, routeStatus);
+                        const onlineModelCount = routeStatus?.accepted_models
+                          ? routeAcceptedModelCount
+                          : statusLabel === t("labels.channel.platformOnline")
+                            ? totalModelCount
+                            : 0;
+                        const modelCountLabel = totalModelCount > 0 ? `${onlineModelCount}/${totalModelCount}` : "-";
+                        const metrics = supplierChannelMetrics(supplierStatus, channel.id);
+                        const driver = sourceDriverById(channel.source_driver);
+                        const displayName = sourceDriverDisplayName(driver, channel.name, channel.id);
+                        return (
+                          <>
+                            {priorityHandle}
+                            <div className="channel-identity">
+                              <BrandBadge {...sourceDriverCardPresentation(driver)} />
+                              <div className="channel-main">
+                                <strong>{displayName}</strong>
+                                <small>{channelKindLabel(channel.kind)} · {modelDisplayName(channel.upstream_model || channel.public_model) || t("supplier.notSelected")}</small>
+                              </div>
+                            </div>
+                            <div className="channel-stat online">
+                              <small>{t("supplier.status")}</small>
+                              <span className={`channel-value-chip ${stateTone}`} title={statusTooltip}>
+                                <i className="channel-state" aria-hidden="true" />{statusLabel}
+                              </span>
+                            </div>
+                            <div className="channel-stat models">
+                              <small>{t("supplier.model")}</small>
+                              <span title={totalModelCount > 0 ? t("supplier.poolModelCount", { online: onlineModelCount, total: totalModelCount }) : undefined}>{modelCountLabel}</span>
+                            </div>
+                            <div className="channel-stat latency">
+                              <small>{t("supplier.latency")}</small>
+                              <span title={supplierLatencyTitle(metrics)}>{supplierLatencyLabel(metrics)}</span>
+                            </div>
+                            <div className="channel-stat active-requests">
+                              <small>{t("supplier.activeRequests")}</small>
+                              <span>{supplierActiveRequestsLabel(metrics)}</span>
+                            </div>
+                            <button
+                              type="button"
+                              className="supplier-channel-expand"
+                              aria-label={`${t("common.open")} ${displayName}`}
+                              title={`${t("common.open")} ${displayName}`}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                setPlatformMarketDetailOpen(false);
+                                void openSupplierChannel(channel.id);
+                              }}
+                            >
+                              <ChevronRight size={18} />
+                            </button>
+                          </>
+                        );
+                      }}
+                    </ChannelPriorityTable>
+                    {signedIn && displayChannels.length === 0 && (
+                      <p className="supplier-market-empty-local-hint">{t("supplier.noChannels")}</p>
+                    )}
+                    {platformMarketDetailOpen && signedIn && (
+                      <DialogBackdrop aria-labelledby="platform-market-detail-title" variant="drawer">
+                        <div className="detail-drawer">
+                          <div className="drawer-header">
+                            <div>
+                              <h2 id="platform-market-detail-title">{t("supplier.platformMarket.title")}</h2>
+                              <p>
+                                {t("supplier.platformMarket.subtitle")} · {platformMarketStatusLabel}
+                              </p>
+                            </div>
+                            <ModalCloseButton onClick={() => setPlatformMarketDetailOpen(false)} />
+                          </div>
+
+                          <div className="drawer-summary drawer-summary-two-col">
+                            <div>
+                              <span>{t("supplier.status")}</span>
+                              <strong>{platformMarketStatusLabel}</strong>
+                            </div>
+                            <div>
+                              <span>{t("supplier.platformMarket.priorityLabel")}</span>
+                              <strong>{priorityTableModel.platformPriority ?? "-"}</strong>
+                            </div>
+                          </div>
+
+                          <div className="drawer-section">
+                            <div className="section-title-row compact">
+                              <div>
+                                <h2>{t("supplier.platformMarket.sectionTitle")}</h2>
+                                <p className="section-hint">{t("supplier.platformMarket.sectionHint")}</p>
+                              </div>
+                              <div className="actions channel-actions">
+                                <button
+                                  type="button"
+                                  className="quiet"
+                                  onClick={() => {
+                                    setPlatformMarketDetailOpen(false);
+                                    setMarketPricesContext({ initialView: "catalog" });
+                                  }}
+                                >
+                                  {t("supplier.platformMarket.viewModelsAction")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className={platformMarketEnabled ? "stop" : "start"}
+                                  disabled={configActionBusy || Boolean(routingPreferenceSaving.platform_supply_enabled)}
+                                  onClick={() => void saveRoutingPreference("platform_supply_enabled", !platformMarketEnabled)}
+                                >
+                                  {routingPreferenceSaving.platform_supply_enabled
+                                    ? <LoaderCircle className="spin-icon" size={16} />
+                                    : platformMarketEnabled ? <Square size={16} /> : <Play size={16} />}
+                                  {platformMarketEnabled
+                                    ? t("supplier.platformMarket.disableAction")
+                                    : t("supplier.platformMarket.enableAction")}
+                                </button>
+                              </div>
+                            </div>
+                            <div className="platform-market-detail-notes">
+                              <p>{t("supplier.platformMarket.disableNote")}</p>
+                              <p>{t("supplier.platformMarket.priorityNote")}</p>
+                            </div>
                           </div>
                         </div>
-                        <div className="channel-stat online">
-                          <small>{t("supplier.status")}</small>
-                          <span className={`channel-value-chip ${stateTone}`} title={statusTooltip}>
-                            <i className="channel-state" aria-hidden="true" />{statusLabel}
-                          </span>
-                        </div>
-                        <div className="channel-stat models">
-                          <small>{t("supplier.model")}</small>
-                          <span title={totalModelCount > 0 ? t("supplier.poolModelCount", { online: onlineModelCount, total: totalModelCount }) : undefined}>{modelCountLabel}</span>
-                        </div>
-                        <div className="channel-stat latency">
-                          <small>{t("supplier.latency")}</small>
-                          <span title={supplierLatencyTitle(metrics)}>{supplierLatencyLabel(metrics)}</span>
-                        </div>
-                        <div className="channel-stat active-requests">
-                          <small>{t("supplier.activeRequests")}</small>
-                          <span>{supplierActiveRequestsLabel(metrics)}</span>
-                        </div>
-                        <button
-                          type="button"
-                          className="supplier-channel-expand"
-                          aria-label={`${t("common.open")} ${displayName}`}
-                          title={`${t("common.open")} ${displayName}`}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            void openSupplierChannel(channel.id);
-                          }}
-                        >
-                          <ChevronRight size={18} />
-                        </button>
-                      </>
-                    );
-                  }}
-                </ChannelPriorityTable>
+                      </DialogBackdrop>
+                    )}
+                  </>;
+                })()}
                 <p className="supplier-market-hint">{t("supplier.channelUsageHint")}</p>
               </div>
 

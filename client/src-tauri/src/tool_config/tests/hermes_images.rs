@@ -163,7 +163,7 @@ fn hermes_images_preview_check_and_restore_through_the_managed_profile() {
         .unwrap();
         let outcome = crate::execute_previewed_tool_config_operation(
             &operation,
-            true,
+            BuiltinSkills { media: true, session: false, search: false },
             Some("openai_chat"),
             "hermes-image-fixture",
             None,

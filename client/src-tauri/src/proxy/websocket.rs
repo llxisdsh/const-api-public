@@ -742,6 +742,23 @@ impl ResponsesRelayConnection {
 }
 
 impl ResponsesRelaySender {
+    async fn send_create(
+        &mut self,
+        text: tokio_tungstenite::tungstenite::Utf8Bytes,
+        shared: &ProxyShared,
+    ) -> Result<()> {
+        match self {
+            Self::Platform(sender) => {
+                let limit = shared.config_snapshot().max_input_price_usd_per_1m;
+                sender.send_response_create(text.to_string(), limit).await
+            }
+            Self::WebSocket(sender) => sender
+                .send(tokio_tungstenite::tungstenite::Message::Text(text))
+                .await
+                .map_err(Into::into),
+        }
+    }
+
     async fn send(&mut self, message: tokio_tungstenite::tungstenite::Message) -> Result<()> {
         match self {
             Self::WebSocket(sender) => sender.send(message).await.map_err(Into::into),
@@ -942,7 +959,7 @@ enum SubscriptionWebsocketEnd<'a> {
 
 struct NativeSubscriptionWebsocketRequest {
     config: SupplierConfig,
-    request_body: String,
+    request_body: tokio_tungstenite::tungstenite::Utf8Bytes,
     model: String,
     started_at: std::time::Instant,
     raw_sse: String,
@@ -981,7 +998,7 @@ impl NativeSubscriptionWebsocketRequest {
         let model = channel_upstream_model_for_request(&channel, Some(requested_model));
         Ok(Self {
             config: config.clone(),
-            request_body: request_body.to_string(),
+            request_body: request_body.into(),
             model,
             started_at,
             raw_sse: String::new(),
@@ -1184,13 +1201,16 @@ impl NativeSubscriptionWebsocketRequest {
         }
         attach_upstream_usage(&mut payload, upstream_usage.as_ref());
         let elapsed = self.started_at.elapsed();
-        let _ = append_subscription_audit(
-            &self.config,
-            "/v1/responses",
-            &self.request_body,
-            &payload,
-            elapsed,
-        );
+        let ingress = if shared.is_some() { "local_proxy" } else { "supplier_agent" };
+        let _ = crate::supplier::http_usage::INGRESS.sync_scope(ingress, || {
+            append_subscription_audit(
+                &self.config,
+                "/v1/responses",
+                &self.request_body,
+                &payload,
+                elapsed,
+            )
+        });
         self.safety_guard.take();
 
         let status_code = StatusCode::from_u16(observed_status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -1232,25 +1252,32 @@ fn select_responses_websocket_local_route(
     client_headers: &warp::http::HeaderMap,
     first_body: &[u8],
 ) -> ResponsesWebsocketLocalRoute {
-    let route = config.development_request_route;
-    if route.skips_local(client_headers) {
+    if request_skips_local(client_headers) {
         return ResponsesWebsocketLocalRoute::Unavailable;
     }
-    let force_local = route.requests_local(client_headers);
-    let platform_authenticated = route != DevRequestRoute::LocalOnly && shared
-        .platform_api_key
-        .lock()
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false);
-    if !force_local && platform_authenticated && !config.prefer_local_supply {
-        return ResponsesWebsocketLocalRoute::Unavailable;
-    }
+    let platform_authenticated = platform_responses_websocket_allowed(shared, config, client_headers);
+    let priority_band = if !platform_authenticated {
+        LocalPriorityBand::All
+    } else {
+        LocalPriorityBand::BeforePlatform
+    };
 
     let ready_channel_ids = shared.ready_local_channel_ids();
     let Some(http_route) = crate::surface::resolve_api_route("POST", "/v1/responses", false)
     else {
         return ResponsesWebsocketLocalRoute::HttpBridge("unsupported_local_surface");
     };
+    if priority_band == LocalPriorityBand::BeforePlatform
+        && !config_has_enabled_local_in_band(config, LocalPriorityBand::BeforePlatform)
+        && !shared
+            .local_resource_owners
+            .owns_request_resource(&http_route, "/v1/responses", first_body)
+    {
+        return ResponsesWebsocketLocalRoute::Unavailable;
+    }
+    let mut prices = InputPriceBlockTracker::for_request(
+        config, &warp::http::Method::POST, "/v1/responses", first_body,
+    );
     let owned = match select_resource_owned_local_channel(
         &shared.local_resource_owners,
         config,
@@ -1259,7 +1286,11 @@ fn select_responses_websocket_local_route(
         first_body,
         &ready_channel_ids,
     ) {
-        Ok(selection) => selection,
+        Ok(Some(selection)) if !prices.allows_local(selection.channel, &selection.route_model) => {
+            return ResponsesWebsocketLocalRoute::HttpBridge("input_price_limit_exceeded");
+        }
+        Ok(Some(selection)) => Some(selection),
+        Ok(None) => None,
         // The normal HTTP router owns the structured affinity error path. Do
         // not silently switch a stateful request to another native channel.
         Err(_) => {
@@ -1283,29 +1314,26 @@ fn select_responses_websocket_local_route(
         return ResponsesWebsocketLocalRoute::HttpBridge("local_route_state_unavailable");
     };
     let exact = owned.or_else(|| {
-        let select = |required_route| select_ready_local_channel_with_model_route_policy(
+        let mut select = |required_route| select_ready_local_channel_with_model_route_policy_in_band(
             config, &warp::http::Method::POST, "/v1/responses", first_body,
             &ready_channel_ids, &model_quota_routes, now_unix(), ModelMatchMode::ExactOnly,
-            required_route, &excluded, &excluded,
+            priority_band, required_route, &excluded, &excluded, &mut prices,
         );
         preferred_route.as_deref().and_then(|key| select(Some(key)))
             .or_else(|| select(None))
     });
 
     let Some(selection) = exact else {
-        let compatible = select_ready_local_channel_with_model_quota_and_match(
-            config,
-            &warp::http::Method::POST,
-            "/v1/responses",
-            first_body,
-            &ready_channel_ids,
-            &model_quota_routes,
-            now_unix(),
-            ModelMatchMode::CompatibleOnly,
-        )
-        .ok()
-        .flatten();
-        return if compatible.is_some() {
+        let compatible = select_ready_local_channel_with_model_route_policy_in_band(
+            config, &warp::http::Method::POST, "/v1/responses", first_body,
+            &ready_channel_ids, &model_quota_routes, now_unix(), ModelMatchMode::CompatibleOnly,
+            priority_band, None, &excluded, &excluded, &mut prices,
+        );
+        // The HTTP router merges local and market price misses, honors resource
+        // ownership and checks every exact route before a compatible model.
+        return if prices.lowest.is_some() {
+            ResponsesWebsocketLocalRoute::HttpBridge("input_price_limit_exceeded")
+        } else if compatible.is_some() {
             ResponsesWebsocketLocalRoute::Compatible
         } else {
             ResponsesWebsocketLocalRoute::Unavailable
@@ -1318,7 +1346,7 @@ fn select_responses_websocket_local_route(
         reselect_preferred_local_channel(
             shared, config, selection, &affinity_key, &warp::http::Method::POST,
             "/v1/responses", first_body, &ready_channel_ids, ModelMatchMode::ExactOnly,
-            &excluded, &excluded,
+            priority_band, &excluded, &excluded, &mut prices,
         )
     } else {
         selection
@@ -1342,8 +1370,7 @@ fn local_responses_websocket_promotion(
         return None;
     }
     let config = shared.config_snapshot();
-    let platform_authenticated = config.development_request_route != DevRequestRoute::LocalOnly && shared.platform_api_key.lock()
-        .map(|value| !value.trim().is_empty()).unwrap_or(false);
+    let platform_authenticated = platform_responses_websocket_allowed(shared, &config, client_headers);
     Some(LocalRoutePromotion {
         affinity_key: local_model_route_affinity_key("/v1/responses", client_headers, body)?,
         context: local_model_route_preference_context(&config, platform_authenticated, true),
@@ -1353,10 +1380,10 @@ fn local_responses_websocket_promotion(
 
 fn platform_responses_websocket_allowed(
     shared: &ProxyShared,
-    route: DevRequestRoute,
+    config: &ClientConfig,
     client_headers: &warp::http::HeaderMap,
 ) -> bool {
-    if route.requests_local(client_headers) {
+    if request_uses_local(client_headers) || !config.platform_supply_enabled {
         return false;
     }
     shared
@@ -1364,6 +1391,43 @@ fn platform_responses_websocket_allowed(
         .lock()
         .map(|value| !value.trim().is_empty())
         .unwrap_or(false)
+}
+
+fn responses_websocket_has_after_platform_exact_local_route(
+    shared: &ProxyShared,
+    config: &ClientConfig,
+    client_headers: &warp::http::HeaderMap,
+    first_body: &[u8],
+) -> bool {
+    if !config.allow_model_substitution
+        || request_skips_local(client_headers)
+        || !config_has_enabled_local_in_band(config, LocalPriorityBand::AfterPlatform)
+    {
+        return false;
+    }
+    let ready_channel_ids = shared.ready_local_channel_ids();
+    let Ok(model_quota_routes) = shared.local_model_quota_routes.lock() else {
+        return false;
+    };
+    let excluded = HashSet::new();
+    select_ready_local_channel_with_model_route_policy_in_band(
+        config,
+        &warp::http::Method::POST,
+        "/v1/responses",
+        first_body,
+        &ready_channel_ids,
+        &model_quota_routes,
+        now_unix(),
+        ModelMatchMode::ExactOnly,
+        LocalPriorityBand::AfterPlatform,
+        None,
+        &excluded,
+        &excluded,
+        &mut InputPriceBlockTracker::for_request(
+            config, &warp::http::Method::POST, "/v1/responses", first_body,
+        ),
+    )
+    .is_some()
 }
 
 fn select_responses_websocket_route(
@@ -1378,16 +1442,26 @@ fn select_responses_websocket_route(
             ResponsesWebsocketRoute::HttpBridge(reason)
         }
         ResponsesWebsocketLocalRoute::Compatible => {
-            if platform_responses_websocket_allowed(shared, config.development_request_route, client_headers) {
+            if platform_responses_websocket_allowed(shared, config, client_headers) {
                 ResponsesWebsocketRoute::Platform(PlatformModelRouteMode::ExactOnly)
             } else {
                 ResponsesWebsocketRoute::HttpBridge("local_compatible_route")
             }
         }
         ResponsesWebsocketLocalRoute::Unavailable
-            if platform_responses_websocket_allowed(shared, config.development_request_route, client_headers) =>
+            if platform_responses_websocket_allowed(shared, config, client_headers) =>
         {
-            ResponsesWebsocketRoute::Platform(PlatformModelRouteMode::Configured)
+            let mode = if responses_websocket_has_after_platform_exact_local_route(
+                shared,
+                config,
+                client_headers,
+                first_body,
+            ) {
+                PlatformModelRouteMode::ExactOnly
+            } else {
+                PlatformModelRouteMode::Configured
+            };
+            ResponsesWebsocketRoute::Platform(mode)
         }
         ResponsesWebsocketLocalRoute::Unavailable => {
             ResponsesWebsocketRoute::HttpBridge("platform_duplex_unavailable")
@@ -1580,6 +1654,26 @@ async fn connect_responses_websocket_native_route(
     route: &ResponsesWebsocketNativeRoute,
     client_headers: &warp::http::HeaderMap,
 ) -> Result<ResponsesUpstreamSocket> {
+    let dial = || connect_responses_websocket_native_once(client, route, client_headers);
+    let result = dial().await;
+    if let Err(error) = &result
+        && let Some(tokio_tungstenite::tungstenite::Error::Http(rejection)) =
+            error.downcast_ref::<tokio_tungstenite::tungstenite::Error>()
+        && let Some(wait) = crate::upstream_transport::capacity_retry::handshake_delay(rejection)
+    {
+        // The upgrade was refused. No response.create has been sent. Rebuild
+        // the handshake so that the WebSocket key is fresh.
+        tokio::time::sleep(wait).await;
+        return dial().await;
+    }
+    result
+}
+
+async fn connect_responses_websocket_native_once(
+    client: &Client,
+    route: &ResponsesWebsocketNativeRoute,
+    client_headers: &warp::http::HeaderMap,
+) -> Result<ResponsesUpstreamSocket> {
     let mut result = match route {
         ResponsesWebsocketNativeRoute::HttpSurface { channel, target } => {
             let request = responses_websocket_upstream_request(channel, target, client_headers)?;
@@ -1687,6 +1781,66 @@ fn responses_websocket_error_status(error: &anyhow::Error) -> Option<u16> {
 
 fn responses_websocket_terminal_status(text: &str) -> Option<u16> {
     responses_websocket_terminal_metadata(text).map(|metadata| metadata.status)
+}
+
+// Hold the exact provider frame only until the first non-metadata event.
+// Keep the rejected terminal across select! cancellation so that a client
+// interrupt, disconnect or stopped channel can preempt the retry timer.
+#[derive(Default)]
+struct ResponsesCapacityRetry {
+    request: Option<tokio_tungstenite::tungstenite::Utf8Bytes>,
+    pending: Option<(tokio::time::Instant, tokio_tungstenite::tungstenite::Message)>,
+}
+
+impl ResponsesCapacityRetry {
+    fn arm(&mut self, body: tokio_tungstenite::tungstenite::Utf8Bytes, generate: bool) {
+        self.request = generate.then_some(body);
+    }
+
+    fn interrupt(&mut self) -> bool {
+        self.request = None;
+        self.pending.is_some()
+    }
+
+    async fn next(
+        &mut self,
+        upstream: impl Future<Output = Option<Result<tokio_tungstenite::tungstenite::Message>>>,
+    ) -> (
+        Option<Result<tokio_tungstenite::tungstenite::Message>>,
+        Option<tokio_tungstenite::tungstenite::Utf8Bytes>,
+    ) {
+        use tokio_tungstenite::tungstenite::Message;
+
+        if self.pending.is_none() {
+            let incoming = upstream.await;
+            if self.request.is_none() {
+                return (incoming, None);
+            }
+            match incoming {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => return (incoming, None),
+                Some(Ok(Message::Text(ref text))) if text.len() <= crate::upstream_failure::MAX_OBSERVATION_BYTES
+                    && is_responses_metadata_frame(text) => {
+                    return (incoming, None);
+                }
+                Some(Ok(Message::Text(text))) => {
+                    if let Some(wait) = crate::upstream_transport::capacity_retry::event_delay(&text) {
+                        self.pending = Some((tokio::time::Instant::now() + wait, Message::Text(text)));
+                    } else {
+                        self.request = None;
+                        return (Some(Ok(Message::Text(text))), None);
+                    }
+                }
+                _ => {
+                    self.request = None;
+                    return (incoming, None);
+                }
+            }
+        }
+        if self.request.is_some() {
+            tokio::time::sleep_until(self.pending.as_ref().unwrap().0).await;
+        }
+        (Some(Ok(self.pending.take().unwrap().1)), self.request.take())
+    }
 }
 
 fn is_responses_metadata_frame(text: &str) -> bool {
@@ -2125,7 +2279,8 @@ pub(crate) async fn run_supplier_responses_duplex(
         // Duplex opens before its first response.create frame. Use the same
         // scoped fallback as later frames when no caller handshake ID exists.
         let identity = crate::supplier::prepare_codex_subscription_body(
-            &config.channel_id, "{}", subscription_cache_identity.as_deref(), Some(&client_headers),
+            &config.channel_id, &config.user_agent_profile, "{}",
+            subscription_cache_identity.as_deref(), Some(&client_headers),
         )?;
         crate::supplier::complete_codex_conversation_headers(&mut upstream_client_headers, &identity);
     }
@@ -2222,6 +2377,7 @@ pub(crate) async fn run_supplier_responses_duplex(
     let mut active_turn_id: Option<String> = None;
     let mut active_turn_sequence = 0u64;
     let mut active_response_started = false;
+    let mut capacity = ResponsesCapacityRetry::default();
     let mut interrupt_forwarded = false;
     let mut turn_active = false;
 
@@ -2261,8 +2417,10 @@ pub(crate) async fn run_supplier_responses_duplex(
                             .and_then(serde_json::Value::as_str)
                             .ok_or_else(|| anyhow!("supplier duplex text frame is missing data"))?;
                         if turn_active && is_responses_interrupt_frame(text) {
-                            upstream_sender.interrupt(&mut upstream_receiver, text).await?;
                             interrupt_forwarded = true;
+                            if !capacity.interrupt() {
+                                upstream_sender.interrupt(&mut upstream_receiver, text).await?;
+                            }
                             continue;
                         }
                         if turn_active {
@@ -2280,15 +2438,15 @@ pub(crate) async fn run_supplier_responses_duplex(
                         let outbound_text = crate::openrouter::request_body(Some(route.channel()), &outbound_text).into_owned();
                         let outbound_text = if subscription_config.is_some() {
                             crate::supplier::prepare_codex_subscription_body(
-                                &config.channel_id, &outbound_text,
+                                &config.channel_id, &config.user_agent_profile, &outbound_text,
                                 subscription_cache_identity.as_deref(),
                                 Some(&client_headers),
                             )?
                         } else {
                             outbound_text
                         };
-                        validate_response_create_frame(&outbound_text)
-                            .map_err(|(_, message)| anyhow!(message))?;
+                        let generate = validate_response_create_frame(&outbound_text)
+                            .map_err(|(_, message)| anyhow!(message))?["generate"] != false;
                         let request_started_at = std::time::Instant::now();
                         active_turn_id = command
                             .payload
@@ -2381,10 +2539,13 @@ pub(crate) async fn run_supplier_responses_duplex(
                                 )
                             });
                         }
-                        let actual_outbound_text = replay_body.unwrap_or(outbound_text);
+                        let actual_outbound_text = tokio_tungstenite::tungstenite::Utf8Bytes::from(
+                            replay_body.unwrap_or(outbound_text),
+                        );
                         if let Some(request) = pending.as_mut() {
                             request.request_body = actual_outbound_text.clone();
                         }
+                        capacity.arm(actual_outbound_text, generate);
                         active_update_guard = Some((next_update_guard, turn_capacity));
                         if let Some(request) = pending.as_mut() {
                             request.mark_sent();
@@ -2430,7 +2591,25 @@ pub(crate) async fn run_supplier_responses_duplex(
                     _ => return Err(anyhow!("unsupported supplier duplex command")),
                 }
             }
-            upstream = upstream_receiver.next() => {
+            (mut upstream, retry) = capacity.next(upstream_receiver.next()) => {
+                let mut retry_write_failed = false;
+                if let Some(body) = retry && *admission.borrow() {
+                    let sent = match &mut upstream_receiver {
+                        SupplierResponsesUpstreamReceiver::Pooled(Some(turn)) => turn.retry_rejected(&body).await,
+                        _ => {
+                            upstream_sender.finish_turn(&mut upstream_receiver);
+                            upstream_sender.send_text(&mut upstream_receiver, &body).await.map(|()| true)
+                        }
+                    };
+                    match sent {
+                        Ok(true) => continue,
+                        Ok(false) => {} // Retired connection. Forward the provider rejection.
+                        Err(error) => {
+                            retry_write_failed = true;
+                            upstream = Some(Err(error));
+                        }
+                    }
+                }
                 let Some(upstream) = upstream else {
                     if active_turn_id.is_some() {
                         let mut payload = supplier_duplex_terminal_error_payload(
@@ -2468,18 +2647,24 @@ pub(crate) async fn run_supplier_responses_duplex(
                     upstream_sender.set_close_reason("upstream_eof");
                     return Err(anyhow!("Responses WebSocket upstream closed unexpectedly"));
                 };
+                let failure_reason = if retry_write_failed { "upstream_send_failed" } else { "upstream_read_error" };
                 let upstream = match upstream {
                     Ok(upstream) => upstream,
                     Err(error) if active_turn_id.is_some() => {
-                        let message = format!("{error:#}");
-                        let mut payload = supplier_duplex_terminal_error_payload(&message, 502);
-                        upstream_sender.set_close_reason("upstream_read_error");
+                        let mut payload = if retry_write_failed {
+                            supplier_responses_send_error_payload(&error)
+                        } else {
+                            supplier_duplex_terminal_error_payload(&format!("{error:#}"), 502)
+                        };
+                        upstream_sender.set_close_reason(failure_reason);
                         upstream_sender.attach(&mut payload);
-                        payload.entry("upstream_close_reason".to_string()).or_insert("upstream_read_error".into());
-                        let cause = if payload.get("upstream_close_reason").and_then(serde_json::Value::as_str) == Some("pool_event_queue_full") {
-                            "backpressure"
-                        } else { "read_error" };
-                        attach_responses_transport_failure(&mut payload, "upstream_read", cause);
+                        payload.entry("upstream_close_reason".to_string()).or_insert(failure_reason.into());
+                        if !retry_write_failed {
+                            let cause = if payload.get("upstream_close_reason").and_then(serde_json::Value::as_str) == Some("pool_event_queue_full") {
+                                "backpressure"
+                            } else { "read_error" };
+                            attach_responses_transport_failure(&mut payload, "upstream_read", cause);
+                        }
                         if let Some(request) = active_request.take() {
                             request.finalize(SubscriptionWebsocketEnd::Classified(&payload), None, &channel);
                         }
@@ -2501,11 +2686,10 @@ pub(crate) async fn run_supplier_responses_duplex(
                             payload: serde_json::Map::new(),
                         }).await?;
                         drop(active_update_guard.take());
-                        upstream_sender.set_close_reason("upstream_read_error");
                         return Ok(());
                     }
                     Err(error) => {
-                        upstream_sender.set_close_reason("upstream_read_error");
+                        upstream_sender.set_close_reason(failure_reason);
                         return Err(error.into());
                     }
                 };
@@ -2525,7 +2709,7 @@ pub(crate) async fn run_supplier_responses_duplex(
                                         subscription, &replay, &continuation_pin,
                                     ));
                                     if let Some(request) = active_request.as_mut() {
-                                        request.request_body = replay;
+                                        request.request_body = replay.into();
                                     }
                                     continue;
                                 }
@@ -2778,10 +2962,13 @@ pub(crate) async fn proxy_websocket_request(
         )
         .unwrap_or_else(|_| error_response(StatusCode::UNAUTHORIZED, "unauthorized")));
     }
-    if config.development_request_route == DevRequestRoute::PlatformOnly
-        && !platform_responses_websocket_allowed(&shared, config.development_request_route, &headers)
-    {
-        return Ok(error_response(StatusCode::UNAUTHORIZED, "sign in to use the platform-only request route"));
+    if request_skips_local(&headers) {
+        if !config.platform_supply_enabled || request_uses_local(&headers) {
+            return Ok(error_response(StatusCode::SERVICE_UNAVAILABLE, "the Model Marketplace is disabled for this request"));
+        }
+        if !platform_responses_websocket_allowed(&shared, &config, &headers) {
+            return Ok(error_response(StatusCode::UNAUTHORIZED, "sign in to use the platform-only request route"));
+        }
     }
     let Some(activity_guard) = crate::update_activity::try_begin_proxy_request() else {
         let mut response = local_surface_error_response(
@@ -2986,6 +3173,23 @@ fn responses_steer_rejection(
     Some(warp::ws::Message::text(serde_json::to_string(&reply).expect("validated JSON fields serialize")))
 }
 
+// A native socket remains bound to its original resource owner. Recheck the
+// current cap and multiplier before every new turn, never during generation.
+fn bound_responses_price_rejection(
+    config: &ClientConfig,
+    bound: &ChannelConfig,
+    model: &str,
+    body: &[u8],
+) -> Option<String> {
+    config.max_input_price_usd_per_1m?;
+    let channel = config.channels.iter().find(|channel| channel.id == bound.id).unwrap_or(bound);
+    let mut prices = InputPriceBlockTracker::for_request(
+        config, &warp::http::Method::POST, "/v1/responses", body,
+    );
+    prices.allows_local(channel, model);
+    prices.rejection_message(model)
+}
+
 async fn run_responses_websocket_proxy(
     client_socket: warp::ws::WebSocket,
     client_headers: warp::http::HeaderMap,
@@ -3056,27 +3260,39 @@ async fn run_responses_websocket_proxy(
             return;
         }
     };
-    let first_text = match client_response_create_text(&first) {
+    let mut first_text = match client_response_create_text(&first) {
         Ok(text) => text.to_string(),
         Err((code, message)) => {
             let _ = send_responses_websocket_error(&mut client_sender, code, message).await;
             return;
         }
     };
-    let first_value = match validate_response_create_frame(&first_text) {
+    let mut first_value = match validate_response_create_frame(&first_text) {
         Ok(value) => value,
         Err((code, message)) => {
             let _ = send_responses_websocket_error(&mut client_sender, code, message).await;
             return;
         }
     };
+    if crate::codex_identity::codex_request_is_native(Some(&client_headers))
+        && first_value
+            .get("model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .is_some_and(|model| !crate::tool_model_metadata::catalog_model_is_openai(model))
+        && strip_codex_implicit_web_search_value(&mut first_value)
+        && let Ok(encoded) = serde_json::to_string(&first_value)
+    {
+        first_text = encoded;
+    }
     let Some(first_activity_guard) = crate::update_activity::try_begin_proxy_request() else {
         let _ = client_sender.send(warp::ws::Message::close_with(1012u16, "client update")).await;
         return;
     };
     let first_request_started_at = std::time::Instant::now();
     let config = shared.config_snapshot();
-    if config.development_request_route == DevRequestRoute::PlatformOnly
+    if request_skips_local(&client_headers)
         && crate::surface::resolve_api_route("POST", "/v1/responses", false).is_some_and(|route| {
             shared.local_resource_owners.owns_request_resource(&route, "/v1/responses", first_text.as_bytes())
         })
@@ -3089,6 +3305,15 @@ async fn run_responses_websocket_proxy(
     let (native_route, platform_mode) =
         match select_responses_websocket_route(&shared, &config, &client_headers, first_text.as_bytes()) {
             ResponsesWebsocketRoute::Native(route) => (Some(route), PlatformModelRouteMode::Configured),
+            // On a confirmed pre-execution miss, the HTTP bridge can still
+            // try this same model without optional search before substitution.
+            ResponsesWebsocketRoute::Platform(PlatformModelRouteMode::Configured)
+                if config.allow_model_substitution
+                    && crate::codex_identity::codex_request_is_native(Some(&client_headers))
+                    && has_codex_implicit_web_search(&first_value) =>
+            {
+                (None, PlatformModelRouteMode::ExactOnly)
+            }
             ResponsesWebsocketRoute::Platform(mode) => (None, mode),
             ResponsesWebsocketRoute::HttpBridge(reason) => {
                 log::debug!(
@@ -3158,6 +3383,8 @@ async fn run_responses_websocket_proxy(
         crate::supplier::complete_codex_conversation_headers(&mut native_request_headers, &wire_first_text);
     }
     let connect_started_at = std::time::Instant::now();
+    let mut search_agent = search_route::Agent::from_request(&client_headers, first_text.as_bytes());
+    let mut search_endpoint = None;
     let (upstream_connection, channel, subscription_config, route_label, first_frame_sent) =
         if let Some(native_route) = native_route {
             let channel = native_route.channel().clone();
@@ -3261,6 +3488,7 @@ async fn run_responses_websocket_proxy(
                         return;
                     }
                 };
+            search_endpoint = Some(endpoint.base_url.clone());
             (
                 ResponsesRelayConnection::Platform(connection),
                 None,
@@ -3335,11 +3563,15 @@ async fn run_responses_websocket_proxy(
             }
         };
     let (mut upstream_sender, mut upstream_receiver) = upstream_connection.split();
+    let mut capacity = ResponsesCapacityRetry::default();
+    let wire_first_text = tokio_tungstenite::tungstenite::Utf8Bytes::from(wire_first_text);
+    // The marketplace relay already retries at its supplier.
+    if channel.is_some() {
+        capacity.arm(wire_first_text.clone(), first_value["generate"] != false);
+    }
     if !first_frame_sent
         && let Err(error) = upstream_sender
-        .send(tokio_tungstenite::tungstenite::Message::Text(
-            wire_first_text.into(),
-        ))
+        .send_create(wire_first_text, &shared)
         .await
     {
         if let (Some(request), Some(channel)) =
@@ -3433,6 +3665,10 @@ async fn run_responses_websocket_proxy(
                         && let Ok(text) = client_response_create_text(&client_message)
                         && is_responses_interrupt_frame(text)
                     {
+                        if capacity.interrupt() {
+                            interrupt_forwarded = true;
+                            continue;
+                        }
                         if let Err(error) = upstream_sender
                             .send(tokio_tungstenite::tungstenite::Message::Text(text.into()))
                             .await
@@ -3490,6 +3726,7 @@ async fn run_responses_websocket_proxy(
                             continue;
                         }
                     };
+                    let mut turn_model = active_model.clone();
                     if let Some(model) = value
                         .get("model")
                         .and_then(serde_json::Value::as_str)
@@ -3515,7 +3752,7 @@ async fn run_responses_websocket_proxy(
                             }
                             continue;
                         }
-                        active_model = model.to_string();
+                        turn_model = model.to_string();
                     }
                     if let (Some(channel), Some(previous)) = (channel.as_ref(), value
                         .get("previous_response_id")
@@ -3557,6 +3794,27 @@ async fn run_responses_websocket_proxy(
                         ).await;
                         break;
                     }
+                    if let Some(bound) = channel.as_ref() {
+                        let current = shared.config_snapshot();
+                        if let Some(message) = bound_responses_price_rejection(&current, bound, &turn_model, text.as_bytes()) {
+                            if send_responses_websocket_status_error(
+                                &mut client_sender, 422, "input_price_limit_exceeded", &message,
+                            ).await.is_err() { break; }
+                            continue;
+                        }
+                    }
+                    active_model = turn_model;
+                    let mut value = value;
+                    let stripped_text = if crate::codex_identity::codex_request_is_native(Some(&client_headers))
+                        && !active_model.trim().is_empty()
+                        && !crate::tool_model_metadata::catalog_model_is_openai(&active_model)
+                        && strip_codex_implicit_web_search_value(&mut value)
+                    {
+                        serde_json::to_string(&value).ok()
+                    } else {
+                        None
+                    };
+                    let text = stripped_text.as_deref().unwrap_or(text);
                     let wire_text = match responses_websocket_wire_body(
                         channel.as_ref(), text, native_cache_identity.as_deref(), &client_headers,
                     ) {
@@ -3618,10 +3876,13 @@ async fn run_responses_websocket_proxy(
                             &shared, &client_headers, text.as_bytes(), first_request_started_at,
                         )
                     });
+                    search_agent = search_route::Agent::from_request(&client_headers, text.as_bytes());
+                    let wire_text = tokio_tungstenite::tungstenite::Utf8Bytes::from(wire_text);
+                    if channel.is_some() {
+                        capacity.arm(wire_text.clone(), value["generate"] != false);
+                    }
                     if let Err(error) = upstream_sender
-                        .send(tokio_tungstenite::tungstenite::Message::Text(
-                            wire_text.into(),
-                        ))
+                        .send_create(wire_text, &shared)
                         .await
                     {
                         if let (Some(request), Some(channel)) =
@@ -3706,7 +3967,23 @@ async fn run_responses_websocket_proxy(
                     break;
                 }
             }
-            upstream_message = upstream_receiver.next() => {
+            (upstream_message, retry) = capacity.next(upstream_receiver.next()) => {
+                if let Some(body) = retry
+                    && channel.as_ref().is_some_and(|c| shared.local_channel_accepts_new_requests(&c.id))
+                {
+                    if let Err(error) = upstream_sender.send(tokio_tungstenite::tungstenite::Message::Text(body)).await {
+                        if let (Some(request), Some(channel)) = (active_subscription_request.take(), channel.as_ref()) {
+                            request.finalize(SubscriptionWebsocketEnd::Interrupted { stage: "upstream_send", cause: "write_error" }, Some(&shared), channel);
+                        }
+                        if let Some(diagnostics) = upstream_diagnostics.as_mut() {
+                            diagnostics.set_close_reason("upstream_send_failed");
+                        }
+                        report_responses_relay_failure(&mut client_sender, "upstream_send_failed",
+                            "the response.create frame could not be sent upstream", Some(&error)).await;
+                        break;
+                    }
+                    continue;
+                }
                 let Some(upstream_message) = upstream_message else {
                     if let (Some(request), Some(channel)) =
                         (active_subscription_request.take(), channel.as_ref())
@@ -3850,6 +4127,18 @@ async fn run_responses_websocket_proxy(
                     request.mark_delivered(size);
                 }
                 if let Some(status) = terminal_status {
+                    if (200..300).contains(&status) && let Some(agent) = &search_agent {
+                        let grant = match (&upstream_receiver, &search_endpoint) {
+                            (ResponsesRelayReceiver::Platform(rx), Some(endpoint)) => {
+                                rx.take_search_ticket().and_then(|ticket| {
+                                    let key = shared.platform_api_key.lock().ok()?;
+                                    search_route::Grant::new(endpoint, &key, &ticket)
+                                })
+                            }
+                            _ => None,
+                        };
+                        shared.search_routes.observe(agent.clone(), grant);
+                    }
                     if let Some(diagnostics) = upstream_diagnostics.as_mut() {
                         diagnostics.finish_turn();
                     }
@@ -4051,13 +4340,14 @@ async fn run_openai_live_websocket_proxy(
     let local = select_native_duplex_channel(
         &shared,
         &config,
+        &client_headers,
         kind,
         &path,
         &model,
         owner_channel_id.as_deref(),
     );
-    let allow_local_fallback = local.is_ok() && !config.development_request_route.skips_local(&client_headers);
-    if standalone && should_use_platform_native(&shared, &config, &client_headers, local.is_ok()) {
+    let allow_local_fallback = local.is_ok();
+    if standalone && should_use_platform_native(&shared, &config, &client_headers, local.as_ref().ok()) {
         match connect_platform_duplex(&shared, &client_headers, Some((&path, &raw_query))).await {
             Ok((session, _, _)) => {
                 if !relay_platform_native(&mut client_sender, &mut client_receiver, session,
@@ -4075,7 +4365,7 @@ async fn run_openai_live_websocket_proxy(
     let (channel, _capacity) = match local.and_then(|channel| native_duplex_admission(channel, kind)) {
         Ok(admitted) => admitted,
         Err((code, message)) => {
-            let _ = send_native_duplex_error(&mut client_sender, kind, code, message).await;
+            let _ = send_native_duplex_error(&mut client_sender, kind, code, &message).await;
             return;
         }
     };
@@ -4215,14 +4505,15 @@ async fn run_openai_native_duplex_websocket_proxy(
     let local = select_native_duplex_channel(
         &shared,
         &config,
+        &client_headers,
         kind,
         kind.route_path(),
         &model,
         owner_channel_id.as_deref(),
     );
-    let allow_local_fallback = local.is_ok() && !config.development_request_route.skips_local(&client_headers);
+    let allow_local_fallback = local.is_ok();
     if matches!(kind, NativeDuplexKind::OpenAiRealtime) && call_id.is_none()
-        && should_use_platform_native(&shared, &config, &client_headers, local.is_ok())
+        && should_use_platform_native(&shared, &config, &client_headers, local.as_ref().ok())
     {
         match connect_platform_duplex(&shared, &client_headers, Some((kind.route_path(), &raw_query))).await {
             Ok((session, _, _)) => {
@@ -4245,7 +4536,7 @@ async fn run_openai_native_duplex_websocket_proxy(
                 &mut client_sender,
                 kind,
                 code,
-                message,
+                &message,
             )
             .await;
             return;
@@ -4360,13 +4651,14 @@ async fn run_gemini_live_websocket_proxy(
     let local = select_native_duplex_channel(
         &shared,
         &config,
+        &client_headers,
         NativeDuplexKind::GeminiLive,
         NativeDuplexKind::GeminiLive.route_path(),
         &model,
         owner_channel_id.as_deref(),
     );
-    let allow_local_fallback = local.is_ok() && !config.development_request_route.skips_local(&client_headers);
-    if resumption_handle.is_none() && should_use_platform_native(&shared, &config, &client_headers, local.is_ok()) {
+    let allow_local_fallback = local.is_ok();
+    if resumption_handle.is_none() && should_use_platform_native(&shared, &config, &client_headers, local.as_ref().ok()) {
         let mut query_url = reqwest::Url::parse("http://localhost/").ok();
         if let Some(url) = query_url.as_mut() {
             let query = remove_websocket_query_parameter(&raw_query, "key");
@@ -4394,7 +4686,7 @@ async fn run_gemini_live_websocket_proxy(
                 &mut client_sender,
                 NativeDuplexKind::GeminiLive,
                 code,
-                message,
+                &message,
             )
             .await;
             return;
@@ -4512,23 +4804,36 @@ fn native_duplex_admission(
     kind: NativeDuplexKind,
 ) -> std::result::Result<
     (ChannelConfig, crate::channel_concurrency::Guard),
-    (&'static str, &'static str),
+    (&'static str, std::borrow::Cow<'static, str>),
 > {
     let guard = crate::channel_executor::enter_channel_capacity(&channel, kind.operation())
-        .map_err(|_| ("concurrency_full", "channel concurrency limit reached locally"))?;
+        .map_err(|_| {
+            (
+                "concurrency_full",
+                std::borrow::Cow::Borrowed("channel concurrency limit reached locally"),
+            )
+        })?;
     Ok((channel, guard))
 }
 
 fn select_native_duplex_channel(
     shared: &ProxyShared,
     config: &ClientConfig,
+    headers: &warp::http::HeaderMap,
     kind: NativeDuplexKind,
     route_path: &str,
     model: &str,
     owner_channel_id: Option<&str>,
-) -> std::result::Result<ChannelConfig, (&'static str, &'static str)> {
-    if config.development_request_route == DevRequestRoute::PlatformOnly {
-        return Err(("local_route_excluded", "local channels are excluded by the selected request route"));
+) -> std::result::Result<ChannelConfig, (&'static str, std::borrow::Cow<'static, str>)> {
+    use std::borrow::Cow;
+
+    // Sidebands, resumptions and translations can go straight to local
+    // admission without ever opening a platform session.
+    if request_skips_local(headers) {
+        return Err((
+            "local_route_excluded",
+            Cow::Borrowed("this request excludes local channels"),
+        ));
     }
     let ready_channel_ids = shared.ready_local_channel_ids();
     let route = crate::surface::resolve_api_route(
@@ -4538,9 +4843,11 @@ fn select_native_duplex_channel(
     )
     .ok_or((
         "native_duplex_route_unavailable",
-        "the native duplex route is not available in this client build",
+        Cow::Borrowed("the native duplex route is not available in this client build"),
     ))?;
 
+    let mut prices = InputPriceBlockTracker::new(config, "realtime", "standard", 0);
+    let price_error = |message| ("input_price_limit_exceeded", Cow::Owned(message));
     if let Some(owner_channel_id) = owner_channel_id {
         let selected = local_channels(config).find(|channel| {
             if channel.id != owner_channel_id
@@ -4567,9 +4874,15 @@ fn select_native_duplex_channel(
                 _ => false,
             }
         });
+        if let Some(channel) = selected
+            && !prices.allows_local(channel, model)
+            && let Some(message) = prices.rejection_message(model)
+        {
+            return Err(price_error(message));
+        }
         return selected.cloned().ok_or((
             "resource_owner_unavailable",
-            "the channel that owns this resumable session is unavailable",
+            Cow::Borrowed("the channel that owns this resumable session is unavailable"),
         ));
     }
 
@@ -4578,32 +4891,29 @@ fn select_native_duplex_channel(
     } else {
         serde_json::to_vec(&serde_json::json!({"model": model})).unwrap_or_default()
     };
-    if matches!(kind, NativeDuplexKind::OpenAiLiveConnect) {
-        // GPT-Live entitlement is separate from the subscription's Responses
-        // model list. Its absence from that list does not prove Voice is denied.
-        return select_openai_realtime_call_channel_where(config, model, |channel| {
-            ready_channel_ids.contains(&channel.id)
-        })
-        .cloned()
-        .ok_or((
-            "no_local_api_channel",
-            "no ready channel can execute this Codex Live session",
-        ));
+    let mut eligible = |channel: &ChannelConfig| {
+        ready_channel_ids.contains(&channel.id) && prices.allows_local(channel, model)
+    };
+    let live = matches!(kind, NativeDuplexKind::OpenAiLiveConnect);
+    let channel = if live {
+        // GPT-Live entitlement is separate from the subscription's Responses list.
+        select_openai_realtime_call_channel_where(config, model, &mut eligible)
+    } else {
+        select_direct_http_surface_channel_where(
+            config, kind.surface(), route_path, &selection_body, true, &mut eligible,
+        )
+    };
+    if let Some(channel) = channel {
+        return Ok(channel.clone());
     }
-    match select_direct_http_surface_channel_where(
-        config,
-        kind.surface(),
-        route_path,
-        &selection_body,
-        true,
-        |channel| ready_channel_ids.contains(&channel.id),
-    ) {
-        Some(channel) => Ok(channel.clone()),
-        None => Err((
-            "no_local_api_channel",
-            "no ready verified native API-credential channel can execute this WebSocket operation",
-        )),
+    if let Some(message) = prices.rejection_message(model) {
+        return Err(price_error(message));
     }
+    Err(("no_local_api_channel", Cow::Borrowed(if live {
+        "no ready channel can execute this Codex Live session"
+    } else {
+        "no ready verified native API-credential channel can execute this WebSocket operation"
+    })))
 }
 
 fn native_duplex_upstream_request(
@@ -6043,7 +6353,7 @@ fn responses_websocket_wire_body<'a>(
         return Ok(rewritten);
     }
     let scoped = crate::supplier::prepare_codex_subscription_body(
-        &channel.id, rewritten.as_ref(),
+        &channel.id, &channel.v2.user_agent_profile, rewritten.as_ref(),
         cache_identity,
         Some(headers),
     )?;
@@ -6460,6 +6770,42 @@ mod responses_websocket_tests {
         );
     }
 
+    #[tokio::test]
+    async fn websocket_capacity_retry_is_per_turn_and_interruptible() {
+        use tokio_tungstenite::tungstenite::Message;
+        let failure = r#"{"type":"error","error":{"code":"server_is_overloaded"}}"#;
+        let wire = r#"{"type":"response.create","previous_response_id":"resp-stable","input":[]}"#;
+        let incoming = |text: &'static str| std::future::ready(Some(Ok(Message::Text(text.into()))));
+        let mut retry = ResponsesCapacityRetry::default();
+        retry.arm(wire.into(), true);
+        let (_, request) = retry.next(incoming(r#"{"type":"codex.rate_limits"}"#)).await;
+        assert!(request.is_none());
+        let (_, request) = retry.next(incoming(failure)).await;
+        assert_eq!(request.unwrap().as_str(), wire);
+        let (last, request) = retry.next(incoming(failure)).await;
+        assert!(request.is_none(), "a second refusal must reach the client");
+        assert_eq!(last.unwrap().unwrap().into_text().unwrap().as_str(), failure);
+
+        for started in [
+            r#"{"type":"response.created","response":{"id":"resp-busy"}}"#,
+            r#"{"type":"response.output_text.delta","delta":"partial"}"#,
+            r#"{"type":"response.output_item.added","item":{"type":"function_call"}}"#,
+        ] {
+            retry.arm(wire.into(), true);
+            assert!(retry.next(incoming(started)).await.1.is_none());
+            assert!(retry.next(incoming(failure)).await.1.is_none());
+        }
+        retry.arm(wire.into(), false);
+        assert!(retry.next(incoming(failure)).await.1.is_none(), "warmup");
+
+        retry.arm(wire.into(), true);
+        assert!(futures_util::FutureExt::now_or_never(retry.next(incoming(failure))).is_none());
+        assert!(retry.interrupt());
+        let (last, request) = retry.next(std::future::pending()).await;
+        assert!(request.is_none());
+        assert_eq!(last.unwrap().unwrap().into_text().unwrap().as_str(), failure);
+    }
+
     #[test]
     fn websocket_terminal_errors_preserve_provider_diagnostics_without_raw_text() {
         let terminal = responses_websocket_terminal_metadata(
@@ -6647,6 +6993,7 @@ mod responses_websocket_tests {
             ("invalid_access_program", 400, false, "request"),
             ("unsupported_access_program", 400, false, "request"),
             ("inference_hook_denied", 403, false, "request"),
+            ("daybreak_red_strong_session_required", 403, false, "request"),
             ("access_program_not_enabled", 403, false, "request"),
             ("content_policy_violation", 400, false, "request"),
             ("bio_policy", 403, false, "request"),
@@ -7325,7 +7672,7 @@ mod responses_websocket_tests {
     }
 
     #[test]
-    fn dev_request_route_and_normal_priority_select_the_responses_websocket_source() {
+    fn market_enable_switch_and_priority_select_the_responses_websocket_source() {
         let mut channel =
             channel_from_supplier("local-openai".to_string(), &default_supplier_config());
         channel.set_source_driver(crate::source_driver::SourceDriverId::OpenAiSubscription);
@@ -7349,20 +7696,12 @@ mod responses_websocket_tests {
 
         let body = br#"{"model":"gpt-test","input":[]}"#;
         assert!(matches!(select_responses_websocket_route(&shared, &shared.config_snapshot(), &headers, body), ResponsesWebsocketRoute::Platform(PlatformModelRouteMode::Configured)));
-        shared.live_config.lock().unwrap().development_request_route = DevRequestRoute::LocalOnly;
-        headers.insert(SKIP_LOCAL_SHORT_CIRCUIT_HEADER, "1".parse().unwrap());
-        assert!(matches!(select_responses_websocket_route(&shared, &shared.config_snapshot(), &headers, body), ResponsesWebsocketRoute::Native(_)));
-        shared.live_config.lock().unwrap().development_request_route = DevRequestRoute::PlatformOnly;
-        headers.remove(SKIP_LOCAL_SHORT_CIRCUIT_HEADER);
-        headers.insert(USE_LOCAL_SHORT_CIRCUIT_HEADER, "1".parse().unwrap());
-        assert!(matches!(select_responses_websocket_route(&shared, &shared.config_snapshot(), &headers, body), ResponsesWebsocketRoute::Platform(PlatformModelRouteMode::Configured)));
+        shared.live_config.lock().unwrap().platform_supply_enabled = false;
         let config = shared.config_snapshot();
-        assert!(should_use_platform_native(&shared, &config, &headers, true));
-        assert!(matches!(
-            select_native_duplex_channel(&shared, &config, NativeDuplexKind::GeminiLive,
-                NativeDuplexKind::GeminiLive.route_path(), "gpt-test", Some("local-openai")),
-            Err(("local_route_excluded", _))
-        ));
+        assert!(matches!(select_responses_websocket_route(&shared, &config, &headers, body), ResponsesWebsocketRoute::Native(_)));
+        assert!(!should_use_platform_native(&shared, &config, &headers, config.channels.first()));
+        headers.insert(SKIP_LOCAL_SHORT_CIRCUIT_HEADER, "1".parse().unwrap());
+        assert!(!platform_responses_websocket_allowed(&shared, &config, &headers));
     }
 
     #[test]
@@ -7749,6 +8088,7 @@ mod responses_websocket_tests {
         let selected = select_native_duplex_channel(
             &shared,
             &shared.config_snapshot(),
+        &warp::http::HeaderMap::new(),
             NativeDuplexKind::OpenAiLive,
             "/v1/live/rtc_owned",
             "",
@@ -7761,6 +8101,124 @@ mod responses_websocket_tests {
                 .expect("execution kind"),
             crate::source_driver::ExecutionKind::OpenAiSubscription
         );
+
+        let mut market_only = warp::http::HeaderMap::new();
+        market_only.insert(SKIP_LOCAL_SHORT_CIRCUIT_HEADER, "1".parse().unwrap());
+        let excluded = select_native_duplex_channel(
+            &shared, &shared.config_snapshot(), &market_only, NativeDuplexKind::OpenAiLive,
+            "/v1/live/rtc_owned", "", Some(&channel.id),
+        );
+        assert_eq!(excluded.unwrap_err().0, "local_route_excluded");
+    }
+
+    #[test]
+    fn websocket_input_price_limit_checks_native_route_and_each_bound_turn() {
+        let mut channel = channel_from_supplier("priced-openai".to_string(), &default_supplier_config());
+        channel.set_source_driver(crate::source_driver::SourceDriverId::OpenAiSubscription);
+        channel.surface_bindings = crate::source_driver_surface_bindings(
+            crate::source_driver::SourceDriverId::OpenAiSubscription, "",
+        );
+        channel.enabled = true;
+        channel.share_enabled = false;
+        channel.models = vec!["gpt-5.2-codex".into()];
+        channel.public_model = "gpt-5.2-codex".into();
+        channel.upstream_model = channel.public_model.clone();
+        channel.price_ratio = 1.0;
+        let mut config = default_config();
+        config.platform_supply_enabled = false;
+        config.max_input_price_usd_per_1m = Some(1.75);
+        config.channels = vec![channel.clone()];
+        let shared = ProxyShared::from_config(normalize_config(config), Client::new());
+        let mut config = (*shared.config_snapshot()).clone();
+        let body = br#"{"model":"gpt-5.2-codex","input":[]}"#;
+        let mut headers = warp::http::HeaderMap::new();
+        headers.insert("originator", "codex_vscode".parse().unwrap());
+        headers.insert("user-agent", "codex_vscode/1.2.3".parse().unwrap());
+        assert!(matches!(select_responses_websocket_route(&shared, &config, &headers, body),
+            ResponsesWebsocketRoute::Native(_)));
+        assert!(bound_responses_price_rejection(&config, &channel, &channel.public_model, body).is_none());
+        let fast = br#"{"service_tier":"priority","input":[]}"#;
+        let expected = crate::local_pricing::format_input_price_limit_message(
+            &channel.public_model, 1.75, 3.5, &channel.public_model,
+            crate::local_pricing::current_display_cny_per_usd(),
+        );
+        assert_eq!(bound_responses_price_rejection(&config, &channel, &channel.public_model, fast)
+            .as_deref(), Some(expected.as_str()));
+        config.channels[0].price_ratio = 2.0;
+        assert!(matches!(select_responses_websocket_route(&shared, &config, &headers, body),
+            ResponsesWebsocketRoute::HttpBridge("input_price_limit_exceeded")));
+        assert_eq!(bound_responses_price_rejection(&config, &channel, &channel.public_model, body)
+            .as_deref(), Some(expected.as_str()));
+        config.max_input_price_usd_per_1m = None;
+        assert!(bound_responses_price_rejection(&config, &channel, &channel.public_model, fast).is_none());
+    }
+
+    #[test]
+    fn select_native_duplex_channel_applies_local_max_input_price_limit_including_owner() {
+        let mut channel =
+            channel_from_supplier("local-realtime".to_string(), &default_supplier_config());
+        channel.set_source_driver(crate::source_driver::SourceDriverId::OpenAiApi);
+        channel.surface_bindings = crate::source_driver_surface_bindings(
+            crate::source_driver::SourceDriverId::OpenAiApi,
+            "https://api.openai.com/v1",
+        );
+        for binding in &mut channel.surface_bindings {
+            binding.verification.state = "verified".to_string();
+        }
+        channel.enabled = true;
+        channel.models = vec!["gpt-realtime-expensive".to_string()];
+        channel.public_model = "gpt-realtime-expensive".to_string();
+        channel.share_enabled = false;
+        channel.price_ratio = 0.5;
+        channel.upstream_model = "gpt-realtime-expensive".to_string();
+        channel.capability_profiles.push(crate::model::ChannelCapabilityProfile {
+            protocol: "openai_responses".to_string(),
+            model_pattern: "gpt-realtime-expensive".to_string(),
+            catalog_input_usd_per_1m: Some(8.0),
+            catalog_metadata: true,
+            ..Default::default()
+        });
+
+        let mut config = default_config();
+        config.prefer_local_supply = true;
+        config.max_input_price_usd_per_1m = Some(3.0);
+        config.channels = vec![channel];
+        let mut ready = HashMap::new();
+        ready.insert("local-realtime".to_string(), true);
+        let live = Arc::new(crate::config::LiveClientConfig::new(config.clone()));
+        let shared = ProxyShared::with_platform_api_key(
+            config.clone(),
+            Client::new(),
+            Arc::new(StdMutex::new(String::new())),
+            live,
+            Arc::new(StdMutex::new(ready)),
+        );
+
+        let selected = select_native_duplex_channel(
+            &shared,
+            &config,
+        &warp::http::HeaderMap::new(),
+            NativeDuplexKind::OpenAiRealtime,
+            NativeDuplexKind::OpenAiRealtime.route_path(),
+            "gpt-realtime-expensive",
+            None,
+        );
+        let (code, message) = selected.expect_err("unshared realtime price exceeds cap");
+        assert_eq!(code, "input_price_limit_exceeded");
+        assert_eq!(message, crate::local_pricing::format_input_price_limit_message(
+            "gpt-realtime-expensive", 3.0, 4.0, "gpt-realtime-expensive",
+            crate::local_pricing::current_display_cny_per_usd(),
+        ));
+        let result = select_native_duplex_channel(
+        &shared, &config, &warp::http::HeaderMap::new(), NativeDuplexKind::OpenAiRealtime,
+            NativeDuplexKind::OpenAiRealtime.route_path(), "gpt-realtime-expensive", Some("local-realtime"),
+        );
+        assert_eq!(result.unwrap_err().0, "input_price_limit_exceeded");
+        config.max_input_price_usd_per_1m = Some(4.0);
+        assert!(select_native_duplex_channel(
+        &shared, &config, &warp::http::HeaderMap::new(), NativeDuplexKind::OpenAiRealtime,
+            NativeDuplexKind::OpenAiRealtime.route_path(), "gpt-realtime-expensive", None,
+        ).is_ok());
     }
 
     #[test]

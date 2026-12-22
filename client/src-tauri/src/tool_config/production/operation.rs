@@ -1188,11 +1188,16 @@ where
             "configuration_unchanged".to_string(),
             "true".to_string(),
         );
-        if !operation.restart {
-            return Ok(ToolConfigWriteOutcome::Completed(preview_result));
+        if operation.restart {
+            precheck_tool_config_launch(operation, tool)?;
         }
-        precheck_tool_config_launch(operation, tool)?;
-        begin_tool_config_operation_commit(operation)?;
+        let save_fallback = tool == "droid" && operation.action == ToolConfigAction::Apply;
+        if operation.restart || save_fallback {
+            begin_tool_config_operation_commit(operation)?;
+        }
+        if save_fallback {
+            remember_unchanged_droid_fallback(&preview_result)?;
+        }
         return launch_completed_tool_config_operation(operation, tool, preview_result, launch);
     }
 

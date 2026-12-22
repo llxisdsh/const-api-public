@@ -137,11 +137,7 @@ impl ProtocolAdapter for OpenAiChatAdapter {
                 }
             };
             let mut blocks = decode_content(message.get("content"), index)?;
-            if let Some(reasoning) = message
-                .get("reasoning_content")
-                .or_else(|| message.get("reasoning"))
-                .and_then(Value::as_str)
-            {
+            if let Some(reasoning) = chat_message_reasoning_text(message) {
                 blocks.insert(
                     0,
                     ContentBlock::Reasoning(ReasoningBlock {
@@ -308,7 +304,7 @@ impl ProtocolAdapter for OpenAiChatAdapter {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let mut blocks = decode_content(message.get("content"), 0)?;
-        if let Some(reasoning) = message.get("reasoning_content").and_then(Value::as_str) {
+        if let Some(reasoning) = chat_message_reasoning_text(message) {
             blocks.insert(
                 0,
                 ContentBlock::Reasoning(ReasoningBlock {
@@ -441,7 +437,7 @@ impl ProtocolAdapter for OpenAiChatAdapter {
             }
         }
         if let Some(reasoning) = response.blocks.iter().find_map(|block| match block {
-            ContentBlock::Reasoning(value) => value.text.clone(),
+            ContentBlock::Reasoning(value) => value.display_text(),
             _ => None,
         }) {
             message["reasoning_content"] = json!(reasoning);
@@ -464,6 +460,23 @@ impl ProtocolAdapter for OpenAiChatAdapter {
             "usage": encode_usage(&response.usage),
         }))
     }
+}
+
+fn chat_message_reasoning_text(message: &Value) -> Option<&str> {
+    const FIELDS: [&str; 3] = ["reasoning_content", "reasoning", "reasoning_text"];
+    FIELDS
+        .into_iter()
+        .find_map(|field| {
+            message
+                .get(field)
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+        })
+        .or_else(|| {
+            FIELDS
+                .into_iter()
+                .find_map(|field| message.get(field).and_then(Value::as_str))
+        })
 }
 
 fn decode_content(
@@ -1247,6 +1260,8 @@ fn decode_chat_response_extensions(
                 "role",
                 "content",
                 "reasoning_content",
+                "reasoning",
+                "reasoning_text",
                 "refusal",
                 "tool_calls",
                 "annotations",
@@ -1600,6 +1615,7 @@ fn decode_nested_extensions(
                 "id",
                 "reasoning_content",
                 "reasoning",
+                "reasoning_text",
                 "refusal",
                 "tool_calls",
                 "annotations",
@@ -1891,7 +1907,7 @@ fn encode_turn(
                         &format!("turns[{turn_index}].blocks[{block_index}]"),
                     ) =>
                 {
-                    v.text.clone()
+                    v.display_text()
                 }
                 _ => None,
             })

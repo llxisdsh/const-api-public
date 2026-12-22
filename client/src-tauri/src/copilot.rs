@@ -29,6 +29,9 @@ pub(crate) const USER_AGENT: &str = concat!(
 );
 // GitHub account endpoints and the Copilot inference API have separate versions.
 const ACCOUNT_API_VERSION: &str = "2025-04-01";
+// Copilot Chat 0.79.0 overrides the earlier network request default in
+// _mixinHeaders for Models, ChatCompletions, ChatMessages and ChatResponses.
+const COPILOT_API_VERSION: &str = "2026-08-01";
 static CLIENT: OnceLock<crate::http_client::HttpClient> = OnceLock::new();
 type TokenSlot = Arc<tokio::sync::Mutex<TokenCache>>;
 static TOKENS: OnceLock<Mutex<HashMap<String, TokenSlot>>> = OnceLock::new();
@@ -138,10 +141,10 @@ fn client_headers(headers: &mut HeaderMap) {
     // This field identifies the caller's Electron/Node fetch implementation.
     headers.remove("x-vscode-user-agent-library-version");
     // Keep this pair aligned with the same stable VS Code release.
-    headers.insert("editor-version", HeaderValue::from_static("vscode/1.150.0"));
+    headers.insert("editor-version", HeaderValue::from_static("vscode/1.151.1"));
     headers.insert(
         "editor-plugin-version",
-        HeaderValue::from_static("copilot-chat/0.78.0"),
+        HeaderValue::from_static("copilot-chat/0.79.0"),
     );
     headers.insert(
         "copilot-integration-id",
@@ -285,7 +288,7 @@ fn authorize_request(request: &mut reqwest::Request, token: &ServiceToken) -> Re
     client_headers(headers);
     headers.insert(
         "x-github-api-version",
-        HeaderValue::from_static("2026-01-09"),
+        HeaderValue::from_static(COPILOT_API_VERSION),
     );
     if chat_image {
         headers.insert("copilot-vision-request", HeaderValue::from_static("true"));
@@ -676,13 +679,13 @@ pub(crate) mod tests {
                 .headers()
                 .contains_key("x-vscode-user-agent-library-version")
         );
-        assert_eq!(request.headers()["editor-version"], "vscode/1.150.0");
+        assert_eq!(request.headers()["editor-version"], "vscode/1.151.1");
         assert_eq!(
             request.headers()["editor-plugin-version"],
-            "copilot-chat/0.78.0"
+            "copilot-chat/0.79.0"
         );
         assert_eq!(request.headers()["copilot-integration-id"], "vscode-chat");
-        assert_eq!(request.headers()["x-github-api-version"], "2026-01-09");
+        assert_eq!(request.headers()["x-github-api-version"], "2026-08-01");
         assert!(!request.headers().contains_key("x-api-key"));
         assert!(!request.headers().contains_key("cookie"));
         assert!(wire_path("/v1/files").is_err());
@@ -799,7 +802,7 @@ pub(crate) mod tests {
                 assert_eq!(path.as_str(), "/models");
                 assert_eq!(headers["authorization"], "Bearer short-service-secret");
                 assert_eq!(headers["user-agent"], USER_AGENT);
-                assert_eq!(headers["x-github-api-version"], "2026-01-09");
+                assert_eq!(headers["x-github-api-version"], "2026-08-01");
                 assert!(!headers.contains_key("x-api-key"));
                 seen.fetch_add(1, Ordering::SeqCst);
                 warp::reply::json(&json!({"data":[
@@ -961,9 +964,9 @@ pub(crate) mod tests {
                             .unwrap()
                             .starts_with("token github-test-")
                     );
-                    assert_eq!(headers["editor-version"], "vscode/1.150.0");
+                    assert_eq!(headers["editor-version"], "vscode/1.151.1");
                     assert_eq!(headers["user-agent"], USER_AGENT);
-                    assert_eq!(headers["editor-plugin-version"], "copilot-chat/0.78.0");
+                    assert_eq!(headers["editor-plugin-version"], "copilot-chat/0.79.0");
                     assert_eq!(headers["x-github-api-version"], "2025-04-01");
                     seen.fetch_add(1, Ordering::SeqCst);
                     warp::reply::json(

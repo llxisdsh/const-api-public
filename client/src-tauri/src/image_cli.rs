@@ -406,7 +406,7 @@ fn appimage_launcher(executable: PathBuf, bundle: Option<(OsString, OsString)>) 
     executable
 }
 
-fn invocation(models: Option<AvailableModels>) -> Result<serde_json::Value, String> {
+pub(crate) fn cli_invocation() -> Result<serde_json::Value, String> {
     let executable = std::env::current_exe().map_err(|err| err.to_string())?;
     #[cfg(target_os = "linux")]
     let executable = appimage_launcher(
@@ -415,10 +415,41 @@ fn invocation(models: Option<AvailableModels>) -> Result<serde_json::Value, Stri
     );
     let mut invocation = serde_json::json!({
         "executable": executable.to_str().ok_or("executable path is not valid UTF-8")?,
-        "models": ["image", "models"],
-        "generate": ["image", "--model", "MODEL", "--prompt", "PROMPT", "--out", "cover.png"],
-        "edit": ["image", "--model", "MODEL", "--prompt", "EDIT_PROMPT", "--input", "cover.png", "--out", "cover-blue.png"],
     });
+    if cfg!(debug_assertions) {
+        // The calling tool may have started outside the desktop's dev shell.
+        // Bind only its child process to the profile that produced these instructions.
+        let path = crate::config::default_config_path();
+        invocation["env"] = serde_json::json!({
+            "CONST_API_CLIENT_CONFIG_PATH": path.to_str().ok_or("configuration path is not valid UTF-8")?,
+        });
+    }
+    Ok(invocation)
+}
+
+fn invocation(models: Option<AvailableModels>) -> Result<serde_json::Value, String> {
+    let mut invocation = cli_invocation()?;
+    invocation["models"] = serde_json::json!(["image", "models"]);
+    invocation["generate"] = serde_json::json!([
+        "image",
+        "--model",
+        "MODEL",
+        "--prompt",
+        "PROMPT",
+        "--out",
+        "cover.png"
+    ]);
+    invocation["edit"] = serde_json::json!([
+        "image",
+        "--model",
+        "MODEL",
+        "--prompt",
+        "PROMPT",
+        "--input",
+        "cover.png",
+        "--out",
+        "cover-blue.png"
+    ]);
     if let Some(models) = models {
         if let [model] = models.generate.as_slice() {
             invocation["generate"][2] = model.as_str().into();
@@ -427,14 +458,6 @@ fn invocation(models: Option<AvailableModels>) -> Result<serde_json::Value, Stri
             invocation["edit"][2] = model.as_str().into();
         }
         invocation["available_models"] = serde_json::json!(models);
-    }
-    if cfg!(debug_assertions) {
-        // The calling tool may have started outside the desktop's dev shell.
-        // Bind only its child process to the profile that produced these instructions.
-        let path = crate::config::default_config_path();
-        invocation["env"] = serde_json::json!({
-            "CONST_API_CLIENT_CONFIG_PATH": path.to_str().ok_or("configuration path is not valid UTF-8")?,
-        });
     }
     Ok(invocation)
 }

@@ -525,7 +525,8 @@ fn antigravity_body_to_native_body(raw: &str) -> Option<String> {
         .and_then(|response| serde_json::to_string(&response).ok())
 }
 
-pub(crate) async fn send_antigravity_body(
+async fn send_antigravity_body(
+    capacity: &mut crate::upstream_transport::capacity_retry::CapacityRetry,
     client: &Client,
     channel: &ChannelConfig,
     url: &str,
@@ -541,7 +542,7 @@ pub(crate) async fn send_antigravity_body(
         .header("Authorization", format!("Bearer {access_token}"))
         .header("User-Agent", antigravity_user_agent())
         .body(body.clone());
-    let resp = crate::upstream_transport::send(request).await?;
+    let resp = Box::pin(capacity.send(request, None)).await?;
     let status = resp.status().as_u16();
     let content_type = response_content_type(&resp);
     let headers = response_header_pairs(resp.headers());
@@ -560,7 +561,7 @@ pub(crate) async fn send_antigravity_body(
         .header("Authorization", format!("Bearer {fresh_token}"))
         .header("User-Agent", antigravity_user_agent())
         .body(body);
-    let retry = crate::upstream_transport::send(request).await?;
+    let retry = Box::pin(capacity.send(request, None)).await?;
     let retry_status = retry.status().as_u16();
     let retry_content_type = response_content_type(&retry);
     let retry_headers = response_header_pairs(retry.headers());
@@ -582,8 +583,12 @@ pub(crate) async fn send_antigravity_body_with_fallback(
     }
 
     let mut last_transport_error = None;
+    let mut capacity = crate::upstream_transport::capacity_retry::CapacityRetry::for_inference(
+        !urls[0].contains("countTokens"),
+    );
     for (index, url) in urls.iter().enumerate() {
         match send_antigravity_body(
+            &mut capacity,
             client,
             channel,
             url,
@@ -596,7 +601,7 @@ pub(crate) async fn send_antigravity_body_with_fallback(
         {
             Ok((status, content_type, raw, headers)) => {
                 let has_fallback = index + 1 < urls.len();
-                if has_fallback && antigravity_runtime_should_fallback(status) {
+                if !capacity.used && has_fallback && antigravity_runtime_should_fallback(status) {
                     continue;
                 }
                 return Ok((status, content_type, raw, headers, url.clone()));
@@ -604,7 +609,7 @@ pub(crate) async fn send_antigravity_body_with_fallback(
             Err(error) if crate::upstream_transport::is_ambiguous_transport_error(&error) => {
                 return Err(error);
             }
-            Err(error) if index + 1 < urls.len() => {
+            Err(error) if !capacity.used && index + 1 < urls.len() => {
                 last_transport_error = Some(error);
             }
             Err(error) => return Err(error),
@@ -627,23 +632,22 @@ pub(crate) async fn send_antigravity_stream_with_fallback(
     }
 
     let mut active_token = access_token;
+    let mut capacity = crate::upstream_transport::capacity_retry::CapacityRetry::default();
     let mut last_transport_error = None;
     for (index, url) in urls.iter().enumerate() {
         let send = |token: &str| {
-            crate::upstream_transport::send(
-                client
-                    .post(url)
-                    .header("Accept", "text/event-stream, application/json")
-                    .header("Content-Type", "application/json")
-                    .header("Authorization", format!("Bearer {token}"))
-                    .header("User-Agent", antigravity_user_agent())
-                    .body(body.clone()),
-            )
+            client
+                .post(url)
+                .header("Accept", "text/event-stream, application/json")
+                .header("Content-Type", "application/json")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("User-Agent", antigravity_user_agent())
+                .body(body.clone())
         };
-        let mut response = match send(&active_token).await {
+        let mut response = match Box::pin(capacity.send(send(&active_token), None)).await {
             Ok(response) => response,
             Err(error) if error.is_ambiguous() => return Err(error.into()),
-            Err(error) if index + 1 < urls.len() => {
+            Err(error) if !capacity.used && index + 1 < urls.len() => {
                 last_transport_error = Some(error.into());
                 continue;
             }
@@ -654,10 +658,10 @@ pub(crate) async fn send_antigravity_stream_with_fallback(
             let (fresh_token, _, _) =
                 force_refresh_antigravity_subscription_access_token(client, channel).await?;
             active_token = fresh_token;
-            response = match send(&active_token).await {
+            response = match Box::pin(capacity.send(send(&active_token), None)).await {
                 Ok(response) => response,
                 Err(error) if error.is_ambiguous() => return Err(error.into()),
-                Err(error) if index + 1 < urls.len() => {
+                Err(error) if !capacity.used && index + 1 < urls.len() => {
                     last_transport_error = Some(error.into());
                     continue;
                 }
@@ -668,7 +672,7 @@ pub(crate) async fn send_antigravity_stream_with_fallback(
         crate::upstream_failure::log_reasoning_rejection(
             &channel.id, "gemini_native", status, body.as_bytes(),
         );
-        if index + 1 < urls.len() && antigravity_runtime_should_fallback(status) {
+        if !capacity.used && index + 1 < urls.len() && antigravity_runtime_should_fallback(status) {
             let _ = response.text().await;
             continue;
         }
@@ -728,7 +732,7 @@ pub(crate) async fn forward_antigravity_subscription_stream_request_with_capacit
         }
     };
     if config.subscription.antigravity_agy {
-        let result = forward_antigravity_acp(config, path, body, cache_identity, Some((outbound, msg_id))).await?;
+        let result = forward_antigravity_acp(config, path, body, cache_identity, None, Some((outbound, msg_id))).await?;
         if let Some(payload) = &result {
             let _ = append_subscription_wire_audit(config, path, body, payload, started_at.elapsed());
         }

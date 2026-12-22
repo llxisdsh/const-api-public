@@ -118,15 +118,6 @@ pub(crate) struct LanShareMember {
     pub(crate) weekly_token_limit: u64,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum DevRequestRoute {
-    #[default]
-    Auto,
-    PlatformOnly,
-    LocalOnly,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ClientConfig {
     #[serde(default)]
@@ -169,19 +160,32 @@ pub(crate) struct ClientConfig {
     pub(crate) registry_version: i64,
     #[serde(default = "crate::default_development_endpoint")]
     pub(crate) development_endpoint: String,
-    #[cfg_attr(debug_assertions, serde(default))]
-    #[cfg_attr(not(debug_assertions), serde(skip))]
-    pub(crate) development_request_route: DevRequestRoute,
-    #[serde(default = "crate::default_allow_model_equivalence")]
-    pub(crate) allow_model_equivalence: bool,
+    #[serde(default)]
+    pub(crate) allow_model_substitution: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_input_price_usd_per_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) platform_priority: Option<u32>,
+    #[serde(default = "crate::default_true")]
+    pub(crate) platform_supply_enabled: bool,
     #[serde(default)]
     pub(crate) prefer_local_supply: bool,
     #[serde(default = "crate::default_true")]
     pub(crate) protect_outgoing_secrets: bool,
+    // These three preferences only control managed skill files on tool configuration.
+    // Runtime features and the standalone commands are independent of installation.
     #[serde(default = "crate::default_true")]
     pub(crate) configure_image_skill: bool,
     #[serde(default = "crate::tool_config::default_media_skill_tools")]
     pub(crate) media_skill_tools: Vec<String>,
+    #[serde(default = "crate::default_true")]
+    pub(crate) configure_session_skill: bool,
+    #[serde(default = "crate::tool_config::default_session_skill_tools")]
+    pub(crate) session_skill_tools: Vec<String>,
+    #[serde(default = "crate::default_true")]
+    pub(crate) configure_search_skill: bool,
+    #[serde(default = "crate::tool_config::default_search_skill_tools")]
+    pub(crate) search_skill_tools: Vec<String>,
     #[serde(default)]
     pub(crate) tool_model_injection: crate::tool_model_injection::ToolModelInjectionSettings,
     // Legacy serialized field, normalized to true. Platform source priority
@@ -237,8 +241,6 @@ pub(crate) struct ClientConfigV4Read {
     pub(crate) registry_public_keys: Vec<String>,
     #[serde(default)]
     pub(crate) registry_version: i64,
-    #[serde(default = "crate::default_allow_model_equivalence")]
-    pub(crate) allow_model_equivalence: bool,
     #[serde(default)]
     pub(crate) prefer_local_supply: bool,
     #[serde(default)]
@@ -1038,7 +1040,7 @@ impl From<SubscriptionConfigV2> for SubscriptionAdapterConfig {
         let agy_forward_system = agy_forward_system.or_else(|| {
             value
                 .dev_agy_forward_system
-                .filter(|_| crate::config::dev_request_route_available())
+                .filter(|_| crate::config::dev_agy_forward_system_available())
         });
         Self {
             antigravity_agy: value.antigravity_agy,
@@ -1480,6 +1482,9 @@ pub(crate) struct ChannelCapabilityProfile {
     /// Advisory catalog metadata used only to choose a small availability check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) probe_cost_nanos: Option<u64>,
+    /// Advisory provider-declared input token price in USD per 1M input tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) catalog_input_usd_per_1m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) catalog_text_output: Option<bool>,
     /// Exact model's declared Images endpoints, independent of chat modalities.
@@ -1822,11 +1827,20 @@ pub(crate) struct SupplierRegistrationUpdate {
     pub(crate) force: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RememberedServerFault {
+    pub(crate) recovery_token: String,
+    pub(crate) state: String,
+    pub(crate) reason: String,
+    pub(crate) cooldown_until_unix: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SupplierTransportSnapshot {
     pub(crate) nodes: std::collections::HashMap<String, SupplierTransportNodeSnapshot>,
     pub(crate) model_admission_statuses: std::collections::HashMap<String, SupplierNodeRouteStatus>,
     pub(crate) channel_health: std::collections::HashMap<String, SupplierChannelHealth>,
+    pub(crate) remembered_server_faults: std::collections::HashMap<String, RememberedServerFault>,
     pub(crate) last_transport_error: String,
 }
 

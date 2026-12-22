@@ -21,6 +21,9 @@ pub(crate) fn enforce(config: &mut crate::model::ClientConfig) {
     config.account_email.clear();
     config.account_device_api_key.clear();
     config.supplier_auto_start = false;
+    config.platform_priority = None;
+    config.platform_supply_enabled = false;
+    config.max_input_price_usd_per_1m = None;
     config.prefer_local_supply = true;
     config.supplier.server_ws_url.clear();
     config.supplier.server_quic_url.clear();
@@ -147,6 +150,9 @@ mod tests {
         config.account_device_api_key = "test-platform-key".into();
         config.account_home_base_url = "https://example.invalid".into();
         config.supplier_auto_start = true;
+        config.platform_supply_enabled = true;
+        config.platform_priority = Some(1);
+        config.max_input_price_usd_per_1m = Some(2.5);
         config.registry_sources = vec!["https://example.invalid/registry.json".into()];
         config.endpoints.push(crate::model::Endpoint {
             server_id: "fixture".into(),
@@ -177,6 +183,9 @@ mod tests {
         assert!(config.account_device_api_key.is_empty());
         assert!(config.account_home_base_url.is_empty());
         assert!(!config.supplier_auto_start);
+        assert!(!config.platform_supply_enabled);
+        assert_eq!(config.platform_priority, None);
+        assert_eq!(config.max_input_price_usd_per_1m, None);
         assert!(config.channels.iter().all(|channel| !channel.share_enabled));
         assert!(
             config

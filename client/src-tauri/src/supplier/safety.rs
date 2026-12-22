@@ -72,8 +72,29 @@ pub(crate) fn subscription_safety_preflight(
             now_unix() + 5,
         )
     })?;
-    subscription_safety_validate_state(&state)?;
+    if state.state == "auth_error" && in_manual_auth_recovery_probe() {
+        // Explicit user-triggered checks may verify refreshed credentials directly;
+        // live traffic and risk blocks stay closed until an upstream 2xx confirms recovery.
+    } else {
+        subscription_safety_validate_state(&state)?;
+    }
     subscription_quota_limits_validate(config, &state)
+}
+
+tokio::task_local! {
+    static MANUAL_AUTH_RECOVERY_PROBE: bool;
+}
+
+pub(crate) fn with_manual_auth_recovery_probe<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
+    MANUAL_AUTH_RECOVERY_PROBE.scope(true, future)
+}
+
+fn in_manual_auth_recovery_probe() -> bool {
+    MANUAL_AUTH_RECOVERY_PROBE
+        .try_with(|active| *active)
+        .unwrap_or(false)
 }
 
 pub(crate) fn subscription_safety_enter(
@@ -109,7 +130,12 @@ pub(crate) fn subscription_safety_enter_with_capacity(
             now_unix() + 5,
         )
     })?;
-    subscription_safety_validate_state(&state)?;
+    if state.state == "auth_error" && in_manual_auth_recovery_probe() {
+        // Explicit user-triggered checks may verify refreshed credentials directly;
+        // live traffic and risk blocks stay closed until an upstream 2xx confirms recovery.
+    } else {
+        subscription_safety_validate_state(&state)?;
+    }
     if capacity.starts_logical_request {
         subscription_quota_limits_validate(config, &state)?;
     }
@@ -520,13 +546,47 @@ pub(crate) fn save_subscription_safety_state(mut state: SubscriptionSafetyState)
 
 // Mutate the latest cached state under its existing lock. An earlier metadata
 // check cannot replace a failure recorded while its request was in flight.
+#[cfg(test)]
 pub(crate) fn recover_subscription_check(
     previous: &SubscriptionSafetyState,
     reachable: bool,
     windows: &[QuotaWindow],
 ) -> Result<()> {
+    recover_subscription_check_with_models(previous, reachable, windows, false)
+}
+
+pub(crate) fn recover_subscription_check_with_models(
+    previous: &SubscriptionSafetyState,
+    reachable: bool,
+    windows: &[QuotaWindow],
+    model_verified: bool,
+) -> Result<()> {
     let authenticated_agy = windows.iter().any(|window| window.source == "antigravity_agy_usage");
-    apply_subscription_check(previous, reachable, windows, authenticated_agy)
+    apply_subscription_check(previous, reachable, windows, authenticated_agy, model_verified)
+}
+
+pub(crate) fn reset_subscription_safety_state_for_channel(config: &SupplierConfig) -> Result<()> {
+    let channel_id = subscription_safety_channel_id(config);
+    if channel_id.is_empty() {
+        return Ok(());
+    }
+    let _ = cached_subscription_safety_state(&channel_id)?;
+    let path = subscription_safety_state_path();
+    let mut cache = SUBSCRIPTION_SAFETY_STATE_CACHE
+        .get_or_init(|| StdMutex::new(None))
+        .lock()
+        .map_err(|_| anyhow!("subscription safety state cache lock poisoned"))?;
+    let Some((cached_path, states)) = cache.as_mut() else {
+        return Ok(());
+    };
+    if cached_path != &path {
+        return Ok(());
+    }
+    if states.remove(&channel_id).is_none() {
+        return Ok(());
+    }
+    drop(cache);
+    schedule_subscription_safety_write()
 }
 
 fn apply_subscription_check(
@@ -534,6 +594,7 @@ fn apply_subscription_check(
     reachable: bool,
     windows: &[QuotaWindow],
     authenticated_agy: bool,
+    model_verified: bool,
 ) -> Result<()> {
     let cache = SUBSCRIPTION_SAFETY_STATE_CACHE.get_or_init(|| StdMutex::new(None));
     let mut cache = cache.lock().map_err(|_| anyhow!("subscription safety state cache lock poisoned"))?;
@@ -544,19 +605,34 @@ fn apply_subscription_check(
         state.consecutive_403, state.consecutive_429, state.consecutive_5xx,
     );
     if fault(current) != fault(previous) { return Ok(()); }
-    if authenticated_agy && current.provider == "antigravity" && current.state == "auth_error" {
+    if model_verified
+        && matches!(
+            current.state.as_str(),
+            "quota_exhausted" | "cooldown" | "auth_error" | "risk_blocked"
+        )
+    {
         current.state = "active".into();
         current.last_error_kind.clear();
+        current.cooldown_until_unix = 0;
         current.consecutive_401 = 0;
         current.consecutive_403 = 0;
-        current.cooldown_until_unix = 0;
-    }
-    if reachable && current.state == "cooldown"
-        && matches!(current.last_error_kind.as_str(), "network_error" | "timeout") {
-        current.state = "active".into();
-        current.last_error_kind.clear();
-        current.cooldown_until_unix = 0;
+        current.consecutive_429 = 0;
         current.consecutive_5xx = 0;
+    } else {
+        if authenticated_agy && current.provider == "antigravity" && current.state == "auth_error" {
+            current.state = "active".into();
+            current.last_error_kind.clear();
+            current.consecutive_401 = 0;
+            current.consecutive_403 = 0;
+            current.cooldown_until_unix = 0;
+        }
+        if reachable && current.state == "cooldown"
+            && matches!(current.last_error_kind.as_str(), "network_error" | "timeout") {
+            current.state = "active".into();
+            current.last_error_kind.clear();
+            current.cooldown_until_unix = 0;
+            current.consecutive_5xx = 0;
+        }
     }
     apply_official_quota_windows_to_state_inner(current, windows, true);
     drop(cache);
@@ -980,6 +1056,44 @@ pub(crate) fn official_quota_windows_from_response_payload(
         .get("quota_windows")
         .and_then(|value| serde_json::from_value::<Vec<QuotaWindow>>(value.clone()).ok())
         .unwrap_or_default()
+}
+
+pub(crate) fn official_quota_windows_confirm_account_recovery(
+    observed: &[QuotaWindow],
+    known: &[QuotaWindow],
+    now: i64,
+) -> bool {
+    let observed: Vec<QuotaWindow> = observed
+        .iter()
+        .filter(|w| !w.source.trim().is_empty() && !w.window.trim().is_empty())
+        .cloned()
+        .collect();
+    if observed.is_empty() {
+        return false;
+    }
+    let mut merged = known.to_vec();
+    merge_official_quota_windows(&mut merged, &observed);
+    let fresh_windows: Vec<QuotaWindow> = merged
+        .into_iter()
+        .filter(|w| official_quota_window_is_fresh(w, now))
+        .collect();
+    let observed_account = observed
+        .iter()
+        .any(|w| account_quota_window(w) && official_quota_window_is_fresh(w, now));
+    observed_account
+        && fresh_windows
+            .iter()
+            .filter(|w| account_quota_window(w))
+            .all(|w| {
+                let usable = match (w.source.as_str(), w.account_access) {
+                    ("openai_wham_usage", Some(crate::model::QuotaAccountAccess::Allowed)) => true,
+                    ("openai_wham_usage", Some(crate::model::QuotaAccountAccess::Restricted)) => {
+                        false
+                    }
+                    _ => !quota_window_is_exhausted(w),
+                };
+                usable && observed.contains(w)
+            })
 }
 
 pub(crate) fn apply_official_quota_windows_to_state(

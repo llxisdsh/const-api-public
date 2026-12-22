@@ -1,4 +1,23 @@
     #[test]
+    fn input_price_limit_does_not_mask_local_errors() {
+        let market_price = || {
+            let mut response = error_response(StatusCode::UNPROCESSABLE_ENTITY, "over limit");
+            response.headers_mut().insert(PLATFORM_ERROR_CODE_HEADER, "input_price_limit_exceeded".parse().unwrap());
+            response
+        };
+        let local = ModelSupplyScope::Local(LocalPriorityBand::All);
+        let mut failures = ModelRouteFailures::default();
+        failures.remember_response(ModelSupplyScope::Platform, market_price());
+        failures.remember_error(local, anyhow!("local transport failed"));
+        assert_eq!(failures.finish().unwrap_err().to_string(), "local transport failed");
+
+        let mut failures = ModelRouteFailures::default();
+        failures.remember_response(local, error_response(StatusCode::BAD_REQUEST, "invalid arguments"));
+        failures.remember_response(ModelSupplyScope::Platform, market_price());
+        assert_eq!(failures.finish().unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
     fn later_route_miss_preserves_the_actionable_context_error() {
         let mut failures = ModelRouteFailures::default();
         let mut context = error_response(StatusCode::BAD_REQUEST, "context limit");
@@ -36,7 +55,7 @@
         for local in [true, false] {
             let mut cfg = default_config();
             cfg.api_key = "test-owner".into();
-            cfg.allow_model_equivalence = false;
+            cfg.allow_model_substitution = false;
             cfg.protect_outgoing_secrets = false;
             cfg.channels.clear();
             cfg.endpoints.clear();
@@ -152,7 +171,7 @@
     }
 
     #[tokio::test]
-    async fn dev_request_route_isolates_generation_and_discovery_on_the_live_listener() {
+    async fn per_request_route_headers_isolate_probes_without_changing_channel_settings() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
         // Each side is a working upstream. A hidden fallback is observable even
@@ -191,7 +210,7 @@
         {
             let mut cfg = shared.live_config.lock().unwrap();
             cfg.channels = vec![local_model_channel(&["model-a"], &format!("http://{local_addr}/v1"))];
-            cfg.allow_model_equivalence = false;
+            cfg.allow_model_substitution = false;
         }
         let routes = crate::proxy_routes(shared.clone());
         let post = || warp::test::request().method("POST").path("/v1/chat/completions")
@@ -199,43 +218,40 @@
             .json(&serde_json::json!({"model":"model-a","messages":[{"role":"user","content":"hi"}]}));
         let models = || warp::test::request().path("/v1/models")
             .header("authorization", "Bearer sk-local-models");
-        for (mode, prefer_local, expect_local, expect_platform) in [
-            (DevRequestRoute::PlatformOnly, true, false, true),
-            (DevRequestRoute::LocalOnly, false, true, false),
-            (DevRequestRoute::Auto, false, true, true),
+        for (mode, expect_local, expect_platform) in [
+            (Some(SKIP_LOCAL_SHORT_CIRCUIT_HEADER), false, true),
+            (Some(USE_LOCAL_SHORT_CIRCUIT_HEADER), true, false),
+            (None, true, true),
         ] {
-            {
-                let mut cfg = shared.live_config.lock().unwrap();
-                cfg.development_request_route = mode;
-                cfg.prefer_local_supply = prefer_local;
+            let request = |r: warp::test::RequestBuilder| match mode {
+                Some(name) => r.header(name, "1"),
+                None => r,
+            };
+            for catalog in [models(), models().header(
+                crate::model_discovery::CATALOG_HEADER, crate::model_discovery::TOOL_CONFIG_VIEW,
+            )] {
+                let response = request(catalog).reply(&routes).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+                let ids = body["data"].as_array().unwrap();
+                assert_eq!(ids.iter().any(|m| m["id"] == "model-a"), expect_local, "{mode:?}");
+                assert_eq!(ids.iter().any(|m| m["id"] == "platform-catalog"), expect_platform, "{mode:?}");
             }
-            let response = models().reply(&routes).await;
-            assert_eq!(response.status(), StatusCode::OK);
-            let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
-            let ids = body["data"].as_array().unwrap();
-            assert_eq!(ids.iter().any(|m| m["id"] == "model-a"), expect_local, "{mode:?}");
-            assert_eq!(ids.iter().any(|m| m["id"] == "platform-catalog"), expect_platform, "{mode:?}");
             let local_before = local_hits.load(SeqCst);
             let platform_before = platform_hits.load(SeqCst);
-            let request = match mode {
-                DevRequestRoute::PlatformOnly => post().header(USE_LOCAL_SHORT_CIRCUIT_HEADER, "1"),
-                DevRequestRoute::LocalOnly => post().header(SKIP_LOCAL_SHORT_CIRCUIT_HEADER, "1"),
-                DevRequestRoute::Auto => post(),
-            };
-            assert_eq!(request.reply(&routes).await.status(), StatusCode::OK, "{mode:?}");
-            let use_local = mode == DevRequestRoute::LocalOnly;
+            assert_eq!(request(post()).reply(&routes).await.status(), StatusCode::OK, "{mode:?}");
+            let use_local = !expect_platform;
             assert_eq!(local_hits.load(SeqCst) - local_before, usize::from(use_local));
             assert_eq!(platform_hits.load(SeqCst) - platform_before, usize::from(!use_local));
-            if mode == DevRequestRoute::Auto { continue; }
+            if mode.is_none() { continue; }
             let failed = if use_local { &local_failed } else { &platform_failed };
             let other_hits = if use_local { &platform_hits } else { &local_hits };
             let before = other_hits.load(SeqCst);
             failed.store(true, SeqCst);
-            assert_eq!(post().reply(&routes).await.status(), StatusCode::TOO_MANY_REQUESTS, "{mode:?}");
+            assert_eq!(request(post()).reply(&routes).await.status(), StatusCode::TOO_MANY_REQUESTS, "{mode:?}");
             failed.store(false, SeqCst);
             assert_eq!(other_hits.load(SeqCst), before, "{mode:?} crossed to the healthy side");
         }
-        shared.live_config.lock().unwrap().development_request_route = DevRequestRoute::PlatformOnly;
         let before_followups = (local_hits.load(SeqCst), platform_hits.load(SeqCst));
         shared.local_resource_owners.bind_many(vec![LocalResourceOwner {
             key: LocalResourceOwnerKey { surface: crate::surface::ApiSurface::OpenAi,
@@ -243,21 +259,21 @@
             channel_id: "local-models".into(), route_model: "model-a".into(), updated_at_unix: now_unix(),
         }]).await.unwrap();
         let followup = warp::test::request().path("/v1/responses/resp_fixture")
-            .header("authorization", "Bearer sk-local-models").reply(&routes).await;
+            .header("authorization", "Bearer sk-local-models").header(SKIP_LOCAL_SHORT_CIRCUIT_HEADER, "1").reply(&routes).await;
         assert_eq!(followup.status(), StatusCode::CONFLICT);
         let upload = warp::test::request().method("POST").path("/v1/files")
             .header("authorization", "Bearer sk-local-models")
-            .header("content-type", "multipart/form-data; boundary=test").reply(&routes).await;
+            .header("content-type", "multipart/form-data; boundary=test").header(SKIP_LOCAL_SHORT_CIRCUIT_HEADER, "1").reply(&routes).await;
         assert_eq!(upload.status(), StatusCode::NOT_IMPLEMENTED);
         let gemini_upload = warp::test::request().method("PUT")
             .path(&format!("{GEMINI_UPLOAD_SESSION_PREFIX}{}", "a".repeat(48)))
-            .header("authorization", "Bearer sk-local-models").reply(&routes).await;
+            .header("authorization", "Bearer sk-local-models").header(SKIP_LOCAL_SHORT_CIRCUIT_HEADER, "1").reply(&routes).await;
         assert_eq!(gemini_upload.status(), StatusCode::CONFLICT);
         assert_eq!((local_hits.load(SeqCst), platform_hits.load(SeqCst)), before_followups);
         shared.platform_api_key.lock().unwrap().clear();
         let before = (local_hits.load(SeqCst), platform_hits.load(SeqCst));
-        assert_eq!(post().reply(&routes).await.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(models().reply(&routes).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(post().header(SKIP_LOCAL_SHORT_CIRCUIT_HEADER, "1").reply(&routes).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(models().header(SKIP_LOCAL_SHORT_CIRCUIT_HEADER, "1").reply(&routes).await.status(), StatusCode::UNAUTHORIZED);
         assert_eq!((local_hits.load(SeqCst), platform_hits.load(SeqCst)), before);
         local.abort();
         platform.abort();
@@ -303,7 +319,7 @@
         config.endpoints.clear();
         config.account_device_api_key.clear();
         config.prefer_local_supply = true;
-        config.allow_model_equivalence = false;
+        config.allow_model_substitution = false;
         config.channels = ["a", "b", "backup"].iter().map(|name| {
             let mut channel = local_model_channel(&["model-a"], &format!("http://{addr}/{name}/v1"));
             channel.id = format!("priority-http-{name}");
@@ -1921,7 +1937,7 @@
                 let mut config = default_config();
                 config.account_device_api_key = "sk-platform-device".to_string();
                 config.prefer_local_supply = prefer_local;
-                config.allow_model_equivalence = allow_equivalence;
+                config.allow_model_substitution = allow_equivalence;
                 config.endpoints = vec![Endpoint {
                     server_id: String::new(),
                     name: "platform".to_string(),
@@ -1965,11 +1981,12 @@
                     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
                     assert!(body.contains("local-capacity-final"));
                 }
-                let expected_platform = "platform:exact-only";
+                // This 429 came from the mock HTTP upstream, after admission.
+                // It gets one retry within its tier. The market 402 gets none.
                 let expected = if prefer_local {
-                    vec!["local:model-a".to_string(), expected_platform.to_string()]
+                    vec!["local:model-a", "local:model-a", "platform:exact-only"]
                 } else {
-                    vec![expected_platform.to_string(), "local:model-a".to_string()]
+                    vec!["platform:exact-only", "local:model-a", "local:model-a"]
                 };
                 assert_eq!(*call_order.lock().expect("call order"), expected);
             }
@@ -2079,10 +2096,7 @@
         assert!(String::from_utf8_lossy(&body).contains("local-capacity-final"));
         assert_eq!(
             *call_order.lock().expect("call order"),
-            vec![
-                "platform:exact-only".to_string(),
-                "local:model-b".to_string()
-            ]
+            vec!["platform:exact-only", "local:model-b", "local:model-b"]
         );
 
         platform_task.abort();
@@ -2928,7 +2942,7 @@
     }
 
     #[tokio::test]
-    async fn local_ten_channels_reject_once_then_succeed_or_finish() {
+    async fn local_ten_channels_retry_only_short_rejections_before_failover() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let all_fail = Arc::new(AtomicBool::new(false));
         let fail = all_fail.clone();
@@ -2956,11 +2970,13 @@
         for exhausted in [false, true] {
             all_fail.store(exhausted, Ordering::SeqCst); calls.lock().unwrap().clear();
             let shared = Arc::new(ProxyShared::from_config(normalize_config(cfg.clone()), Client::new()));
-            let response = tokio::time::timeout(Duration::from_secs(3), forward_with_failover(
+            let response = tokio::time::timeout(Duration::from_secs(6), forward_with_failover(
                 warp::http::Method::POST, "/v1/chat/completions", "", HeaderMap::new(),
                 bytes::Bytes::from_static(br#"{"model":"model-a","messages":[]}"#), &shared)).await.unwrap().unwrap();
             assert_eq!(response.status(), if exhausted { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::OK });
-            assert_eq!(*calls.lock().unwrap(), (0..10).collect::<Vec<_>>(), "priority order, no repeated candidate");
+            let mut expected = vec![0, 1, 1, 2, 2, 3, 4, 5, 5, 6, 6, 7, 8, 9];
+            if exhausted { expected.push(9); }
+            assert_eq!(*calls.lock().unwrap(), expected, "retry within a candidate, never revisit it");
             assert_eq!(shared.local_channel_readiness.lock().unwrap().get("ten-failover-3"), Some(&true), "a rejected free model must not disable paid models on the channel");
         }
         task.abort();
@@ -3120,7 +3136,7 @@
     #[tokio::test]
     async fn shared_model_catalog_normalizes_local_platform_and_native_surfaces() {
         let mut config = default_config();
-        config.allow_model_equivalence = false;
+        config.allow_model_substitution = false;
         let local = serde_json::json!({"id": "local/CLAUDE-SONNET-4-6", "owned_by": "local",
             "const_api": {"context_tokens": 1234}});
         for surface in [crate::surface::ApiSurface::OpenAi, crate::surface::ApiSurface::Anthropic, crate::surface::ApiSurface::Gemini] {
@@ -3158,7 +3174,7 @@
     #[test]
     fn short_model_routes_resolve_original_ids_without_equivalence_or_path_guessing() {
         let mut config = default_config();
-        config.allow_model_equivalence = false;
+        config.allow_model_substitution = false;
         let channel = local_model_channel(&["Vendor/MiXeD:free", "Second/MiXeD:free"], "http://127.0.0.1:9/v1");
         assert!(channel_supports_model(&channel, "mixed:free"));
         assert!(!channel_supports_model(&channel, "Third/mixed:free"));
@@ -3175,7 +3191,8 @@
 
     #[tokio::test]
     async fn platform_only_anthropic_catalog_is_rewritten_to_compatible_routes() {
-        let config = default_config();
+        let mut config = default_config();
+        config.allow_model_substitution = true;
         let platform = serde_json::json!({
             "id": "gpt-5.6-sol",
             "object": "model",
@@ -3296,7 +3313,8 @@
 
     #[tokio::test]
     async fn anthropic_model_catalog_exposes_compatible_routes_for_gpt_models() {
-        let config = default_config();
+        let mut config = default_config();
+        config.allow_model_substitution = true;
         let model = serde_json::json!({
             "id": "gpt-5.6-sol",
             "object": "model",
@@ -3352,8 +3370,9 @@
 
     #[tokio::test]
     async fn openai_model_catalog_keeps_only_actual_live_models_with_equivalence_enabled() {
-        let config = default_config();
-        assert!(config.allow_model_equivalence);
+        let mut config = default_config();
+        assert!(!config.allow_model_substitution);
+        config.allow_model_substitution = true;
         let model = serde_json::json!({
             "id": "gpt-5.6-sol",
             "object": "model",
@@ -3381,7 +3400,8 @@
 
     #[tokio::test]
     async fn anthropic_alias_metadata_comes_from_the_first_available_route_candidate() {
-        let config = default_config();
+        let mut config = default_config();
+        config.allow_model_substitution = true;
         let models = [
             serde_json::json!({
                 "id": "gpt-5.6-sol",
@@ -3620,7 +3640,7 @@
                 config.account_device_api_key.clear();
                 config.endpoints.clear();
                 config.prefer_local_supply = prefer_local;
-                config.allow_model_equivalence = allow_equivalence;
+                config.allow_model_substitution = allow_equivalence;
                 config.channels = ["first", "second"].into_iter().map(|id| {
                     let mut channel = local_model_channel(
                         &["model-a", "model-b"], &format!("http://{address}/{id}/v1"),
@@ -3684,7 +3704,7 @@
                 let mut config = default_config();
                 config.account_device_api_key.clear();
                 config.endpoints.clear();
-                config.allow_model_equivalence = allow_equivalence;
+                config.allow_model_substitution = allow_equivalence;
                 config.channels = ["first", "second"].into_iter().map(|id| {
                     let mut channel = local_model_channel(&["model-a"], &format!("http://{address}/{id}/v1"));
                     channel.id = id.into();
@@ -4710,7 +4730,7 @@
         tokio::spawn(platform_server);
         let mut cfg = default_config();
         cfg.account_device_api_key = "sk-platform-device".to_string();
-        cfg.allow_model_equivalence = false;
+        cfg.allow_model_substitution = false;
         cfg.endpoints = vec![Endpoint {
             server_id: String::new(),
             name: "platform".to_string(),
@@ -5032,7 +5052,7 @@
         cfg.account_user_id = "user-1".to_string();
         cfg.account_device_api_key.clear();
         cfg.prefer_local_supply = true;
-        cfg.allow_model_equivalence = true;
+        cfg.allow_model_substitution = true;
         cfg.endpoints.clear();
         cfg.channels = vec![verified_openai_channel(
             "compatible-local",
@@ -5393,7 +5413,7 @@
                 "no platform POST needed in either fidelity stage"
             );
             config.channels.clear();
-            config.allow_model_equivalence = false;
+            config.allow_model_substitution = false;
             let mut shared = ProxyShared::from_config(config, Client::new());
             shared.model_compatibility_http_cache = Some(cache);
             let shared = Arc::new(shared);
@@ -5463,7 +5483,7 @@
     #[test]
     fn local_route_does_not_guess_compatible_models_without_an_active_profile() {
         let mut cfg = default_config();
-        cfg.allow_model_equivalence = true;
+        cfg.allow_model_substitution = true;
         cfg.account_platform_id.clear();
         cfg.account_user_id.clear();
         cfg.channels = vec![local_model_channel(
@@ -5486,7 +5506,7 @@
         cfg.account_platform_id.clear();
         cfg.account_user_id.clear();
         cfg.account_device_api_key.clear();
-        cfg.allow_model_equivalence = true;
+        cfg.allow_model_substitution = true;
         cfg.model_compatibility_profiles.clear();
         cfg.channels = vec![local_model_channel(
             &["gpt-5.6-sol"],
@@ -5511,7 +5531,7 @@
         cfg.account_platform_id.clear();
         cfg.account_user_id.clear();
         cfg.account_device_api_key.clear();
-        cfg.allow_model_equivalence = true;
+        cfg.allow_model_substitution = true;
         cfg.model_compatibility_profiles.clear();
         cfg.channels = vec![local_model_channel(
             &["gpt-5.6-sol"],
@@ -5536,7 +5556,7 @@
         cfg.account_platform_id.clear();
         cfg.account_user_id.clear();
         cfg.account_device_api_key.clear();
-        cfg.allow_model_equivalence = true;
+        cfg.allow_model_substitution = true;
         cfg.model_compatibility_profiles.clear();
         cfg.channels = vec![local_model_channel(
             &["gpt-5.6-sol"],
@@ -6571,7 +6591,7 @@ data: [DONE]\n\n",
         let mut config = default_config();
         config.account_device_api_key = "sk-platform".into();
         config.prefer_local_supply = false;
-        config.allow_model_equivalence = false;
+        config.allow_model_substitution = false;
         config.channels.clear();
         config.supplier.enabled = false;
         config.endpoints = vec![Endpoint {
@@ -6661,7 +6681,7 @@ data: [DONE]\n\n",
     #[test]
     fn context_capacity_filters_small_local_routes_before_priority_and_affinity() {
         let mut config = default_config();
-        config.allow_model_equivalence = false;
+        config.allow_model_substitution = false;
         config.channels = [("context-small", 20000, 1), ("context-large", 200000, 2)]
             .into_iter()
             .map(|(id, window, priority)| {
@@ -6761,7 +6781,7 @@ data: [DONE]\n\n",
         config.endpoints.clear();
         config.account_device_api_key.clear();
         config.prefer_local_supply = true;
-        config.allow_model_equivalence = false;
+        config.allow_model_substitution = false;
         config.channels = [("small", 10000, 1), ("large", 200000, 2)]
             .into_iter()
             .map(|(name, window, priority)| {
@@ -7028,4 +7048,1603 @@ data: [DONE]\n\n",
             assert_eq!(creates.load(Ordering::SeqCst), count);
         }
         for task in tasks { task.abort(); }
+    }
+
+    #[test]
+    fn input_price_limit_unknown_is_eligible_even_at_zero_without_becoming_a_quote() {
+        let mut cfg = default_config();
+        cfg.max_input_price_usd_per_1m = Some(0.0);
+        let mut channel = local_model_channel(&["private-unlisted"], "http://127.0.0.1:9/v1");
+        channel.share_enabled = false;
+        channel.price_ratio = 3.0;
+        cfg.channels = vec![channel];
+        let method = warp::http::Method::POST;
+        let path = "/v1/chat/completions";
+        let body = br#"{"model":"private-unlisted","messages":[]}"#;
+        let mut prices = InputPriceBlockTracker::for_request(&cfg, &method, path, body);
+        let ready = HashSet::from([cfg.channels[0].id.clone()]);
+        let selected = select_ready_local_channel_with_model_route_policy_in_band(
+            &cfg, &method, path, body, &ready, &HashMap::new(), now_unix(),
+            ModelMatchMode::ExactOnly, LocalPriorityBand::All, None,
+            &HashSet::new(), &HashSet::new(), &mut prices,
+        ).expect("missing price must not block a ready channel");
+        assert_eq!(selected.route_model, "private-unlisted");
+        assert!(prices.lowest.is_none());
+        assert!(prices.build_response(path, body).is_none());
+    }
+
+    #[tokio::test]
+    async fn input_price_limit_filters_exact_then_compatible_before_any_dispatch() {
+        let mut cfg = default_config();
+        cfg.platform_supply_enabled = false;
+        cfg.account_device_api_key.clear();
+        cfg.endpoints.clear();
+        configure_model_compatibility_pair(&mut cfg, "model-a", "model-b");
+        cfg.max_input_price_usd_per_1m = Some(1.0);
+        let priced = |id: &str, model: &str, priority, ratio| {
+            let mut channel = local_model_channel(&[model], "http://127.0.0.1:9/v1");
+            channel.id = id.into();
+            channel.share_enabled = false;
+            channel.price_ratio = ratio;
+            channel.v2.local_priority = Some(priority);
+            channel.capability_profiles.push(ChannelCapabilityProfile {
+                protocol: "openai_chat".into(),
+                model_pattern: model.into(),
+                catalog_input_usd_per_1m: Some(2.0),
+                catalog_metadata: true,
+                non_stream_json: true,
+                ..Default::default()
+            });
+            channel
+        };
+        cfg.channels = vec![
+            priced("expensive", "model-a", 1, 2.0),
+            priced("compatible", "model-b", 2, 0.75),
+            priced("affordable", "model-a", 3, 0.5),
+            priced("unready", "model-a", 4, 0.6),
+        ];
+        let ready = HashSet::from(["expensive".to_owned(), "compatible".to_owned(), "affordable".to_owned()]);
+        let body = br#"{"model":"model-a","messages":[]}"#;
+        let select = |cfg: &ClientConfig| select_ready_local_channel_with_model_route_policy(
+            cfg, &warp::http::Method::POST, "/v1/chat/completions", body, &ready, &HashMap::new(),
+            now_unix(), ModelMatchMode::Configured, None, &HashSet::new(), &HashSet::new(),
+        ).map(|selection| (selection.channel.id.clone(), selection.substituted));
+        assert_eq!(select(&cfg), Some(("affordable".into(), false)));
+        cfg.channels[1].price_ratio = 0.0;
+        assert_eq!(select(&cfg), Some(("affordable".into(), false)));
+        cfg.channels[2].price_ratio = 1.0;
+        assert_eq!(select(&cfg), Some(("compatible".into(), true)));
+        cfg.allow_model_substitution = false;
+        assert_eq!(select(&cfg), None);
+        cfg.allow_model_substitution = true;
+        cfg.channels[1].price_ratio = 0.75;
+        let shared = Arc::new(ProxyShared::from_config(cfg, Client::new()));
+        shared.set_local_channel_ready("unready", false);
+        let blocked = forward_with_failover(
+            warp::http::Method::POST, "/v1/chat/completions", "", HeaderMap::new(),
+            bytes::Bytes::from_static(body), &shared,
+        ).await.unwrap();
+        assert_eq!(blocked.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(blocked.headers()[crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_USD_HEADER], "1.5");
+        assert_eq!(blocked.headers()[crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_MODEL_HEADER], "model-b");
+    }
+
+    #[tokio::test]
+    async fn capped_market_request_cannot_execute_on_legacy_server() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = calls.clone();
+        let legacy = warp::post().and(warp::path!("v1" / "chat" / "completions"))
+            .map(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                "uncapped"
+            });
+        let (addr, server) = crate::bind_ephemeral!(legacy, ([127, 0, 0, 1], 0));
+        let task = tokio::spawn(server);
+        let mut cfg = default_config();
+        cfg.account_device_api_key = "fixture".into();
+        cfg.max_input_price_usd_per_1m = Some(0.0);
+        cfg.channels.clear();
+        cfg.endpoints = vec![Endpoint {
+            server_id: String::new(), name: "legacy".into(), enabled: true,
+            base_url: format!("http://{addr}"), supplier_ws_url: String::new(), supplier_quic_url: String::new(),
+        }];
+        let shared = Arc::new(ProxyShared::from_config(normalize_config(cfg), Client::new()));
+        let response = forward_with_failover(
+            warp::http::Method::POST, "/v1/chat/completions", "", HeaderMap::new(),
+            bytes::Bytes::from_static(br#"{"model":"gpt-5.2-codex","messages":[]}"#), &shared,
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(response.headers()[PLATFORM_ERROR_CODE_HEADER], "input_price_limit_unsupported");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn max_input_price_limit_skips_unshared_local_and_reports_lowest_across_market_and_local() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let local_calls_ref = local_calls.clone();
+        let local_upstream = warp::post()
+            .and(warp::path!("v1" / "chat" / "completions"))
+            .map(move || {
+                local_calls_ref.fetch_add(1, Ordering::SeqCst);
+                warp::reply::json(&serde_json::json!({
+                    "id": "chatcmpl-local",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop"
+                    }]
+                }))
+            });
+        let (local_addr, local_server) = crate::bind_ephemeral!(local_upstream, ([127, 0, 0, 1], 0));
+        let local_task = tokio::spawn(local_server);
+
+        let saw_price_header = Arc::new(StdMutex::new(None::<String>));
+        let saw_price_header_ref = saw_price_header.clone();
+        let platform_upstream = warp::post()
+            .and(warp::path!("_const" / "priced" / "v1" / "chat" / "completions"))
+            .and(warp::header::optional::<String>(
+                crate::local_pricing::MAX_INPUT_PRICE_USD_HEADER,
+            ))
+            .map(move |limit_header: Option<String>| {
+                *saw_price_header_ref.lock().unwrap() = limit_header;
+                let mut response = warp::reply::with_status(
+                    warp::reply::json(&serde_json::json!({
+                        "error": {
+                            "message": "platform too expensive",
+                            "type": "invalid_request_error",
+                            "code": "input_price_limit_exceeded"
+                        }
+                    })),
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                )
+                .into_response();
+                let headers = response.headers_mut();
+                headers.insert(
+                    PLATFORM_ERROR_CODE_HEADER,
+                    "input_price_limit_exceeded".parse().unwrap(),
+                );
+                headers.insert(PLATFORM_MODEL_FALLBACK_SAFE_HEADER, "1".parse().unwrap());
+                headers.insert(PLATFORM_UPSTREAM_ATTEMPTS_USED_HEADER, "0".parse().unwrap());
+                headers.insert(
+                    crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_USD_HEADER,
+                    "6".parse().unwrap(),
+                );
+                headers.insert(
+                    crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_MODEL_HEADER,
+                    "gpt-expensive".parse().unwrap(),
+                );
+                response
+            });
+        let (platform_addr, platform_server) =
+            crate::bind_ephemeral!(platform_upstream, ([127, 0, 0, 1], 0));
+        let platform_task = tokio::spawn(platform_server);
+
+        let mut config = default_config();
+        config.platform_priority = Some(1);
+        config.platform_supply_enabled = true;
+        config.allow_model_substitution = false;
+        config.max_input_price_usd_per_1m = Some(2.0);
+        let mut channel = local_model_channel(
+            &["local-only-expensive"],
+            &format!("http://{local_addr}/v1"),
+        );
+        channel.id = "local-expensive".to_string();
+        channel.v2.local_priority = Some(2);
+        channel.price_ratio = 0.2;
+        channel.share_enabled = false;
+        channel.capability_profiles.push(ChannelCapabilityProfile {
+            protocol: "openai_chat".to_string(),
+            model_pattern: "local-only-expensive".to_string(),
+            catalog_input_usd_per_1m: Some(25.0),
+            catalog_metadata: true,
+            non_stream_json: true,
+            ..Default::default()
+        });
+        config.channels = vec![channel];
+        config.endpoints = vec![Endpoint {
+            server_id: String::new(),
+            name: "platform".to_string(),
+            base_url: format!("http://{platform_addr}"),
+            supplier_ws_url: String::new(),
+            supplier_quic_url: String::new(),
+            enabled: true,
+        }];
+
+        let mut ready = HashMap::new();
+        ready.insert("local-expensive".to_string(), true);
+        let live = Arc::new(crate::config::LiveClientConfig::new(config.clone()));
+        let shared = Arc::new(ProxyShared::with_platform_api_key(
+            config,
+            Client::new(),
+            Arc::new(StdMutex::new("test-device-key".to_string())),
+            live,
+            Arc::new(StdMutex::new(ready)),
+        ));
+
+        // Caller-supplied header must be stripped and replaced by configured limit (2).
+        // When only platform matches and exceeds the cap, return localized 422.
+        let mut incoming_headers = HeaderMap::new();
+        incoming_headers.insert(
+            crate::local_pricing::MAX_INPUT_PRICE_USD_HEADER,
+            "999".parse().unwrap(),
+        );
+        let response = forward_with_failover(
+            warp::http::Method::POST,
+            "/v1/chat/completions",
+            "",
+            incoming_headers,
+            bytes::Bytes::from_static(br#"{"model":"gpt-expensive","messages":[{"role":"user","content":"hi"}]}"#),
+            &shared,
+        )
+        .await
+        .expect("price limit response");
+
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(saw_price_header.lock().unwrap().as_deref(), Some("2"));
+        assert_eq!(
+            response
+                .headers()
+                .get(crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_USD_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("6")
+        );
+        let body = crate::test_body_bytes(response.into_body())
+            .await
+            .expect("error body");
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json error");
+        assert_eq!(payload["error"]["code"], "input_price_limit_exceeded");
+        let message = payload["error"]["message"].as_str().unwrap_or_default();
+        let expected = crate::local_pricing::format_input_price_limit_message(
+            "gpt-expensive", 2.0, 6.0, "gpt-expensive", crate::local_pricing::current_display_cny_per_usd(),
+        );
+        assert_eq!(message, expected);
+
+        // Unshared local quote is $25 × 0.2 = $5, below the market minimum of $6.
+        let local_response = forward_with_failover(
+            warp::http::Method::POST,
+            "/v1/chat/completions",
+            "",
+            HeaderMap::new(),
+            bytes::Bytes::from_static(br#"{"model":"local-only-expensive","messages":[{"role":"user","content":"hi"}]}"#),
+            &shared,
+        )
+        .await
+        .expect("local and market price rejection");
+        assert_eq!(local_response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(local_response.headers()[crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_USD_HEADER], "5");
+        assert_eq!(local_response.headers()[crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_MODEL_HEADER], "local-only-expensive");
+        assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+
+        local_task.abort();
+        platform_task.abort();
+    }
+
+    #[test]
+    fn market_priority_only_offers_later_shared_units_and_skips_dispatched_fallbacks() {
+        let mut config = default_config();
+        config.platform_priority = Some(2);
+        config.platform_supply_enabled = true;
+        config.prefer_local_supply = true; // legacy value must not override the list
+        let mut later = local_model_channel(&["gemini-4-neon"], "http://127.0.0.1:1/v1");
+        later.id = "later".into();
+        later.v2.local_priority = Some(3);
+        later.share_enabled = true;
+        let mut earlier = later.clone();
+        earlier.id = "earlier".into();
+        earlier.v2.local_priority = Some(1);
+        let mut private = later.clone();
+        private.id = "private".into();
+        private.share_enabled = false;
+        let mut disabled = later.clone();
+        disabled.id = "disabled".into();
+        disabled.enabled = false;
+        config.channels = vec![earlier, later, private, disabled];
+        let mut headers = HeaderMap::new();
+        headers.insert(MARKET_OWN_UNITS_HEADER, "forged".parse().unwrap());
+        headers.insert(MARKET_TRIED_UNITS_HEADER, "forged".parse().unwrap());
+        let market = |cfg: &ClientConfig| platform_request_headers(
+            &headers, cfg, "test-device", PlatformModelRouteMode::ExactOnly, 3,
+        ).unwrap();
+        let sent = market(&config);
+        let expected = supplier_unit_id(&config.client_id, "later");
+        assert_eq!(sent[MARKET_OWN_UNITS_HEADER], expected);
+        assert!(!sent.contains_key(MARKET_TRIED_UNITS_HEADER));
+        let tried = MarketTriedChannels::read(&config, &format!("{expected},forged").parse().unwrap()).unwrap();
+        assert_eq!(tried.0, vec!["later"]);
+        config.platform_priority = Some(4);
+        config.prefer_local_supply = false;
+        assert_eq!(market(&config)[MARKET_OWN_UNITS_HEADER], "none");
+        config.platform_priority = Some(1);
+        config.platform_supply_enabled = false;
+        assert!(!market(&config).contains_key(MARKET_OWN_UNITS_HEADER));
+    }
+
+    #[tokio::test]
+    async fn unified_platform_priority_partitions_local_tiers_and_honors_disable_switch() {
+        use std::sync::atomic::AtomicUsize;
+        let sub_calls = Arc::new(AtomicUsize::new(0));
+        let sub_calls_ref = sub_calls.clone();
+        let sub_upstream = warp::post()
+            .and(warp::path!("v1" / "chat" / "completions"))
+            .map(move || {
+                sub_calls_ref.fetch_add(1, Ordering::SeqCst);
+                warp::reply::json(&serde_json::json!({
+                    "id": "chatcmpl-sub",
+                    "object": "chat.completion",
+                    "model": "gpt-unified",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-sub"}, "finish_reason": "stop"}]
+                }))
+            });
+        let (sub_addr, sub_server) = crate::bind_ephemeral!(sub_upstream, ([127, 0, 0, 1], 0));
+        let sub_task = tokio::spawn(sub_server);
+
+        let fallback_calls = Arc::new(AtomicUsize::new(0));
+        let fallback_calls_ref = fallback_calls.clone();
+        let fallback_upstream = warp::post()
+            .and(warp::path!("v1" / "chat" / "completions"))
+            .map(move || {
+                fallback_calls_ref.fetch_add(1, Ordering::SeqCst);
+                warp::reply::json(&serde_json::json!({
+                    "id": "chatcmpl-fallback",
+                    "object": "chat.completion",
+                    "model": "gpt-unified",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-fallback"}, "finish_reason": "stop"}]
+                }))
+            });
+        let (fallback_addr, fallback_server) =
+            crate::bind_ephemeral!(fallback_upstream, ([127, 0, 0, 1], 0));
+        let fallback_task = tokio::spawn(fallback_server);
+
+        let platform_calls = Arc::new(AtomicUsize::new(0));
+        let platform_calls_ref = platform_calls.clone();
+        let platform_price_reject = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let platform_price_reject_ref = platform_price_reject.clone();
+        let tried = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tried_ref = tried.clone();
+        let platform_upstream = warp::post()
+            .and(warp::path!("_const" / "priced" / "v1" / "chat" / "completions"))
+            .and(warp::header::headers_cloned())
+            .map(move |request: HeaderMap| {
+                platform_calls_ref.fetch_add(1, Ordering::SeqCst);
+                if tried_ref.load(Ordering::SeqCst) {
+                    let mut response = warp::reply::with_status("rejected", StatusCode::SERVICE_UNAVAILABLE).into_response();
+                    response.headers_mut().insert(PLATFORM_MODEL_FALLBACK_SAFE_HEADER, "1".parse().unwrap());
+                    response.headers_mut().insert(MARKET_TRIED_UNITS_HEADER, request[MARKET_OWN_UNITS_HEADER].clone());
+                    return response;
+                }
+                if platform_price_reject_ref.load(Ordering::SeqCst) {
+                    let mut response = warp::reply::with_status(
+                        warp::reply::json(&serde_json::json!({
+                            "error": {
+                                "message": "too expensive",
+                                "type": "invalid_request_error",
+                                "code": "input_price_limit_exceeded"
+                            }
+                        })),
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                    )
+                    .into_response();
+                    let headers = response.headers_mut();
+                    headers.insert(
+                        PLATFORM_ERROR_CODE_HEADER,
+                        "input_price_limit_exceeded".parse().unwrap(),
+                    );
+                    headers.insert(PLATFORM_MODEL_FALLBACK_SAFE_HEADER, "1".parse().unwrap());
+                    headers.insert(PLATFORM_UPSTREAM_ATTEMPTS_USED_HEADER, "0".parse().unwrap());
+                    headers.insert(
+                        crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_USD_HEADER,
+                        "9".parse().unwrap(),
+                    );
+                    headers.insert(
+                        crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_MODEL_HEADER,
+                        "gpt-unified".parse().unwrap(),
+                    );
+                    return response;
+                }
+                warp::reply::json(&serde_json::json!({
+                    "id": "chatcmpl-platform",
+                    "object": "chat.completion",
+                    "model": "gpt-unified",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "from-platform"}, "finish_reason": "stop"}]
+                }))
+                .into_response()
+            });
+        let (platform_addr, platform_server) =
+            crate::bind_ephemeral!(platform_upstream, ([127, 0, 0, 1], 0));
+        let platform_task = tokio::spawn(platform_server);
+
+        let mut sub_channel = local_model_channel(&["gpt-unified"], &format!("http://{sub_addr}/v1"));
+        sub_channel.id = "local-sub".to_string();
+        sub_channel.v2.local_priority = Some(1);
+
+        let mut fallback_channel =
+            local_model_channel(&["gpt-unified"], &format!("http://{fallback_addr}/v1"));
+        fallback_channel.id = "local-fallback".to_string();
+        fallback_channel.share_enabled = true;
+        fallback_channel.v2.local_priority = Some(3);
+        fallback_channel.price_ratio = 0.5;
+        fallback_channel.capability_profiles.push(ChannelCapabilityProfile {
+            protocol: "openai_chat".into(),
+            model_pattern: "gpt-unified".into(),
+            catalog_input_usd_per_1m: Some(2.0),
+            catalog_metadata: true,
+            non_stream_json: true,
+            ..Default::default()
+        });
+
+        let mut config = default_config();
+        config.platform_priority = Some(2);
+        config.platform_supply_enabled = true;
+        config.max_input_price_usd_per_1m = Some(1.0);
+        config.channels = vec![sub_channel, fallback_channel];
+        config.endpoints = vec![Endpoint {
+            server_id: String::new(),
+            name: "platform".to_string(),
+            base_url: format!("http://{platform_addr}"),
+            supplier_ws_url: String::new(),
+            supplier_quic_url: String::new(),
+            enabled: true,
+        }];
+
+        let mut ready = HashMap::new();
+        ready.insert("local-sub".to_string(), true);
+        ready.insert("local-fallback".to_string(), true);
+        let live = Arc::new(crate::config::LiveClientConfig::new(config.clone()));
+        let shared = Arc::new(ProxyShared::with_platform_api_key(
+            config,
+            Client::new(),
+            Arc::new(StdMutex::new("test-device-key".to_string())),
+            live,
+            Arc::new(StdMutex::new(ready)),
+        ));
+        let request_body = bytes::Bytes::from_static(
+            br#"{"model":"gpt-unified","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+
+        // 1. Tier 1 has no known reference price and keeps its position ahead of the market.
+        let r1 = forward_with_failover(
+            warp::http::Method::POST,
+            "/v1/chat/completions",
+            "",
+            HeaderMap::new(),
+            request_body.clone(),
+            &shared,
+        )
+        .await
+        .expect("tier 1 response");
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(sub_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(platform_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Tier 1 unready: routes to Tier 2 (CONST Model Marketplace), NOT Tier 3 (fallback).
+        shared.set_local_channel_ready("local-sub", false);
+        let r2 = forward_with_failover(
+            warp::http::Method::POST,
+            "/v1/chat/completions",
+            "",
+            HeaderMap::new(),
+            request_body.clone(),
+            &shared,
+        )
+        .await
+        .expect("tier 2 response");
+        assert_eq!(r2.status(), StatusCode::OK);
+        assert_eq!(platform_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+
+        // 3. A market price rejection leaves the affordable tier 3 route available.
+        platform_price_reject.store(true, Ordering::SeqCst);
+        let r3 = forward_with_failover(
+            warp::http::Method::POST,
+            "/v1/chat/completions",
+            "",
+            HeaderMap::new(),
+            request_body.clone(),
+            &shared,
+        )
+        .await
+        .expect("tier 3 fallback response");
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(platform_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+
+        // If the same supplier actually ran through the market, a safe
+        // fallback must not dispatch to that channel again on this device.
+        tried.store(true, Ordering::SeqCst);
+        let failed = forward_with_failover(
+            warp::http::Method::POST, "/v1/chat/completions", "", HeaderMap::new(),
+            request_body.clone(), &shared,
+        ).await.unwrap();
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!failed.headers().contains_key(MARKET_TRIED_UNITS_HEADER));
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(platform_calls.load(Ordering::SeqCst), 3);
+        tried.store(false, Ordering::SeqCst);
+
+        // 4. Disabling Model Marketplace (`platform_supply_enabled = false`) skips platform completely.
+        platform_price_reject.store(false, Ordering::SeqCst);
+        shared.live_config.lock().unwrap().platform_supply_enabled = false;
+        let r4 = forward_with_failover(
+            warp::http::Method::POST,
+            "/v1/chat/completions",
+            "",
+            HeaderMap::new(),
+            request_body.clone(),
+            &shared,
+        )
+        .await
+        .expect("platform disabled local-only response");
+        assert_eq!(r4.status(), StatusCode::OK);
+        assert_eq!(platform_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
+
+        // With the market disabled an over-limit local route must stop before dispatch.
+        shared.live_config.lock().unwrap().channels[1].price_ratio = 2.0;
+        let blocked = forward_with_failover(
+            warp::http::Method::POST, "/v1/chat/completions", "", HeaderMap::new(),
+            request_body.clone(), &shared,
+        ).await.unwrap();
+        assert_eq!(blocked.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(blocked.headers()[crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_USD_HEADER], "4");
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
+
+        // A test header cannot enable the market behind the user's back.
+        let mut headers = HeaderMap::new();
+        headers.insert(SKIP_LOCAL_SHORT_CIRCUIT_HEADER, "1".parse().unwrap());
+        let r5 = forward_with_failover(
+            warp::http::Method::POST,
+            "/v1/chat/completions",
+            "",
+            headers,
+            request_body,
+            &shared,
+        )
+        .await
+        .expect("disabled market");
+        assert_eq!(r5.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(platform_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(fallback_calls.load(Ordering::SeqCst), 2);
+
+        sub_task.abort();
+        fallback_task.abort();
+        platform_task.abort();
+    }
+
+    #[tokio::test]
+    async fn input_price_limit_skips_unbilled_input_tokens_and_strips_internal_headers() {
+        let saw_price_header = Arc::new(StdMutex::new(false));
+        let saw_price_header_clone = Arc::clone(&saw_price_header);
+        let upstream = warp::post()
+            .and(warp::path!("v1" / "responses" / "input_tokens"))
+            .and(warp::header::headers_cloned())
+            .map(move |headers: HeaderMap| {
+                if headers.contains_key(crate::local_pricing::MAX_INPUT_PRICE_USD_HEADER) {
+                    *saw_price_header_clone.lock().unwrap() = true;
+                }
+                warp::reply::json(&serde_json::json!({"object": "response.input_tokens", "input_tokens": 12}))
+            });
+        let (addr, server) = crate::bind_ephemeral!(upstream, ([127, 0, 0, 1], 0));
+        let task = tokio::spawn(server);
+
+        let mut config = default_config();
+        config.prefer_local_supply = true;
+        config.max_input_price_usd_per_1m = Some(0.0);
+        let mut channel = local_model_channel(&["gpt-expensive"], &format!("http://{addr}/v1"));
+        channel.id = "local-expensive".to_string();
+        channel.capability_profiles.push(ChannelCapabilityProfile {
+            protocol: "openai_responses".to_string(),
+            model_pattern: "gpt-expensive".to_string(),
+            catalog_input_usd_per_1m: Some(15.0),
+            catalog_metadata: true,
+            non_stream_json: true,
+            ..Default::default()
+        });
+        config.channels = vec![channel];
+        config.endpoints.clear();
+
+        let mut ready = HashMap::new();
+        ready.insert("local-expensive".to_string(), true);
+        let live = Arc::new(crate::config::LiveClientConfig::new(config.clone()));
+        let shared = Arc::new(ProxyShared::with_platform_api_key(
+            config,
+            Client::new(),
+            Arc::new(StdMutex::new(String::new())),
+            live,
+            Arc::new(StdMutex::new(ready)),
+        ));
+
+        let mut incoming_headers = HeaderMap::new();
+        incoming_headers.insert(
+            crate::local_pricing::MAX_INPUT_PRICE_USD_HEADER,
+            "1.5".parse().unwrap(),
+        );
+        let response = forward_with_failover(
+            warp::http::Method::POST,
+            "/v1/responses/input_tokens",
+            "",
+            incoming_headers,
+            bytes::Bytes::from_static(br#"{"model":"gpt-expensive","input":"hello"}"#),
+            &shared,
+        )
+        .await
+        .expect("unbilled input_tokens response");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            !*saw_price_header.lock().unwrap(),
+            "internal price limit header must never be forwarded upstream"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn disabled_platform_supply_preserves_management_api_and_blocks_skip_local_consumer_leak() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let management_auth = Arc::new(StdMutex::new(None::<String>));
+        let management_auth_ref = Arc::clone(&management_auth);
+        let consumer_calls = Arc::new(AtomicUsize::new(0));
+        let consumer_calls_ref = Arc::clone(&consumer_calls);
+
+        let api_me = warp::get()
+            .and(warp::path!("api" / "me"))
+            .and(warp::header::optional::<String>("authorization"))
+            .map(move |auth: Option<String>| {
+                *management_auth_ref.lock().unwrap() = auth;
+                warp::reply::json(&serde_json::json!({"ok": true}))
+            });
+        let chat = warp::post()
+            .and(warp::path!("v1" / "chat" / "completions"))
+            .map(move || {
+                consumer_calls_ref.fetch_add(1, Ordering::SeqCst);
+                warp::reply::with_status("should not be reached", StatusCode::OK)
+            });
+        let (platform_addr, platform_server) =
+            crate::bind_ephemeral!(api_me.or(chat), ([127, 0, 0, 1], 0));
+        let platform_task = tokio::spawn(platform_server);
+
+        let mut config = default_config();
+        config.platform_supply_enabled = false;
+        config.channels.clear();
+        config.endpoints = vec![Endpoint {
+            server_id: "platform-1".to_string(),
+            name: "platform".to_string(),
+            enabled: true,
+            base_url: format!("http://{platform_addr}"),
+            supplier_ws_url: String::new(),
+            supplier_quic_url: String::new(),
+        }];
+        let live = Arc::new(crate::config::LiveClientConfig::new(config.clone()));
+        let shared = Arc::new(ProxyShared::with_platform_api_key(
+            config,
+            Client::new(),
+            Arc::new(StdMutex::new("sk-platform-token".to_string())),
+            live,
+            Arc::new(StdMutex::new(HashMap::new())),
+        ));
+
+        // Management /api/* traffic must still authenticate against platform when marketplace is disabled.
+        let mgmt_resp = forward_with_failover(
+            warp::http::Method::GET,
+            "/api/me",
+            "",
+            HeaderMap::new(),
+            bytes::Bytes::new(),
+            &shared,
+        )
+        .await
+        .expect("management api response");
+        assert_eq!(mgmt_resp.status(), StatusCode::OK);
+        assert_eq!(
+            management_auth.lock().unwrap().as_deref(),
+            Some("Bearer sk-platform-token")
+        );
+
+        // Consumer request with X-Const-Api-Skip-Local: 1 must NOT leak to platform when disabled.
+        let mut skip_headers = HeaderMap::new();
+        skip_headers.insert(SKIP_LOCAL_SHORT_CIRCUIT_HEADER, "1".parse().unwrap());
+        let consumer_resp = forward_with_failover(
+            warp::http::Method::POST,
+            "/v1/chat/completions",
+            "",
+            skip_headers,
+            bytes::Bytes::from_static(br#"{"model":"gpt-6","messages":[{"role":"user","content":"hi"}]}"#),
+            &shared,
+        )
+        .await
+        .expect("disabled platform consumer response");
+        assert_eq!(consumer_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            consumer_calls.load(Ordering::SeqCst),
+            0,
+            "consumer request must never reach platform endpoints when platform_supply_enabled=false"
+        );
+
+        platform_task.abort();
+    }
+
+    #[tokio::test]
+    async fn after_platform_local_resource_owner_continuation_routes_locally_without_hitting_platform() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let platform_calls = Arc::new(AtomicUsize::new(0));
+        let platform_calls_ref = Arc::clone(&platform_calls);
+        let platform_upstream = warp::post()
+            .and(warp::path!("v1" / "responses"))
+            .map(move || {
+                platform_calls_ref.fetch_add(1, Ordering::SeqCst);
+                warp::reply::with_status(
+                    warp::reply::json(&serde_json::json!({"error": {"message": "unknown response"}})),
+                    StatusCode::BAD_REQUEST,
+                )
+            });
+        let (platform_addr, platform_server) =
+            crate::bind_ephemeral!(platform_upstream, ([127, 0, 0, 1], 0));
+        let platform_task = tokio::spawn(platform_server);
+
+        let local_calls = Arc::new(AtomicUsize::new(0));
+        let local_calls_ref = Arc::clone(&local_calls);
+        let local_upstream = warp::post()
+            .and(warp::path!("v1" / "responses"))
+            .map(move || {
+                local_calls_ref.fetch_add(1, Ordering::SeqCst);
+                warp::reply::json(&serde_json::json!({
+                    "id": "resp_local_turn_2",
+                    "object": "response",
+                    "status": "completed",
+                    "output": []
+                }))
+            });
+        let (local_addr, local_server) =
+            crate::bind_ephemeral!(local_upstream, ([127, 0, 0, 1], 0));
+        let local_task = tokio::spawn(local_server);
+
+        let mut config = default_config();
+        config.platform_priority = Some(1);
+        config.platform_supply_enabled = true;
+        let mut after_channel =
+            openai_api_channel("ch-after", "gpt-6", &format!("http://{local_addr}/v1"));
+        after_channel.v2.local_priority = Some(2);
+        config.channels = vec![after_channel];
+        config.endpoints = vec![Endpoint {
+            server_id: "platform-1".to_string(),
+            name: "platform".to_string(),
+            enabled: true,
+            base_url: format!("http://{platform_addr}"),
+            supplier_ws_url: String::new(),
+            supplier_quic_url: String::new(),
+        }];
+
+        let mut ready = HashMap::new();
+        ready.insert("ch-after".to_string(), true);
+        let live = Arc::new(crate::config::LiveClientConfig::new(config.clone()));
+        let shared = Arc::new(ProxyShared::with_platform_api_key(
+            config,
+            Client::new(),
+            Arc::new(StdMutex::new("sk-platform-token".to_string())),
+            live,
+            Arc::new(StdMutex::new(ready)),
+        ));
+        shared
+            .local_resource_owners
+            .bind_many(vec![LocalResourceOwner {
+                key: LocalResourceOwnerKey {
+                    surface: crate::surface::ApiSurface::OpenAi,
+                    resource_type: "response".into(),
+                    resource_id: "resp_local_turn_1".into(),
+                },
+                channel_id: "ch-after".into(),
+                route_model: "gpt-6".into(),
+                updated_at_unix: now_unix(),
+            }])
+            .await
+            .expect("bind local resource owner");
+
+        let resp = forward_with_failover(
+            warp::http::Method::POST,
+            "/v1/responses",
+            "",
+            HeaderMap::new(),
+            bytes::Bytes::from_static(
+                br#"{"model":"gpt-6","previous_response_id":"resp_local_turn_1","input":"continue"}"#,
+            ),
+            &shared,
+        )
+        .await
+        .expect("local resource continuation response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            platform_calls.load(Ordering::SeqCst),
+            0,
+            "local-owned continuation must not leak to platform even when channel is AfterPlatform"
+        );
+
+        {
+            let mut current = shared.live_config.lock().unwrap();
+            current.max_input_price_usd_per_1m = Some(1.0);
+            current.channels[0].capability_profiles.push(ChannelCapabilityProfile {
+                model_pattern: "gpt-6".into(),
+                catalog_input_usd_per_1m: Some(4.0),
+                ..Default::default()
+            });
+        }
+        let blocked = forward_with_failover(
+            warp::http::Method::POST, "/v1/responses", "", HeaderMap::new(),
+            bytes::Bytes::from_static(
+                br#"{"model":"gpt-6","previous_response_id":"resp_local_turn_1","input":"continue"}"#,
+            ), &shared,
+        ).await.unwrap();
+        assert_eq!(blocked.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(blocked.headers()[crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_USD_HEADER], "4");
+        assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(platform_calls.load(Ordering::SeqCst), 0);
+
+        platform_task.abort();
+        local_task.abort();
+    }
+
+    #[tokio::test]
+    async fn web_search_endpoints_require_owner_and_eligible_routes_regardless_of_skill_installation() {
+        let mut cfg=default_config();
+        cfg.api_key="fixture-owner".into();
+        cfg.channels.clear();
+        let shared=Arc::new(ProxyShared::from_config(cfg,Client::new()));
+        let proxy=warp::method().and(warp::path::full()).and(optional_raw_query())
+            .and(warp::header::headers_cloned()).and(warp::body::bytes())
+            .and(with_shared(shared.clone())).and_then(proxy_request);
+        let send = |path: &str, key: &str, query: &str| warp::test::request().method("POST")
+            .path(path).header("x-api-key", key).json(&serde_json::json!({"query":query}));
+        for skill in [false, true] {
+            shared.live_config.lock().unwrap().configure_search_skill = skill;
+            let path = crate::web_search::SUPPLIER_PATH;
+            assert_eq!(send(path, "fixture-owner", "test").reply(&proxy).await.status(), 503);
+            assert_eq!(send(path, "not-owner", "test").reply(&proxy).await.status(), 403);
+            assert_eq!(send("/__const/agy-search", "fixture-owner", "test").reply(&proxy).await.status(), 404);
+        }
+    }
+
+    fn claude_web_search_helper(stream: bool) -> serde_json::Value {
+        serde_json::json!({
+            "model":"gemini-4-neon","stream":stream,"max_tokens":32000,
+            "system":[{"type":"text","text":"You run a web search for another Claude model, which is waiting on the result."}],
+            "messages":[{"role":"user","content":[{"type":"text","text":"Perform a web search for the query: mock query"}]}],
+            "tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}],
+            "tool_choice":{"type":"auto"}
+        })
+    }
+
+    #[tokio::test]
+    async fn claude_web_search_helper_only_converts_preflight_refusal_after_routing() {
+        use std::sync::atomic::AtomicUsize;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let calls = requests.clone();
+        let platform = warp::post().and(warp::path!("_const" / "priced" / "anthropic" / "v1" / "messages"))
+            .and(warp::body::bytes())
+            .map(move |_: bytes::Bytes| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let mut reply = error_response(StatusCode::UNPROCESSABLE_ENTITY, "unsupported hosted tool");
+                for (name, value) in [(PLATFORM_ERROR_CODE_HEADER, "capability_mismatch"),
+                    (PLATFORM_UPSTREAM_ATTEMPTS_USED_HEADER, "0"), (PLATFORM_MODEL_FALLBACK_SAFE_HEADER, "1")] {
+                    reply.headers_mut().insert(name, value.parse().unwrap());
+                }
+                reply
+            });
+        let (addr, server) = crate::bind_ephemeral!(platform, ([127,0,0,1],0));
+        let task = tokio::spawn(server);
+        let mut cfg = default_config();
+        cfg.api_key = "fixture-owner".into();
+        cfg.configure_search_skill = false;
+        cfg.account_device_api_key = "fixture-platform".into();
+        cfg.channels.clear();
+        cfg.allow_model_substitution = false;
+        cfg.max_input_price_usd_per_1m = Some(0.1);
+        cfg.endpoints = vec![Endpoint {
+            server_id:String::new(), name:"fixture".into(), base_url:format!("http://{addr}"),
+            supplier_ws_url:String::new(),supplier_quic_url:String::new(),enabled:true,
+        }];
+        let shared = Arc::new(ProxyShared::from_config(normalize_config(cfg), Client::new()));
+        let proxy = warp::method().and(warp::path::full()).and(optional_raw_query())
+            .and(warp::header::headers_cloned()).and(warp::body::bytes())
+            .and(with_shared(shared)).and_then(proxy_request);
+        let send = |body: &serde_json::Value| warp::test::request()
+            .method("POST").path("/anthropic/v1/messages?beta=true")
+            .header("x-api-key", "fixture-owner").header("user-agent","claude-cli/2.1.348 (external, sdk-cli)")
+            .json(body);
+        let mut helper = claude_web_search_helper(true);
+        // A restricted query cannot be widened to a public search, even on preflight failure.
+        helper["tools"][0]["allowed_domains"] = serde_json::json!(["example.test"]);
+        let response = send(&helper).reply(&proxy).await;
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(response.status(), StatusCode::OK, "code={:?}, attempts={:?} safe={:?}",
+            response.headers().get(PLATFORM_ERROR_CODE_HEADER), response.headers().get(PLATFORM_UPSTREAM_ATTEMPTS_USED_HEADER),
+            response.headers().get(PLATFORM_MODEL_FALLBACK_SAFE_HEADER));
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        let events = std::str::from_utf8(response.body()).unwrap().lines()
+            .filter_map(|s| s.strip_prefix("data: "))
+            .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap()).collect::<Vec<_>>();
+        assert_eq!(events.iter().map(|e| e["type"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["message_start","content_block_start","content_block_delta","content_block_stop",
+             "content_block_start","content_block_stop","message_delta","message_stop"]);
+        assert_eq!(events[1]["content_block"]["id"], events[4]["content_block"]["tool_use_id"]);
+        assert_eq!(events[2]["delta"]["partial_json"], r#"{"query":"mock query"}"#);
+        assert_eq!(events[4]["content_block"]["content"]["error_code"], "unavailable");
+        assert_eq!(events[6]["usage"]["output_tokens"], 0);
+        helper["stream"] = false.into();
+        let response = send(&helper).reply(&proxy).await;
+        let message: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(message["content"][1]["content"]["type"],"web_search_tool_result_error");
+        assert_eq!(message["usage"]["server_tool_use"]["web_search_requests"],0);
+        helper["system"] = serde_json::json!([{"type":"text","text":"normal agent"}]);
+        assert_eq!(send(&helper).reply(&proxy).await.status(), 422);
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_cli_web_search_keeps_private_context_out_and_preserves_grounding() {
+        use crate::web_search::{Hit, SearchResults};
+        let path = "/gemini/v1beta/models/gemini-4-neon:generateContent";
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", "GeminiCLI/0.1".parse().unwrap());
+        let refusal = agent_search::record_unused_budget(
+            &warp::http::Method::POST, path, &headers,
+            Ok(crate::local_pricing::build_input_price_limit_response(
+                path,"gemini-4-neon",0.1,1.2,"gemini-4-neon",7.0)),
+        ).unwrap();
+        let req = serde_json::json!({
+            "contents":[{"role":"user","parts":[{"text":"public query"}]}],
+            "tools":[{"googleSearch":{}}],"systemInstruction":{"parts":[{"text":"private fixture"}]}
+        });
+        let classify = |body:&serde_json::Value| agent_search::refused_helper(&headers,&body.to_string().into(),&refusal);
+        assert!(agent_search::gemini_query(&HeaderMap::new(),&req).is_none());
+        for (key,value) in [
+            ("contents",serde_json::json!([req["contents"][0],req["contents"][0]])),
+            ("tools",serde_json::json!([{"googleSearch":{"excludeDomains":["example.test"]}}])),
+            ("tools",serde_json::json!([{"googleSearch":{}},{"googleMaps":{}}])),
+            ("cachedContent",serde_json::json!("private")),
+        ] {
+            let mut other=req.clone();
+            other[key]=value;
+            assert!(classify(&other).is_none(),"{key}");
+            assert!(agent_search::missed_helper(&warp::http::Method::POST, path, &headers, &other.to_string().into()).is_none());
+        }
+        let reply=classify(&req).unwrap().resolve(async |q: &str| {
+            assert_eq!(q,"public query");
+            Ok(SearchResults {source:"mock".into(),results:vec![Hit{
+                source:"mock".into(),title:"Demo".into(),url:"https://example.test/".into(),snippet:"excerpt".into(),
+            }]})
+        }).await;
+        assert_eq!(reply.status(),StatusCode::OK);
+        let raw=http_body_util::BodyExt::collect(reply.into_body()).await.unwrap().to_bytes();
+        let response:serde_json::Value=serde_json::from_slice(&raw).unwrap();
+        assert!(!response.to_string().contains("private fixture"));
+        let candidate=&response["candidates"][0];
+        assert_eq!(candidate["groundingMetadata"]["groundingChunks"][0]["web"]["uri"],"https://example.test/");
+        assert!(candidate["content"]["parts"][0]["text"].as_str().unwrap().contains("excerpt"));
+        assert_eq!(response["usageMetadata"]["totalTokenCount"],0);
+    }
+
+    #[tokio::test]
+    async fn claude_web_search_local_results_match_stream_and_json_without_replaying_model() {
+        use crate::web_search::{Hit, SearchResults};
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", "claude-cli/2.1.353".parse().unwrap());
+        let path = "/anthropic/v1/messages";
+        let refusal = agent_search::record_unused_budget(
+            &warp::http::Method::POST, path, &headers,
+            Ok(crate::local_pricing::build_input_price_limit_response(
+                path, "gemini-4-neon", 0.1, 1.2, "gemini-4-neon", 7.0)),
+        ).unwrap();
+        let classify = |request: serde_json::Value| {
+            agent_search::refused_helper(&headers, &request.to_string().into(), &refusal).unwrap()
+        };
+        let lookup = async |query: &str| {
+            assert_eq!(query, "mock query");
+            Ok(SearchResults { source: "mock".into(), results: vec![Hit {
+                source: "mock".into(), title: "Example".into(), url: "https://example.test/".into(), snippet: "网页摘录".into(),
+            }] })
+        };
+        let bytes = async |reply: warp::reply::Response| {
+            assert_eq!(reply.status(), 200);
+            http_body_util::BodyExt::collect(reply.into_body()).await.unwrap().to_bytes()
+        };
+        let body = bytes(classify(claude_web_search_helper(false)).resolve(lookup).await).await;
+        let msg: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let blocks = &msg["content"];
+        assert_eq!(blocks[0]["id"], blocks[1]["tool_use_id"]);
+        assert_eq!(blocks[1]["content"], serde_json::json!([{
+            "type":"web_search_result","title":"Example","url":"https://example.test/"
+        }]));
+        assert!(blocks[2]["text"].as_str().unwrap().contains("网页摘录"));
+        assert_eq!(msg["usage"]["server_tool_use"]["web_search_requests"], 0);
+        assert_eq!(msg["stop_reason"], "end_turn");
+        let body = bytes(classify(claude_web_search_helper(true)).resolve(lookup).await).await;
+        let events = std::str::from_utf8(&body).unwrap().lines()
+            .filter_map(|s| s.strip_prefix("data: "))
+            .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap()).collect::<Vec<_>>();
+        assert_eq!(events[1]["content_block"]["id"], events[4]["content_block"]["tool_use_id"]);
+        assert_eq!(events[4]["content_block"]["content"], blocks[1]["content"]);
+        assert_eq!(events[6]["content_block"]["type"], "text");
+        assert_eq!(events[7]["delta"]["text"], blocks[2]["text"]);
+        assert_eq!(events[8]["type"], "content_block_stop");
+        assert_eq!(events[9]["delta"]["stop_reason"], "end_turn");
+        assert_eq!(events[10]["type"], "message_stop");
+
+        for restriction in [
+            serde_json::json!({"blocked_domains":["example.test"]}),
+            serde_json::json!({"allowed_domains":["example.test"]}),
+            serde_json::json!({"max_uses":0}),
+            serde_json::json!({"user_location":{"country":"CA"}}),
+        ] {
+            let mut helper = claude_web_search_helper(false);
+            helper["tools"][0].as_object_mut().unwrap().extend(restriction.as_object().unwrap().clone());
+            let reply = classify(helper).resolve(async |_| panic!("unexpected network search")).await;
+            let msg: serde_json::Value = serde_json::from_slice(&bytes(reply).await).unwrap();
+            assert_eq!(msg["content"][1]["content"]["error_code"], "unavailable");
+        }
+        let reply = classify(claude_web_search_helper(false))
+            .resolve(async |_| Err("offline".into())).await;
+        let msg: serde_json::Value = serde_json::from_slice(&bytes(reply).await).unwrap();
+        assert_eq!(msg["content"][1]["content"]["error_code"], "unavailable");
+    }
+
+    #[test]
+    fn claude_web_search_does_not_hide_main_turns_forced_tools_or_post_dispatch_errors() {
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", "claude-cli/2.1.348".parse().unwrap());
+        let path = "/anthropic/v1/messages";
+        let req = claude_web_search_helper(true);
+        let eligible = |request: &serde_json::Value, response: &warp::reply::Response| {
+            agent_search::refused_helper(&headers, &request.to_string().into(), response).is_some()
+        };
+        let preflight = |result| agent_search::record_unused_budget(
+            &warp::http::Method::POST, path, &headers, result).unwrap();
+        let missed = |request: &serde_json::Value| {
+            agent_search::missed_helper(&warp::http::Method::POST, path, &headers, &request.to_string().into()).is_some()
+        };
+        assert!(missed(&req));
+        for (field, value) in [
+            ("allowed_domains", serde_json::json!(["example.test"])),
+            ("blocked_domains", serde_json::json!(["example.test"])),
+            ("user_location", serde_json::json!({"type":"approximate","city":"Berlin"})),
+        ] {
+            let mut restricted = req.clone();
+            restricted["tools"][0][field] = value;
+            assert!(!missed(&restricted));
+        }
+        let mut price = crate::local_pricing::build_input_price_limit_response(
+            path,"gemini-4-neon",0.1,1.2,"gemini-4-neon",7.0);
+        assert!(!eligible(&req, &price));
+        price = preflight(Ok(price));
+        assert!(eligible(&req, &price));
+        for (key, value) in [
+            ("tool_choice", serde_json::json!({"type":"tool","name":"web_search"})),
+            ("tools", serde_json::json!([{"name":"WebSearch","input_schema":{"type":"object"}}])),
+            ("tools", serde_json::json!([req["tools"][0],{"name":"Read","input_schema":{}}])),
+            ("messages", serde_json::json!([req["messages"][0],req["messages"][0]])),
+            ("system", serde_json::json!([])),
+        ] {
+            let mut changed = req.clone();
+            changed[key] = value;
+            assert!(!eligible(&changed,&price), "{key}");
+            assert!(!missed(&changed), "{key}");
+        }
+        let mut refusal = preflight(Ok(error_response(StatusCode::UNPROCESSABLE_ENTITY, "other 422")));
+        assert!(!eligible(&req,&refusal));
+        refusal.headers_mut().insert(PLATFORM_ERROR_CODE_HEADER, "capability_mismatch".parse().unwrap());
+        refusal.headers_mut().insert(PLATFORM_MODEL_FALLBACK_SAFE_HEADER,"1".parse().unwrap());
+        assert!(!eligible(&req,&refusal));
+        refusal.headers_mut().insert(PLATFORM_UPSTREAM_ATTEMPTS_USED_HEADER,"1".parse().unwrap());
+        assert!(!eligible(&req,&refusal));
+        refusal.headers_mut().insert(PLATFORM_UPSTREAM_ATTEMPTS_USED_HEADER,"0".parse().unwrap());
+        assert!(eligible(&req, &refusal));
+        let other = agent_search::record_unused_budget(
+            &warp::http::Method::POST, path, &HeaderMap::new(),
+            Ok(crate::local_pricing::build_input_price_limit_response(
+                path,"gemini-4-neon",0.1,1.2,"gemini-4-neon",7.0))).unwrap();
+        assert!(!eligible(&req, &other));
+        let mut payload = serde_json::json!({
+            "error_kind":"capability_mismatch", "safe_to_retry_other_channel":true
+        });
+        // Even a valid local refusal must not hide a previous upstream attempt.
+        assert!(!eligible(&req, &proxy_execution_error_response(&anyhow!(payload.to_string()))));
+        assert!(eligible(&req, &preflight(Err(anyhow!(payload.to_string())))));
+        payload[crate::supplier::EXECUTION_EVIDENCE_FIELD] = serde_json::json!({"upstream_attempted":true});
+        assert!(!eligible(&req, &preflight(Err(anyhow!(payload.to_string())))));
+        let mut local = error_response(StatusCode::UNPROCESSABLE_ENTITY,"local");
+        local.extensions_mut().insert(LocalCapabilityMismatch);
+        assert!(!eligible(&req,&local));
+        local.extensions_mut().insert(LocalRetryBudgetExempt {channel_admission:false});
+        assert!(!eligible(&req,&local));
+        local = preflight(Ok(local));
+        assert!(eligible(&req,&local));
+        local.extensions_mut().insert(LocalRetryForbidden);
+        assert!(!eligible(&req,&local));
+    }
+
+    #[tokio::test]
+    async fn codex_implicit_web_search_strips_for_non_openai_and_falls_back_on_openai_422() {
+        use warp::Filter;
+
+        // Unit checks for vendor detection and tool_choice preservation.
+        assert!(crate::tool_model_metadata::catalog_model_is_openai("gpt-6.2-astra"));
+        assert!(crate::tool_model_metadata::catalog_model_is_openai("gpt-5.4-preview"));
+        assert!(crate::tool_model_metadata::catalog_model_is_openai("o3-mini"));
+        assert!(crate::tool_model_metadata::catalog_model_is_openai("openai/custom"));
+        assert!(!crate::tool_model_metadata::catalog_model_is_openai("claude-opus-5-5"));
+        assert!(!crate::tool_model_metadata::catalog_model_is_openai("gemini-4-neon"));
+        assert!(!crate::tool_model_metadata::catalog_model_is_openai("custom-third-party"));
+
+        let mut forced = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "tools": [{"type": "web_search"}],
+            "tool_choice": {"type": "web_search"}
+        });
+        assert!(!strip_codex_implicit_web_search_value(&mut forced));
+        assert_eq!(forced["tools"].as_array().unwrap().len(), 1);
+
+        let mut required_only_search = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "tools": [{"type": "web_search"}],
+            "tool_choice": "required"
+        });
+        assert!(!strip_codex_implicit_web_search_value(&mut required_only_search));
+        assert_eq!(required_only_search["tools"].as_array().unwrap().len(), 1);
+
+        let mut sole_search_auto = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "tools": [{"type": "web_search"}],
+            "parallel_tool_calls": true
+        });
+        assert!(strip_codex_implicit_web_search_value(&mut sole_search_auto));
+        assert!(sole_search_auto.get("tools").is_none());
+        assert!(sole_search_auto.get("parallel_tool_calls").is_none());
+
+        // Verify fallback safety gate across local and platform scopes:
+        // LocalRetryForbidden, pricing_not_supported 422, post-dispatch platform 422, and plain 503 never replay.
+        let mut forbidden_422 = error_response(StatusCode::UNPROCESSABLE_ENTITY, "post-dispatch 422");
+        forbidden_422.extensions_mut().insert(LocalRetryForbidden);
+        assert!(!response_allows_codex_web_search_fallback(
+            ModelSupplyScope::Local(LocalPriorityBand::All),
+            &forbidden_422
+        ));
+
+        let mut local_cap_422 = error_response(StatusCode::UNPROCESSABLE_ENTITY, "capability mismatch");
+        local_cap_422.extensions_mut().insert(LocalCapabilityMismatch);
+        assert!(response_allows_codex_web_search_fallback(
+            ModelSupplyScope::Local(LocalPriorityBand::All),
+            &local_cap_422
+        ));
+
+        let mut pricing_422 = error_response(StatusCode::UNPROCESSABLE_ENTITY, "no pricing");
+        pricing_422.headers_mut().insert(
+            PLATFORM_ERROR_CODE_HEADER,
+            warp::http::HeaderValue::from_static("pricing_not_supported"),
+        );
+        pricing_422.headers_mut().insert(
+            PLATFORM_MODEL_ROUTE_MODE_APPLIED_HEADER,
+            warp::http::HeaderValue::from_static("exact-only"),
+        );
+        pricing_422.headers_mut().insert(
+            PLATFORM_MODEL_FALLBACK_SAFE_HEADER,
+            warp::http::HeaderValue::from_static("1"),
+        );
+        assert!(!response_allows_codex_web_search_fallback(
+            ModelSupplyScope::Platform,
+            &pricing_422
+        ));
+
+        let mut unsafe_platform_422 = error_response(StatusCode::UNPROCESSABLE_ENTITY, "post-dispatch");
+        unsafe_platform_422.headers_mut().insert(
+            PLATFORM_MODEL_ROUTE_MODE_APPLIED_HEADER,
+            warp::http::HeaderValue::from_static("exact-only"),
+        );
+        assert!(!response_allows_codex_web_search_fallback(
+            ModelSupplyScope::Platform,
+            &unsafe_platform_422
+        ));
+
+        let mut safe_platform_422 = error_response(StatusCode::UNPROCESSABLE_ENTITY, "capability mismatch");
+        safe_platform_422.headers_mut().insert(
+            PLATFORM_MODEL_ROUTE_MODE_APPLIED_HEADER,
+            warp::http::HeaderValue::from_static("exact-only"),
+        );
+        safe_platform_422.headers_mut().insert(
+            PLATFORM_MODEL_FALLBACK_SAFE_HEADER,
+            warp::http::HeaderValue::from_static("1"),
+        );
+        assert!(!response_allows_codex_web_search_fallback(
+            ModelSupplyScope::Platform, &safe_platform_422
+        ));
+        safe_platform_422.headers_mut().insert(
+            PLATFORM_ERROR_CODE_HEADER,
+            warp::http::HeaderValue::from_static("capability_mismatch"),
+        );
+        assert!(response_allows_codex_web_search_fallback(
+            ModelSupplyScope::Platform,
+            &safe_platform_422
+        ));
+
+        let plain_503 = error_response(StatusCode::SERVICE_UNAVAILABLE, "upstream overloaded");
+        assert!(!response_allows_codex_web_search_fallback(
+            ModelSupplyScope::Platform,
+            &plain_503
+        ));
+        assert!(!response_allows_codex_web_search_fallback(
+            ModelSupplyScope::Local(LocalPriorityBand::All),
+            &plain_503
+        ));
+
+        let mut no_route_503 = error_response(StatusCode::SERVICE_UNAVAILABLE, "no route");
+        no_route_503.extensions_mut().insert(LocalNoMatchingRoute);
+        assert!(response_allows_codex_web_search_fallback(
+            ModelSupplyScope::Local(LocalPriorityBand::All),
+            &no_route_503
+        ));
+
+        let mut mixed_allowed = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "tools": [
+                {"type": "function", "name": "shell"},
+                {"type": "web_search_preview"}
+            ],
+            "tool_choice": {
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [
+                    {"type": "function", "name": "shell"},
+                    {"type": "web_search_preview"}
+                ]
+            },
+            "include": ["web_search_call.action.sources", "reasoning.encrypted_content"]
+        });
+        assert!(strip_codex_implicit_web_search_value(&mut mixed_allowed));
+        assert_eq!(mixed_allowed["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(mixed_allowed["tool_choice"]["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            mixed_allowed["include"],
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
+
+        // End-to-end HTTP proxy checks.
+        let seen = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+        let reject_openai_web_search = Arc::new(AtomicBool::new(false));
+        let seen_filter = seen.clone();
+        let reject_filter = reject_openai_web_search.clone();
+        let upstream = warp::post()
+            .and(warp::path!("v1" / "responses"))
+            .and(warp::header::headers_cloned())
+            .and(warp::body::bytes())
+            .map(move |headers: warp::http::HeaderMap, raw: bytes::Bytes| {
+                let decoded = if headers.contains_key(warp::http::header::CONTENT_ENCODING) {
+                    crate::outgoing_secrets::decoded_prompt(&headers, &raw).unwrap()
+                } else {
+                    raw
+                };
+                let body: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+                seen_filter.lock().unwrap().push(body.clone());
+                let has_web_search = body
+                    .get("tools")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|tools| tools.iter().any(tool_entry_is_codex_web_search));
+                if reject_filter.load(Ordering::SeqCst) && has_web_search {
+                    let mut response = error_response(StatusCode::UNPROCESSABLE_ENTITY, "unsupported request");
+                    if body["input"] != "unrelated rejection" {
+                        response.headers_mut().insert(PLATFORM_ERROR_CODE_HEADER, "capability_mismatch".parse().unwrap());
+                        response.headers_mut().insert(PLATFORM_MODEL_FALLBACK_SAFE_HEADER, "1".parse().unwrap());
+                        if body["input"] == "attempts exhausted" {
+                            response.headers_mut().insert(PLATFORM_UPSTREAM_ATTEMPTS_USED_HEADER, "3".parse().unwrap());
+                        }
+                    }
+                    return response;
+                }
+                warp::reply::json(&serde_json::json!({
+                    "id": "resp_ok",
+                    "object": "response",
+                    "status": "completed",
+                    "model": body["model"],
+                    "output": []
+                }))
+                .into_response()
+            });
+        let (address, server) = crate::bind_ephemeral!(upstream, ([127, 0, 0, 1], 0));
+        let task = tokio::spawn(server);
+
+        let mut cfg = default_config();
+        cfg.api_key = "test-owner-key".into();
+        cfg.account_device_api_key = "test-platform-key".into();
+        cfg.protect_outgoing_secrets = false;
+        cfg.channels.clear();
+        cfg.endpoints = vec![Endpoint {
+            server_id: String::new(),
+            name: "platform".into(),
+            base_url: format!("http://{address}"),
+            supplier_ws_url: String::new(),
+            supplier_quic_url: String::new(),
+            enabled: true,
+        }];
+        let shared = Arc::new(ProxyShared::from_config(normalize_config(cfg), Client::new()));
+        let proxy = warp::method()
+            .and(warp::path::full())
+            .and(optional_raw_query())
+            .and(warp::header::headers_cloned())
+            .and(warp::body::bytes())
+            .and(with_shared(shared))
+            .and_then(proxy_request);
+
+        let codex_post = |body: &serde_json::Value| {
+            warp::test::request()
+                .method("POST")
+                .path("/v1/responses")
+                .header("authorization", "Bearer test-owner-key")
+                .header("content-type", "application/json")
+                .header("originator", "Codex Desktop")
+                .header("user-agent", "Codex Desktop/0.177.1 (Windows 11; x86_64) unknown")
+                .json(body)
+        };
+
+        // 1. Native Codex + non-OpenAI model proactively strips implicit web_search before upstream.
+        let claude_req = serde_json::json!({
+            "model": "claude-opus-5-5",
+            "input": "hello",
+            "tools": [
+                {"type": "function", "name": "shell"},
+                {"type": "web_search", "external_web_access": true}
+            ],
+            "include": ["web_search_call.action.sources", "reasoning.encrypted_content"]
+        });
+        let r1 = codex_post(&claude_req).reply(&proxy).await;
+        assert_eq!(r1.status(), 200);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(
+            seen.lock().unwrap()[0]["tools"],
+            serde_json::json!([{"type": "function", "name": "shell"}])
+        );
+        assert_eq!(
+            seen.lock().unwrap()[0]["include"],
+            serde_json::json!(["reasoning.encrypted_content"])
+        );
+
+        // 2. Native Codex + OpenAI model preserves web_search when upstream supports it.
+        seen.lock().unwrap().clear();
+        let openai_req = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "input": "hello",
+            "tools": [
+                {"type": "function", "name": "shell"},
+                {"type": "web_search", "external_web_access": true}
+            ],
+            "include": ["web_search_call.action.sources"]
+        });
+        let r2 = codex_post(&openai_req).reply(&proxy).await;
+        assert_eq!(r2.status(), 200);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(seen.lock().unwrap()[0]["tools"].as_array().unwrap().len(), 2);
+
+        // 3. Native Codex + OpenAI model falls back once without web_search after 422 capability_mismatch.
+        seen.lock().unwrap().clear();
+        reject_openai_web_search.store(true, Ordering::SeqCst);
+        let r3 = codex_post(&openai_req).reply(&proxy).await;
+        assert_eq!(r3.status(), 200);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(seen.lock().unwrap()[0]["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            seen.lock().unwrap()[1]["tools"],
+            serde_json::json!([{"type": "function", "name": "shell"}])
+        );
+        assert!(seen.lock().unwrap()[1].get("include").is_none());
+
+        // 4. Compressed (gzip) OpenAI POST /v1/responses still enters fidelity stages and falls back on 422.
+        {
+            use std::io::Write;
+            seen.lock().unwrap().clear();
+            reject_openai_web_search.store(true, Ordering::SeqCst);
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gzip.write_all(openai_req.to_string().as_bytes()).unwrap();
+            let r_gz = warp::test::request()
+                .method("POST")
+                .path("/v1/responses")
+                .header("authorization", "Bearer test-owner-key")
+                .header("content-type", "application/json")
+                .header("content-encoding", "gzip")
+                .header("originator", "Codex Desktop")
+                .header("user-agent", "Codex Desktop/0.177.1 (Windows 11; x86_64) unknown")
+                .body(gzip.finish().unwrap())
+                .reply(&proxy)
+                .await;
+            assert_eq!(r_gz.status(), 200);
+            assert_eq!(seen.lock().unwrap().len(), 2);
+            assert_eq!(
+                seen.lock().unwrap()[1]["tools"],
+                serde_json::json!([{"type": "function", "name": "shell"}])
+            );
+        }
+
+        for input in ["unrelated rejection", "attempts exhausted"] {
+            seen.lock().unwrap().clear();
+            let mut rejected = openai_req.clone();
+            rejected["input"] = input.into();
+            let response = codex_post(&rejected).reply(&proxy).await;
+            assert_eq!(response.status(), 422);
+            assert_eq!(seen.lock().unwrap().len(), 1, "{input}");
+        }
+
+        // 5. Non-Codex caller retains web_search even on non-OpenAI models.
+        seen.lock().unwrap().clear();
+        reject_openai_web_search.store(false, Ordering::SeqCst);
+        let r4 = warp::test::request()
+            .method("POST")
+            .path("/v1/responses")
+            .header("authorization", "Bearer test-owner-key")
+            .header("content-type", "application/json")
+            .json(&claude_req)
+            .reply(&proxy)
+            .await;
+        assert_eq!(r4.status(), 200);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(seen.lock().unwrap()[0]["tools"].as_array().unwrap().len(), 2);
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_implicit_web_search_preserves_local_priority_and_forced_search() {
+        use warp::Filter;
+
+        let seen_chat = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+        let seen_filter = seen_chat.clone();
+        let chat_upstream = warp::post()
+            .and(warp::path!("v1" / "chat" / "completions"))
+            .and(warp::body::json())
+            .map(move |body: serde_json::Value| {
+                seen_filter.lock().unwrap().push(body.clone());
+                warp::reply::json(&serde_json::json!({
+                    "id": "chatcmpl_codex_retry",
+                    "object": "chat.completion",
+                    "model": body["model"],
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop"
+                    }]
+                }))
+            });
+        // The first local channel can run this model, but its Chat wire cannot
+        // represent hosted search. Don't skip it for the metered market.
+        let market_calls = Arc::new(StdMutex::new(Vec::new()));
+        let calls = market_calls.clone();
+        let market = warp::post()
+            .and(warp::path!("v1" / "responses"))
+            .and(warp::body::json())
+            .map(move |body: serde_json::Value| {
+                calls.lock().unwrap().push(body["tool_choice"].clone());
+                warp::reply::json(&serde_json::json!({
+                    "id": "resp_market", "object": "response", "status": "completed",
+                    "model": body["model"], "output": []
+                }))
+            });
+        let (address, server) = crate::bind_ephemeral!(chat_upstream.or(market), ([127, 0, 0, 1], 0));
+        let task = tokio::spawn(server);
+
+        let mut cfg = default_config();
+        cfg.api_key = "test-owner-key".into();
+        cfg.account_device_api_key = "test-platform-key".into();
+        cfg.platform_priority = Some(2);
+        cfg.platform_supply_enabled = true;
+        cfg.endpoints = vec![Endpoint {
+            server_id: String::new(),
+            name: "platform".into(),
+            base_url: format!("http://{address}"),
+            supplier_ws_url: String::new(),
+            supplier_quic_url: String::new(),
+            enabled: true,
+        }];
+        cfg.protect_outgoing_secrets = false;
+        cfg.allow_model_substitution = true;
+        let mut chat_channel =
+            local_model_channel(&["gpt-6.2-astra"], &format!("http://{address}/v1"));
+        chat_channel.v2.local_priority = Some(1);
+        let ready_id = chat_channel.id.clone();
+        cfg.channels = vec![chat_channel];
+
+        let mut ready = HashMap::new();
+        ready.insert(ready_id, true);
+        let cfg = normalize_config(cfg);
+        let live = Arc::new(crate::config::LiveClientConfig::new(cfg.clone()));
+        let platform_key = Arc::new(StdMutex::new(cfg.account_device_api_key.clone()));
+        let shared = Arc::new(ProxyShared::with_platform_api_key(
+            cfg,
+            Client::new(),
+            platform_key,
+            live,
+            Arc::new(StdMutex::new(ready)),
+        ));
+        let proxy = warp::method()
+            .and(warp::path::full())
+            .and(optional_raw_query())
+            .and(warp::header::headers_cloned())
+            .and(warp::body::bytes())
+            .and(with_shared(shared))
+            .and_then(proxy_request);
+
+        let req_body = serde_json::json!({
+            "model": "gpt-6.2-astra",
+            "input": "hello",
+            "tools": [
+                {"type": "function", "name": "shell", "parameters": {"type": "object"}},
+                {"type": "web_search", "external_web_access": true}
+            ],
+            "include": ["web_search_call.action.sources"]
+        });
+        let resp = warp::test::request()
+            .method("POST")
+            .path("/v1/responses")
+            .header("authorization", "Bearer test-owner-key")
+            .header("content-type", "application/json")
+            .header("originator", "Codex Desktop")
+            .header("user-agent", "Codex Desktop/0.177.1 (Windows 11; x86_64) unknown")
+            .json(&req_body)
+            .reply(&proxy)
+            .await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "local chat-only exact model should succeed after stripping implicit web_search: {}",
+            String::from_utf8_lossy(resp.body())
+        );
+        assert!(
+            market_calls.lock().unwrap().is_empty(),
+            "implicit search skipped local priority"
+        );
+        {
+            let calls = seen_chat.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["tools"].as_array().unwrap().len(), 1);
+            assert_eq!(calls[0]["tools"][0]["function"]["name"], "shell");
+        }
+
+        let mut forced = req_body;
+        forced["tool_choice"] = serde_json::json!({"type": "web_search"});
+        let response = warp::test::request()
+            .method("POST")
+            .path("/v1/responses")
+            .header("authorization", "Bearer test-owner-key")
+            .header("originator", "Codex Desktop")
+            .header("user-agent", "Codex Desktop/0.177.1")
+            .json(&forced)
+            .reply(&proxy)
+            .await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(*market_calls.lock().unwrap(), vec![forced["tool_choice"].clone()]);
+        assert_eq!(seen_chat.lock().unwrap().len(), 1);
+
+        // No search tool is removed in this case. Compressed input must still
+        // reach the exact local model rather than falling through to the market.
+        use std::io::Write;
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(br#"{"model":"gpt-6.2-astra","input":"hi"}"#).unwrap();
+        let compressed = warp::test::request()
+            .method("POST")
+            .path("/v1/responses")
+            .header("authorization", "Bearer test-owner-key")
+            .header("content-type", "application/json")
+            .header("content-encoding", "gzip")
+            .header("originator", "Codex Desktop")
+            .header("user-agent", "Codex Desktop/0.177.1")
+            .body(gzip.finish().unwrap())
+            .reply(&proxy)
+            .await;
+        assert_eq!(compressed.status(), 200);
+        let calls = seen_chat.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| call["model"] == "gpt-6.2-astra"));
+
+        task.abort();
     }

@@ -1,7 +1,7 @@
 //! Identity of the official OpenCode client at OpenCode's inference API.
 //!
 //! The Console subscription adapter speaks for OpenCode, not for CONST. Its
-//! requests carry the captured 1.19.0 User-Agent, OpenCode-shaped session and
+//! requests carry the 1.19.6 protocol-specific User-Agent, OpenCode-shaped session and
 //! turn IDs, and no `x-session-affinity`/`X-Session-Id`. Free-model requests
 //! retain the previously measured streaming and `bash`/`read` declarations.
 //! These declarations do not install tools or grant execution permissions.
@@ -20,9 +20,12 @@ use std::{
 
 pub(crate) mod transport;
 
-/// Captured from OpenCode 1.19.0; revalidated with the current free-tier contract.
+// One released CLI bundles distinct provider-utils versions for each API.
+// Chat is also the default for catalog and control requests.
 pub(crate) const USER_AGENT_VALUE: &str =
-    "opencode/1.19.0 ai-sdk/provider-utils/4.0.23 runtime/bun/1.3.14";
+    "opencode/1.19.6 ai-sdk/provider-utils/4.0.23 runtime/bun/1.4.4";
+const RESPONSES_USER_AGENT: &str = "opencode/1.19.6 ai-sdk/provider-utils/4.0.40 runtime/bun/1.4.4";
+const MESSAGES_USER_AGENT: &str = "opencode/1.19.6 ai-sdk/provider-utils/4.0.46 runtime/bun/1.4.4";
 pub(crate) const SESSION_HEADER: &str = "x-opencode-session";
 pub(crate) const SESSION_ID_HEADER: &str = "x-opencode-session-id";
 const REQUEST_HEADER: &str = "x-opencode-request";
@@ -56,8 +59,17 @@ static ID_CLOCK: OnceLock<Mutex<(i64, u64)>> = OnceLock::new();
 /// Make one Console request look like OpenCode's own. A caller's valid
 /// OpenCode session is kept; otherwise the cache identity is mapped to a
 /// stable OpenCode-shaped session so a conversation keeps its routing.
-pub(crate) fn apply_headers(headers: &mut HeaderMap, session_seed: Option<&str>) {
-    headers.insert(USER_AGENT, HeaderValue::from_static(USER_AGENT_VALUE));
+pub(crate) fn apply_headers(
+    headers: &mut HeaderMap,
+    session_seed: Option<&str>,
+    protocol: Option<ProtocolKind>,
+) {
+    let user_agent = match protocol {
+        Some(ProtocolKind::OpenAiResponses) => RESPONSES_USER_AGENT,
+        Some(ProtocolKind::AnthropicMessages) => MESSAGES_USER_AGENT,
+        _ => USER_AGENT_VALUE,
+    };
+    headers.insert(USER_AGENT, HeaderValue::from_static(user_agent));
     headers.remove("x-session-affinity");
     headers.remove("x-session-id");
 
@@ -398,7 +410,7 @@ mod tests {
         headers.insert("x-session-affinity", HeaderValue::from_static("affinity"));
         headers.insert("X-Session-Id", HeaderValue::from_static("session"));
 
-        apply_headers(&mut headers, Some("conversation-a"));
+        apply_headers(&mut headers, Some("conversation-a"), None);
 
         assert_eq!(headers[USER_AGENT], USER_AGENT_VALUE);
         assert!(!headers.contains_key("x-session-affinity"));
@@ -417,17 +429,17 @@ mod tests {
     #[test]
     fn conversation_session_is_stable_and_new_turns_get_new_request_ids() {
         let mut first = headers();
-        apply_headers(&mut first, Some("conversation-a"));
+        apply_headers(&mut first, Some("conversation-a"), None);
         let session = first[SESSION_HEADER].clone();
         let request = first[REQUEST_HEADER].clone();
 
         let mut second = headers();
-        apply_headers(&mut second, Some("conversation-a"));
+        apply_headers(&mut second, Some("conversation-a"), None);
         assert_eq!(second[SESSION_HEADER], session);
         assert_ne!(second[REQUEST_HEADER], request);
 
         let mut other = headers();
-        apply_headers(&mut other, Some("conversation-b"));
+        apply_headers(&mut other, Some("conversation-b"), None);
         assert_ne!(other[SESSION_HEADER], session);
     }
 
@@ -437,7 +449,7 @@ mod tests {
         let caller = format!("ses_{:012x}{}", 0x1234, "a".repeat(14));
         headers.insert(SESSION_HEADER, HeaderValue::from_str(&caller).unwrap());
 
-        apply_headers(&mut headers, Some("conversation-a"));
+        apply_headers(&mut headers, Some("conversation-a"), None);
 
         assert_eq!(headers[SESSION_HEADER], caller);
         assert_eq!(headers[SESSION_ID_HEADER], caller);
@@ -454,7 +466,7 @@ mod tests {
             headers.insert(SESSION_HEADER, parent.parse().unwrap());
             headers.insert(SESSION_ID_HEADER, child.parse().unwrap());
             headers.insert("x-opencode-parent-session-id", parent.parse().unwrap());
-            apply_headers(&mut headers, Some("must-not-replace-native"));
+            apply_headers(&mut headers, Some("must-not-replace-native"), None);
             assert_eq!(headers[SESSION_HEADER], parent);
             assert_eq!(headers[SESSION_ID_HEADER], child);
             assert_eq!(headers["x-opencode-parent-session-id"], parent);
@@ -467,6 +479,7 @@ mod tests {
         apply_headers(
             &mut headers,
             Some("c1_0123456789abcdef0123456789abcdef01234567"),
+            None,
         );
         let session = headers[SESSION_HEADER].to_str().unwrap();
         assert!(has_id_shape(session, SESSION_PREFIX));
@@ -740,7 +753,7 @@ mod tests {
         let mut headers = headers();
         headers.insert(SESSION_HEADER, parent.parse().unwrap());
         headers.insert(SESSION_ID_HEADER, child.parse().unwrap());
-        apply_headers(&mut headers, None);
+        apply_headers(&mut headers, None, None);
         let body = r#"{ "messages":[], "stream":false, "tools":[{"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{}}}}],"tool_choice":"required" }"#;
         let adjusted = apply_free_tier_body_contract(ProtocolKind::OpenAiChat, body.as_bytes())
             .unwrap()

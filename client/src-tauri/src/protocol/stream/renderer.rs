@@ -34,6 +34,7 @@ pub(crate) struct StreamRenderer {
     tool_arguments: BTreeMap<u32, String>,
     block_text: BTreeMap<u32, String>,
     reasoning_summaries: BTreeMap<u32, BTreeMap<u32, String>>,
+    started_reasoning_summaries: HashSet<(u32, u32)>,
     block_artifacts: BTreeMap<u32, Vec<(ArtifactKind, Value)>>,
     done_blocks: HashSet<u32>,
     response_output: BTreeMap<u32, Value>,
@@ -62,6 +63,7 @@ impl StreamRenderer {
             tool_arguments: BTreeMap::new(),
             block_text: BTreeMap::new(),
             reasoning_summaries: BTreeMap::new(),
+            started_reasoning_summaries: HashSet::new(),
             block_artifacts: BTreeMap::new(),
             done_blocks: HashSet::new(),
             response_output: BTreeMap::new(),
@@ -546,6 +548,18 @@ impl StreamRenderer {
     }
 
     fn reasoning_delta(&mut self, index: u32, text: &str, output: &mut Vec<u8>) {
+        // Responses clients (including Codex) display reasoning from summary
+        // parts by default and only expose raw reasoning_text under an opt-in
+        // flag. Map foreign single-stream reasoning into summary_index 0 while
+        // keeping same-protocol Responses raw reasoning faithful.
+        if self.protocol == ProtocolKind::OpenAiResponses
+            && self.source_protocol != Some(ProtocolKind::OpenAiResponses)
+        {
+            if !text.is_empty() {
+                self.reasoning_summary_delta(index, 0, text, output);
+            }
+            return;
+        }
         self.block_text.entry(index).or_default().push_str(text);
         let wire_index = self.wire_index(index);
         if self.protocol == ProtocolKind::AnthropicMessages
@@ -569,7 +583,13 @@ impl StreamRenderer {
             ProtocolKind::OpenAiResponses => named_event(
                 output,
                 "response.reasoning_text.delta",
-                json!({"type":"response.reasoning_text.delta","output_index":wire_index,"delta":text}),
+                json!({
+                    "type":"response.reasoning_text.delta",
+                    "item_id":self.responses_item_id(index),
+                    "output_index":wire_index,
+                    "content_index":0,
+                    "delta":text
+                }),
             ),
             ProtocolKind::AnthropicMessages => named_event(
                 output,
@@ -585,19 +605,36 @@ impl StreamRenderer {
 
     fn reasoning_summary_delta(&mut self, index: u32, part: u32, text: &str, output: &mut Vec<u8>) {
         if self.protocol == ProtocolKind::OpenAiResponses {
+            let wire_index = self.wire_index(index);
+            let item_id = self.responses_item_id(index);
+            if self.started_reasoning_summaries.insert((index, part)) {
+                named_event(
+                    output,
+                    "response.reasoning_summary_part.added",
+                    json!({
+                        "type":"response.reasoning_summary_part.added",
+                        "item_id":item_id,
+                        "output_index":wire_index,
+                        "summary_index":part,
+                        "part":{"type":"summary_text","text":""}
+                    }),
+                );
+            }
             self.reasoning_summaries
                 .entry(index)
                 .or_default()
                 .entry(part)
                 .or_default()
                 .push_str(text);
-            let wire_index = self.wire_index(index);
             named_event(
                 output,
                 "response.reasoning_summary_text.delta",
                 json!({
-                    "type":"response.reasoning_summary_text.delta","output_index":wire_index,
-                    "summary_index":part,"delta":text
+                    "type":"response.reasoning_summary_text.delta",
+                    "item_id":item_id,
+                    "output_index":wire_index,
+                    "summary_index":part,
+                    "delta":text
                 }),
             );
         } else {
@@ -848,10 +885,52 @@ impl StreamRenderer {
                     })
                 }
                 ContentBlockKind::Reasoning => {
+                    let summaries = self.reasoning_summaries.remove(&index).unwrap_or_default();
+                    let mut summary = Vec::with_capacity(summaries.len());
+                    for (part_index, summary_text) in summaries {
+                        self.started_reasoning_summaries
+                            .remove(&(index, part_index));
+                        let part = json!({"type":"summary_text","text":summary_text});
+                        named_event(
+                            output,
+                            "response.reasoning_summary_text.done",
+                            json!({
+                                "type":"response.reasoning_summary_text.done",
+                                "item_id":item_id,
+                                "output_index":wire_index,
+                                "summary_index":part_index,
+                                "text":summary_text
+                            }),
+                        );
+                        named_event(
+                            output,
+                            "response.reasoning_summary_part.done",
+                            json!({
+                                "type":"response.reasoning_summary_part.done",
+                                "item_id":item_id,
+                                "output_index":wire_index,
+                                "summary_index":part_index,
+                                "part":part
+                            }),
+                        );
+                        summary.push(part);
+                    }
+                    if !text.is_empty() {
+                        named_event(
+                            output,
+                            "response.reasoning_text.done",
+                            json!({
+                                "type":"response.reasoning_text.done",
+                                "item_id":item_id,
+                                "output_index":wire_index,
+                                "content_index":0,
+                                "text":text
+                            }),
+                        );
+                    }
                     let mut item = json!({
                         "id":item_id,"type":"reasoning","status":"completed",
-                        "summary":self.reasoning_summaries.remove(&index).unwrap_or_default()
-                            .into_values().map(|text| json!({"type":"summary_text","text":text})).collect::<Vec<_>>()
+                        "summary":summary
                     });
                     if !text.is_empty() {
                         item["content"] = json!([{"type":"reasoning_text","text":text}]);

@@ -121,7 +121,6 @@ describe("ConnectionGuideModal", () => {
     expect(media.nextElementSibling).toBeNull();
     expect(media).not.toHaveAttribute("open");
     await user.click(within(media).getByText("媒体生成"));
-    expect(within(media).getByText(/只查目录，不生成/)).toBeVisible();
     const manualSetup = within(media).getByText(tr("access.guide.mediaApiTitle"));
     expect(manualSetup.closest("details")).not.toHaveAttribute("open");
     await user.click(manualSetup);
@@ -152,32 +151,21 @@ describe("ConnectionGuideModal", () => {
     expect(within(media).getByRole("button", { name: "复制图片命令用法" })).toBeVisible();
   });
 
-  it.each(["zh-CN", "en-US"] as const)("copies exactly the visible media example in %s", async (language) => {
+  it.each(["zh-CN", "en-US"] as const)("links to the media skill without duplicating its examples in %s", async (language) => {
     await changeAppLanguage(language);
     const user = userEvent.setup();
     const props = guideProps();
-    const { rerender } = render(<ConnectionGuideModal {...props} />);
+    render(<ConnectionGuideModal {...props} />);
     const media = within(screen.getByRole("group", { name: tr("access.guide.mediaTitle") }));
     await user.click(media.getByText(tr("access.guide.mediaTitle")));
     expect(media.getByRole("heading", { name: tr("access.guide.mediaChatTitle") })).toBeVisible();
+    for (const kind of ["discover", "generate", "edit", "video", "speech", "music"] as const) {
+      expect(media.queryByText(tr(`access.guide.prompts.${kind}`))).not.toBeInTheDocument();
+    }
     const settingsLabel = tr("access.guide.mediaSkillSettings", { setting: tr("access.toolImageSkill") });
     await user.click(media.getByRole("button", { name: settingsLabel }));
     expect(props.onOpenMediaSkillSettings).toHaveBeenCalledOnce();
     expect(props.onCopy).not.toHaveBeenCalled();
-
-    for (const kind of ["discover", "generate", "edit", "video", "speech", "music"] as const) {
-      const label = tr(`access.guide.promptLabels.${kind}`);
-      const prompt = tr(`access.guide.prompts.${kind}`);
-      const field = `guide-prompt-${kind}` as const;
-      const row = media.getByText(prompt).closest("dd")!;
-      const button = within(row).getByRole("button", { name: tr("access.guide.copyPrompt", { label }) });
-      await user.click(button);
-      expect(props.onCopy).toHaveBeenLastCalledWith(field, label, prompt);
-      expect(prompt).not.toContain(props.apiKey);
-      rerender(<ConnectionGuideModal {...props} copiedField={field} />);
-      expect(media.getByRole("button", { name: tr("common.copied") })).toBe(button);
-    }
-    expect(props.onCopy).toHaveBeenCalledTimes(6);
   });
 
   it("keeps discovery copy labels localized and derives URLs from the current base addresses", async () => {

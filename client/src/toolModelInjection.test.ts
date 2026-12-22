@@ -21,7 +21,6 @@ describe("tool model injection rules", () => {
     for (const id of ["claude", "claude-desktop", "claude-science", "gemini", "hermes", "copilot", "open-interpreter", "anythingllm", "open-design", "vibe-trading"] as const) {
       expect(toolSupportsModelInjectionSelection(TOOL_CATALOG[id]), id).toBe(false);
     }
-    // Codex's native source is separately excluded by the configuration caller.
     for (const id of ["codex", "trae", "workbuddy", "workbuddy-ai", "opencode"] as const) {
       expect(toolSupportsModelInjectionSelection(TOOL_CATALOG[id]), id).toBe(true);
     }

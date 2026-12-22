@@ -6,9 +6,8 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-// Ordinary catalogs follow their sync policy. Share only the exceptions with
-// frontend bulk sync: Claude's compatible aliases need the full snapshot, while
-// Codex loads a snapshot only when its optional CONST catalog is selected.
+// Ordinary catalogs follow their sync policy. Claude Desktop needs the full
+// snapshot for its compatible aliases, even with recommendation filtering.
 static SELECTION_OVERRIDES: LazyLock<HashMap<&str, bool>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../tool-model-injection-overrides.json"))
         .expect("bundled tool model injection overrides must be valid")
@@ -36,7 +35,12 @@ impl ToolModelInjectionSettings {
         tool: &str,
         payload: &serde_json::Value,
     ) -> Result<Vec<ToolModelInfo>, String> {
-        let models = crate::tool_model_metadata::tool_models_from_response(payload);
+        let mut models = crate::tool_model_metadata::tool_models_from_response(payload);
+        if tool == "codex" {
+            // A restricted list containing only incompatible models is empty,
+            // not a discovery outage that permits reuse of a wider catalog.
+            models.retain(crate::tool_config::codex_catalog_model_eligible);
+        }
         if self.all_models || !applies_to(tool) {
             return Ok(models);
         }
@@ -212,8 +216,8 @@ mod tests {
             serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
         assert_eq!(restored.tool_model_injection, config.tool_model_injection);
         assert_eq!(
-            restored.allow_model_equivalence,
-            config.allow_model_equivalence
+            restored.allow_model_substitution,
+            config.allow_model_substitution
         );
     }
 

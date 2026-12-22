@@ -306,6 +306,7 @@ fn insert_codex_response_header_if_absent(
 }
 
 pub(crate) async fn send_openai_subscription_response_request(
+    capacity: &mut crate::upstream_transport::capacity_retry::CapacityRetry,
     client: &Client,
     channel: &ChannelConfig,
     url: &str,
@@ -338,7 +339,7 @@ pub(crate) async fn send_openai_subscription_response_request(
     } else {
         return Err(anyhow!("OpenAI subscription request body was not encoded"));
     };
-    let resp = crate::upstream_transport::send(request).await?;
+    let resp = Box::pin(capacity.send(request, None)).await?;
     if !grok {
         crate::detection::observe_openai_subscription_response_headers(channel, resp.headers());
     }
@@ -368,7 +369,7 @@ pub(crate) async fn send_openai_subscription_response_request(
     } else {
         return Err(anyhow!("OpenAI subscription request body was not encoded"));
     };
-    let response = crate::upstream_transport::send(request).await?;
+    let response = Box::pin(capacity.send(request, None)).await?;
     if !grok {
         crate::detection::observe_openai_subscription_response_headers(channel, response.headers());
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -481,10 +482,13 @@ async fn send_claude_subscription_response(
 ) -> Result<ClaudeSubscriptionResponse> {
     let mut body = claude_subscription_fast_policy(body, channel.subscription.claude_fast_enabled)?;
     let mut refreshed = false;
+    let mut capacity = crate::upstream_transport::capacity_retry::CapacityRetry::for_inference(
+        !url.contains("/count_tokens"),
+    );
     loop {
-        let response = send_claude_request(
+        let response = Box::pin(capacity.run(|| send_claude_request(
             client, channel, url, &token, body.clone(), request_headers,
-        ).await?;
+        ))).await?;
         crate::detection::observe_claude_subscription_response_headers(channel, response.headers());
         if response.status() == reqwest::StatusCode::UNAUTHORIZED && !refreshed {
             let _ = response.text().await;

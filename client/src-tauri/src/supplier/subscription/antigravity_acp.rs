@@ -1,3 +1,68 @@
+async fn supplier_public_search(
+    config: &SupplierConfig,
+    model: &str,
+    query: &str,
+    body: &str,
+    gemini: bool,
+    outbound: Option<(&SupplierOutbound, &str)>,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>> {
+    use crate::proxy::agent_search;
+    let started_at = Instant::now();
+    let search = crate::web_search::shared_search(
+        &serde_json::json!({"query":query,"sources":"auto"}), config.use_system_proxy,
+    ).await;
+    let empty = search.is_none();
+    let (mime, data) = if gemini {
+        agent_search::gemini_response(model, query, search)
+    } else {
+        agent_search::wire_response(model, query, outbound.is_some(), search)
+    };
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::CONTENT_TYPE, reqwest::header::HeaderValue::from_static(mime));
+    if empty {
+        // Older clients still receive a complete protocol-native unavailable result.
+        headers.insert(agent_search::PUBLIC_SEARCH_MISS, reqwest::header::HeaderValue::from_static("1"));
+    }
+    // A web lookup did not run a model. Explicit zeroes prevent estimated billing.
+    let usage = SupplierUpstreamUsage {
+        input_tokens: Some(0),
+        output_tokens: Some(0),
+        ..SupplierUpstreamUsage::new("gemini_native")
+    };
+    let mut payload = subscription_wire_response_payload_with_header_map(
+        200, mime, if outbound.is_some() { String::new() } else { data.clone() }, &headers, true,
+    );
+    payload.insert("upstream_model".into(), model.into());
+    payload.insert("upstream_transport".into(), "public_search".into());
+    payload.insert("response_body_bytes".into(), data.len().into());
+    attach_upstream_usage(&mut payload, Some(&usage));
+    if let Some((sender, id)) = outbound {
+        let _ = append_subscription_wire_audit(
+            config,
+            "/anthropic/v1/messages",
+            body,
+            &payload,
+            started_at.elapsed(),
+        );
+        let mut started = false;
+        send_subscription_stream_chunk(
+            sender,
+            id,
+            200,
+            &headers,
+            &mut started,
+            &[],
+            data.as_bytes(),
+        )
+        .await?;
+        finish_subscription_stream(sender, id, 200, &headers, &mut started, &[], Some(&usage))
+            .await?;
+        Ok(None)
+    } else {
+        Ok(Some(payload))
+    }
+}
+
 fn agy_local_failure(status: u16, code: &str, message: &str, prompt_dispatched: bool) -> serde_json::Map<String, serde_json::Value> {
     let mut payload = subscription_error_response(status, code, message);
     payload.insert("failure_stage".into(), "local_admission".into());
@@ -28,6 +93,7 @@ async fn forward_antigravity_acp(
     path: &str,
     body: &str,
     cache_identity: Option<&str>,
+    request_headers: Option<&reqwest::header::HeaderMap>,
     outbound: Option<(&SupplierOutbound, &str)>,
 ) -> Result<Option<serde_json::Map<String, serde_json::Value>>> {
     use crate::antigravity_cli::{
@@ -64,6 +130,24 @@ async fn forward_antigravity_acp(
         &channel,
         requested_model_from_body_or_path(body, path).as_deref(),
     );
+    // A standalone search on a live shared route needs only public sources.
+    // Never open an ACP session or load a subscription account for it.
+    let gemini = mounted.ends_with(":generateContent") && outbound.is_none() && body.contains("googleSearch");
+    if (gemini || mounted == "/anthropic/v1/messages" && body.contains("web_search_20250305"))
+        && http_usage::INGRESS.try_with(|value| *value == "supplier_agent").unwrap_or(false)
+        && crate::runtime::supplier_search_enabled(config)
+        && let Ok(req) = serde_json::from_str::<Value>(body)
+    {
+        let query = if gemini {
+            request_headers.and_then(|h| crate::proxy::agent_search::gemini_query(h, &req))
+                .and_then(|q| crate::web_search::public_query(q).ok())
+        } else {
+            crate::proxy::agent_search::supplier_query(&req)
+        };
+        if let Some(query) = query {
+            return supplier_public_search(config, &model, &query, body, gemini, outbound).await;
+        }
+    }
     let converted = upstream_request_for_api_format_with_profiles_report(
         "gemini_native",
         path,
@@ -113,8 +197,9 @@ async fn forward_antigravity_acp(
         inbound_sse_stream_converter(&converted.inbound_protocol, "gemini_native", &model)?
             .with_tool_mapping(converted.tool_mapping.clone());
     let contents = gemini["contents"].as_array().expect("validated agy conversation");
-    let continuation = Continuation::new(cache_identity, &channel, &model, &converted.inbound_protocol,
-        &prompt, contents, body);
+    let selection = crate::antigravity_models::requested_acp_model(&model, body)?;
+    let continuation = Continuation::new(cache_identity, &channel, &selection, &converted.inbound_protocol,
+        &prompt, contents);
     let tools = ToolCatalog::new(std::mem::take(&mut prompt.tools));
     // Count the complete conversation before dropping a resumed prefix. Only the
     // catalog actually advertised to agy consumes its initial declaration budget.
@@ -159,8 +244,7 @@ async fn forward_antigravity_acp(
             return Ok(Some(agy_context_rejection(&error.to_string(), &converted.inbound_protocol)));
         }
     };
-    let selection = session.choose_model(&model, body).await;
-    let selected = match selection {
+    let selected = match session.choose_model(&selection).await {
         Ok(selected) if !prompt.has_image || session.images => selected,
         Ok(_) => {
             session.close_after_turn(false).await;
@@ -177,7 +261,7 @@ async fn forward_antigravity_acp(
         }
     };
     let upstream_model = selected.id;
-    if selected.hide_thoughts {
+    if selection.disabled {
         // The shared Gemini converter describes a native HTTP approximation.
         // For ACP, report the setting actually available on this account.
         faults.retain(|fault| fault.code != "reasoning_disable_approximated");

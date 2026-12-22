@@ -6,7 +6,15 @@ import { emptyConfig } from "./appHelpers";
 import { emptyAccountStatus } from "./account/accountTypes";
 import { sourceDriverById, sourceDriverInitialChannelV5 } from "./sourceDrivers";
 import type { ToolApplyResult } from "./appTypes";
-import { toolHasManagedConfig } from "./toolMenuPresentation";
+import {
+  TOOL_PROTOCOL_SELECTIONS_STORAGE_KEY,
+  toolHasManagedConfig,
+} from "./toolMenuPresentation";
+import {
+  CLAUDE_DESKTOP_MODEL_MAPPING_KEY,
+  CLAUDE_MODEL_SETTINGS_KEY,
+  DEFAULT_CLAUDE_MODEL_SETTINGS,
+} from "./claudeModelSettings";
 import { DEFAULT_VISIBLE_TOOL_IDS, type ToolCatalogId } from "./toolCatalog";
 import { LEGACY_TOOL_VISIBILITY_STORAGE_KEY, TOOL_ORDER_STORAGE_KEY, TOOL_VISIBILITY_STORAGE_KEY } from "./toolVisibility";
 import { i18n } from "./i18n";
@@ -40,6 +48,9 @@ describe("shared tool program selection", () => {
     localStorage.removeItem(TOOL_VISIBILITY_STORAGE_KEY);
     localStorage.removeItem(LEGACY_TOOL_VISIBILITY_STORAGE_KEY);
     localStorage.removeItem(TOOL_ORDER_STORAGE_KEY);
+    localStorage.removeItem(CLAUDE_MODEL_SETTINGS_KEY);
+    localStorage.removeItem(CLAUDE_DESKTOP_MODEL_MAPPING_KEY);
+    localStorage.removeItem(TOOL_PROTOCOL_SELECTIONS_STORAGE_KEY);
     vi.stubGlobal("__TAURI_INTERNALS__", {});
     vi.mocked(invoke).mockReset().mockImplementation(async (command, args) => {
       if (command === "get_config") return {
@@ -81,6 +92,10 @@ describe("shared tool program selection", () => {
     vi.unstubAllGlobals();
     localStorage.removeItem(TOOL_VISIBILITY_STORAGE_KEY);
     localStorage.removeItem(TOOL_ORDER_STORAGE_KEY);
+    localStorage.removeItem(CLAUDE_MODEL_SETTINGS_KEY);
+    localStorage.removeItem(CLAUDE_DESKTOP_MODEL_MAPPING_KEY);
+    localStorage.removeItem("const-api:codex-model-source:v1");
+    localStorage.removeItem(TOOL_PROTOCOL_SELECTIONS_STORAGE_KEY);
   });
 
   it("shares an on-demand model snapshot between the guide, tool settings and compatibility editor", async () => {
@@ -195,7 +210,7 @@ describe("shared tool program selection", () => {
     setVisibleTools([]);
     const base = vi.mocked(invoke).getMockImplementation()!;
     vi.mocked(invoke).mockImplementation(async (command, args) => {
-      if (command === "check_tool_config") return configStatus("codex", true, { codex_model_source: "const" });
+      if (command === "check_tool_config") return configStatus("codex", true, { model_sync_policy: "catalog" });
       return base(command, args);
     });
     const { result } = renderHook(() => useAppController());
@@ -205,7 +220,65 @@ describe("shared tool program selection", () => {
     act(() => result.current.showToolCard("codex"));
     await waitFor(() => expect(result.current.toolConfigChecking).toBe(false));
     expect(checkedTools()).toEqual(["codex"]);
-    expect(result.current.codexModelSource).toBe("const");
+    expect(result.current.toolConfigStatuses.codex?.already_configured).toBe(true);
+  });
+
+  it.each([false, true])("launch refreshes Codex without a source choice (catalog installed: %s)", async (installed) => {
+    setVisibleTools(["codex"]);
+    localStorage.setItem("const-api:codex-model-source:v1", "codex");
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    let injected = installed;
+    const status = () => configStatus("codex", injected, {
+      model_sync_policy: "catalog", has_managed_config: "true", program_located: "true",
+      codex_model_source: injected ? "const" : "codex",
+    });
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "check_tool_config") return status();
+      if (command === "execute_tool_config_operation") {
+        injected = true;
+        return { result: configStatus("codex", installed, {
+          ...status().details,
+          configuration_changed: String(!installed),
+          restart_command: "launched",
+          restart_launcher_path: "Codex",
+        }) };
+      }
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.toolConfigStatuses.codex?.already_configured).toBe(installed));
+    expect(vi.mocked(invoke).mock.calls.some(([command]) => command === "execute_tool_config_operation")).toBe(false);
+    await act(() => result.current.useTool("codex", "Codex"));
+    const applies = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "execute_tool_config_operation");
+    expect(applies).toHaveLength(1);
+    expect(applies[0][1]).toMatchObject({ tool: "codex", action: "apply", restart: true, protocol: "openai_responses" });
+    expect(applies[0][1]).not.toHaveProperty("codexModelSource");
+    expect(result.current.toolConfigStatuses.codex?.already_configured).toBe(true);
+    expect(result.current.confirmDialog).toBeNull();
+    expect(result.current.toast?.tone).toBe("success");
+  });
+
+  it.each([
+    ["TOOL_CONFIG_MODEL_REFRESH_USE_EXISTING: Codex", true],
+    ["TOOL_MODEL_INJECTION_EMPTY", false],
+  ] as const)("respects the Codex launch recovery decision for %s", async (error, canStart) => {
+    setVisibleTools(["codex"]);
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "check_tool_config") return configStatus("codex", false, {
+        model_sync_policy: "catalog", has_managed_config: "true", program_located: "true",
+      });
+      if (command === "execute_tool_config_operation") throw new Error(error);
+      if (command === "start_tool_program") return "Codex";
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.toolConfigStatuses.codex).toBeDefined());
+    await act(() => result.current.useTool("codex", "Codex"));
+    const starts = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "start_tool_program");
+    expect(starts).toHaveLength(canStart ? 1 : 0);
+    expect(result.current.toast?.tone).toBe(canStart ? "info" : "error");
+    if (!canStart) expect(result.current.toast?.text).toContain(i18n.t("errors.codes.tool_model_injection_empty"));
   });
 
   it.each([
@@ -353,7 +426,6 @@ describe("shared tool program selection", () => {
       const { result } = renderHook(() => useAppController());
       await waitFor(() => expect(result.current.toolConfigChecking).toBe(false));
       expect(new Set(checkedTools())).toEqual(new Set(visible));
-      act(() => result.current.changeCodexModelSource("const"));
       const base = vi.mocked(invoke).getMockImplementation()!;
       const releases: Record<string, (status: ToolApplyResult) => void> = {};
       vi.mocked(invoke).mockClear().mockImplementation(async (command, args) => {
@@ -368,11 +440,10 @@ describe("shared tool program selection", () => {
       expect(checkedTools()).toEqual(dependencies);
       expect(result.current.toolConfigChecking).toBe(true);
       await act(async () => {
-        for (const tool of dependencies) releases[tool](configStatus(tool, true, { codex_model_source: "codex" }));
+        for (const tool of dependencies) releases[tool](configStatus(tool, true));
         await refresh;
       });
       expect(result.current.toolConfigChecking).toBe(false);
-      expect(result.current.codexModelSource).toBe("const");
       expect(vi.mocked(invoke).mock.calls.every(([command]) => command === "check_tool_config")).toBe(true);
     },
   );
@@ -487,6 +558,7 @@ describe("shared tool program selection", () => {
   it("saves injection preferences alone and syncs owned catalogs using applied, not draft, selections", async () => {
     const base = vi.mocked(invoke).getMockImplementation()!;
     const settings = { all_models: false, extra_models: ["extra-model"] };
+    let codexMigrated = false;
     vi.mocked(invoke).mockImplementation(async (command, args) => {
       if (command === "save_tool_model_injection_settings") {
         const config = await base("get_config", undefined) as object;
@@ -494,14 +566,20 @@ describe("shared tool program selection", () => {
       }
       if (command === "check_tool_config") {
         const tool = (args as { tool: string }).tool;
+        if (tool === "codex") return configStatus(tool, codexMigrated, {
+          has_managed_config: "true", model_sync_policy: "catalog", tool_protocol: "openai_responses",
+          codex_model_source: codexMigrated ? "const" : "codex",
+        });
         return configStatus(tool, tool === "opencode", {
           has_managed_config: String(["opencode", "workbuddy-ai", "codex", "claude", "claude-desktop", "gemini", "hermes", "copilot"].includes(tool)),
-          tool_protocol: "openai_chat", codex_model_source: "codex",
+          tool_protocol: "openai_chat",
         });
       }
       if (command === "execute_tool_config_operation") {
         if ((args as { tool: string }).tool === "workbuddy-ai") throw new Error("fixture sync failure");
-        return { result: configStatus("opencode", true, { has_managed_config: "true" }) };
+        const tool = (args as { tool: string }).tool;
+        if (tool === "codex") codexMigrated = true;
+        return { result: configStatus(tool, true, { has_managed_config: "true" }) };
       }
       return base(command, args);
     });
@@ -517,15 +595,17 @@ describe("shared tool program selection", () => {
     vi.mocked(invoke).mockClear();
     let syncResult;
     await act(async () => { syncResult = await result.current.saveToolModelInjectionSettings(settings, vi.fn()); });
-    expect(syncResult).toEqual({ synced: 1, errors: ["WorkBuddy AI: fixture sync failure"] });
+    expect(syncResult).toEqual({ synced: 2, errors: ["WorkBuddy AI: fixture sync failure"] });
     expect(result.current.config.api_key).toBe("unsaved-local-key");
     expect(result.current.config.tool_model_injection).toEqual(settings);
     expect(result.current.toolProtocolSelections.opencode).toBe("anthropic_messages");
     expect(invoke).toHaveBeenCalledWith("save_tool_model_injection_settings", { settings });
     const executions = vi.mocked(invoke).mock.calls.filter(([command]) => command === "execute_tool_config_operation").map(([, args]) => args);
-    expect(executions).toHaveLength(2);
-    expect(executions[0]).toMatchObject({ tool: "opencode", action: "apply", restart: false, protocol: "openai_chat" });
-    expect(executions[1]).toMatchObject({ tool: "workbuddy-ai", action: "apply", restart: false });
+    expect(executions).toHaveLength(3);
+    expect(executions[0]).toMatchObject({ tool: "codex", action: "apply", restart: false, protocol: "openai_responses" });
+    expect(executions[0]).not.toHaveProperty("codexModelSource");
+    expect(executions[1]).toMatchObject({ tool: "opencode", action: "apply", restart: false, protocol: "openai_chat" });
+    expect(executions[2]).toMatchObject({ tool: "workbuddy-ai", action: "apply", restart: false });
     expect(vi.mocked(invoke).mock.calls.some(([command]) => ["save_config", "start_proxy", "stop_proxy", "refresh_supplier_registration", "start_tool_program"].includes(command))).toBe(false);
   });
 
@@ -893,5 +973,413 @@ describe("shared tool program selection", () => {
       result.current.resolveConfirmDialog(true);
       await removal;
     });
+  });
+
+  it("preserves remaining menu preferences and refreshes Codex across removal, reload, and next apply", async () => {
+    setVisibleTools(["codex", "claude", "claude-desktop", "opencode"]);
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    const configured: Record<string, boolean> = {
+      codex: true,
+      claude: true,
+      "claude-desktop": true,
+      opencode: true,
+    };
+    let diskDesktopMapping: Record<string, string> | undefined = { main: "gemini-4-neon", opus: "gpt-6.2-astra" };
+    let diskOpenCodeProtocol = "anthropic_messages";
+    const appliedPayloads: Array<Record<string, unknown>> = [];
+
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "check_tool_config") {
+        const tool = (args as { tool: string }).tool;
+        if (tool === "codex") return configStatus("codex", configured.codex, { model_sync_policy: "catalog" });
+        if (tool === "claude-desktop") {
+          return configStatus("claude-desktop", configured["claude-desktop"], configured["claude-desktop"] && diskDesktopMapping
+            ? { tool_model_mapping: JSON.stringify(diskDesktopMapping) }
+            : {});
+        }
+        if (tool === "opencode") {
+          return configStatus("opencode", configured.opencode, {
+            tool_protocol: configured.opencode ? diskOpenCodeProtocol : "openai_responses",
+          });
+        }
+        if (tool === "claude") {
+          return configStatus("claude", configured.claude, {});
+        }
+      }
+      if (command === "execute_tool_config_operation") {
+        const input = args as {
+          tool: string;
+          action: "apply" | "remove";
+          protocol?: string;
+          claudeModelSettings?: Record<string, string>;
+          toolModelMapping?: Record<string, string>;
+        };
+        if (input.action === "remove") {
+          configured[input.tool] = false;
+          if (input.tool === "claude-desktop") diskDesktopMapping = undefined;
+          if (input.tool === "opencode") diskOpenCodeProtocol = "openai_responses";
+          return { result: configStatus(input.tool, false) };
+        }
+        appliedPayloads.push(input);
+        configured[input.tool] = true;
+        if (input.tool === "claude-desktop") diskDesktopMapping = input.toolModelMapping ?? {};
+        if (input.tool === "opencode" && input.protocol) diskOpenCodeProtocol = input.protocol;
+        return { result: configStatus(input.tool, true) };
+      }
+      return base(command, args);
+    });
+
+    const first = renderHook(() => useAppController());
+    await waitFor(() => expect(first.result.current.toolConfigChecking).toBe(false));
+    expect(first.result.current.savedDesktopMapping).toMatchObject({ main: "gemini-4-neon", opus: "gpt-6.2-astra" });
+    expect(first.result.current.toolProtocolSelections.opencode).toBe("anthropic_messages");
+
+    // Configure Claude Code with custom model settings first.
+    act(() => first.result.current.changeClaudeModelSettings({
+      ...DEFAULT_CLAUDE_MODEL_SETTINGS,
+      main: "claude-opus-4-6",
+      haiku: "claude-haiku-4-5",
+    }));
+    await act(() => first.result.current.applyToolConfig("claude", "Claude Code"));
+    expect(first.result.current.claudeModelSettings).toMatchObject({
+      main: "claude-opus-4-6",
+      haiku: "claude-haiku-4-5",
+    });
+
+    // Remove / restore defaults for all four tools one by one.
+    for (const [tool, title] of [
+      ["codex", "ChatGPT"],
+      ["claude-desktop", "Claude Desktop"],
+      ["claude", "Claude Code"],
+      ["opencode", "OpenCode"],
+    ] as const) {
+      let removal!: Promise<void>;
+      act(() => { removal = first.result.current.removeToolConfig(tool, title); });
+      await act(async () => first.result.current.resolveConfirmDialog(true));
+      await waitFor(() => expect(first.result.current.confirmDialog?.mode).toBe("notice"));
+      await act(async () => {
+        first.result.current.resolveConfirmDialog(true);
+        await removal;
+      });
+    }
+
+    // All CONST menu preferences remain intact immediately after removal.
+    expect(first.result.current.savedDesktopMapping).toMatchObject({ main: "gemini-4-neon", opus: "gpt-6.2-astra" });
+    expect(first.result.current.desktopMappingChanged).toBe(false);
+    expect(first.result.current.claudeModelSettings).toMatchObject({ main: "claude-opus-4-6", haiku: "claude-haiku-4-5" });
+    expect(first.result.current.claudeModelDraft).toMatchObject({ main: "claude-opus-4-6", haiku: "claude-haiku-4-5" });
+    expect(first.result.current.toolProtocolSelections.opencode).toBe("anthropic_messages");
+
+    // Unmount and remount (simulating CONST app restart while all tools remain unconfigured).
+    first.unmount();
+    const second = renderHook(() => useAppController());
+    await waitFor(() => expect(second.result.current.toolConfigChecking).toBe(false));
+    expect(second.result.current.savedDesktopMapping).toMatchObject({ main: "gemini-4-neon", opus: "gpt-6.2-astra" });
+    expect(second.result.current.claudeModelSettings).toMatchObject({ main: "claude-opus-4-6", haiku: "claude-haiku-4-5" });
+    expect(second.result.current.claudeModelDraft).toMatchObject({ main: "claude-opus-4-6", haiku: "claude-haiku-4-5" });
+    expect(second.result.current.toolProtocolSelections.opencode).toBe("anthropic_messages");
+
+    // Editing menu preferences while tools are unconfigured persists immediately without triggering
+    // full-dock status refreshes or Codex session scans, and survives app restart.
+    vi.mocked(invoke).mockClear();
+    act(() => {
+      second.result.current.changeDesktopMapping({
+        ...DEFAULT_CLAUDE_MODEL_SETTINGS,
+        sonnet: "claude-sonnet-4-6",
+      });
+      second.result.current.changeClaudeModelSettings({
+        ...DEFAULT_CLAUDE_MODEL_SETTINGS,
+        opus: "claude-opus-4-6",
+      });
+      second.result.current.changeToolProtocolSelection("opencode", "openai_chat");
+    });
+    expect(vi.mocked(invoke).mock.calls.some(([command]) => (
+      command === "check_tool_config" || command === "scan_codex_session_history"
+    ))).toBe(false);
+    expect(second.result.current.desktopMappingChanged).toBe(false);
+    expect(second.result.current.savedDesktopMapping.sonnet).toBe("claude-sonnet-4-6");
+    expect(second.result.current.claudeModelSettings.opus).toBe("claude-opus-4-6");
+    expect(second.result.current.claudeModelDraft.opus).toBe("claude-opus-4-6");
+    expect(second.result.current.toolProtocolSelections.opencode).toBe("openai_chat");
+
+    // Remount to prove unconfigured edits survive restart before ever being applied.
+    second.unmount();
+    const third = renderHook(() => useAppController());
+    await waitFor(() => expect(third.result.current.toolConfigChecking).toBe(false));
+    expect(third.result.current.savedDesktopMapping.sonnet).toBe("claude-sonnet-4-6");
+    expect(third.result.current.claudeModelSettings.opus).toBe("claude-opus-4-6");
+    expect(third.result.current.toolProtocolSelections.opencode).toBe("openai_chat");
+
+    // Restore original custom preferences and verify left-click useTool re-applies them.
+    act(() => {
+      third.result.current.changeDesktopMapping({
+        ...DEFAULT_CLAUDE_MODEL_SETTINGS,
+        main: "gemini-4-neon",
+        opus: "gpt-6.2-astra",
+      });
+      third.result.current.changeClaudeModelSettings({
+        ...DEFAULT_CLAUDE_MODEL_SETTINGS,
+        main: "claude-opus-4-6",
+        haiku: "claude-haiku-4-5",
+      });
+      third.result.current.changeToolProtocolSelection("opencode", "anthropic_messages");
+    });
+
+    // Next configure re-applies all preserved menu choices (including via left-click useTool).
+    appliedPayloads.length = 0;
+    await act(() => third.result.current.useTool("codex", "ChatGPT", false));
+    await act(() => third.result.current.useTool("claude-desktop", "Claude Desktop", false));
+    await act(() => third.result.current.applyToolConfig("claude", "Claude Code"));
+    await act(() => third.result.current.applyToolConfig("opencode", "OpenCode"));
+    expect(appliedPayloads).toEqual([
+      expect.objectContaining({ tool: "codex", protocol: "openai_responses", restart: true }),
+      expect.objectContaining({ tool: "claude-desktop", toolModelMapping: { main: "gemini-4-neon", opus: "gpt-6.2-astra" }, restart: true }),
+      expect.objectContaining({
+        tool: "claude",
+        claudeModelSettings: expect.objectContaining({ main: "claude-opus-4-6", haiku: "claude-haiku-4-5" }),
+      }),
+      expect.objectContaining({ tool: "opencode", protocol: "anthropic_messages" }),
+    ]);
+  });
+
+  it("preserves CONST tool menu choices across batch removal and applies them on batch configure", async () => {
+    setVisibleTools(["codex", "claude", "claude-desktop", "opencode"]);
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    const configured: Record<string, boolean> = {
+      codex: true,
+      claude: true,
+      "claude-desktop": true,
+      opencode: true,
+    };
+    const batchApplied: Array<Record<string, unknown>> = [];
+
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "check_tool_config") {
+        const tool = (args as { tool: string }).tool;
+        const isManaged = Boolean(configured[tool]);
+        const details: Record<string, string> = { program_located: String(tool in configured) };
+        if (tool === "codex") details.model_sync_policy = "catalog";
+        if (tool === "claude-desktop" && isManaged) details.tool_model_mapping = JSON.stringify({ opus: "gpt-6.2-astra" });
+        if (tool === "opencode") details.tool_protocol = isManaged ? "anthropic_messages" : "openai_responses";
+        return configStatus(tool, isManaged, details);
+      }
+      if (command === "execute_tool_config_operation") {
+        const input = args as { tool: string; action: "apply" | "remove" };
+        if (input.action === "remove") {
+          configured[input.tool] = false;
+          return { result: configStatus(input.tool, false) };
+        }
+        batchApplied.push(input as Record<string, unknown>);
+        configured[input.tool] = true;
+        return { result: configStatus(input.tool, true) };
+      }
+      return base(command, args);
+    });
+
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.toolConfigChecking).toBe(false));
+    act(() => result.current.changeClaudeModelSettings({
+      ...DEFAULT_CLAUDE_MODEL_SETTINGS,
+      main: "claude-sonnet-4-6",
+    }));
+    await act(() => result.current.applyToolConfig("claude", "Claude Code"));
+    batchApplied.length = 0;
+
+    // Batch remove all configured tools.
+    let batchRemove!: Promise<void>;
+    act(() => { batchRemove = result.current.removeConfiguredTools(); });
+    await waitFor(() => expect(result.current.confirmDialog).not.toBeNull());
+    await act(async () => {
+      result.current.resolveConfirmDialog(true);
+      await batchRemove;
+    });
+    expect(result.current.savedDesktopMapping.opus).toBe("gpt-6.2-astra");
+    expect(result.current.claudeModelSettings.main).toBe("claude-sonnet-4-6");
+    expect(result.current.toolProtocolSelections.opencode).toBe("anthropic_messages");
+
+    // Batch configure re-applies preserved preferences to the now-unconfigured tools.
+    let batchConfigure!: Promise<void>;
+    act(() => { batchConfigure = result.current.configureLocatedTools(); });
+    await waitFor(() => expect(result.current.confirmDialog).not.toBeNull());
+    await act(async () => {
+      result.current.resolveConfirmDialog(true);
+      await batchConfigure;
+    });
+    expect(batchApplied).toEqual(expect.arrayContaining([
+      expect.objectContaining({ tool: "codex", protocol: "openai_responses" }),
+      expect.objectContaining({ tool: "claude-desktop", toolModelMapping: { opus: "gpt-6.2-astra" } }),
+      expect.objectContaining({ tool: "claude", claudeModelSettings: expect.objectContaining({ main: "claude-sonnet-4-6" }) }),
+      expect.objectContaining({ tool: "opencode", protocol: "anthropic_messages" }),
+    ]));
+  });
+
+  it("preserves stored Claude Desktop mapping across repair and incomplete managed state, and avoids stale-closure clobber during removal", async () => {
+    // 1. Repair state with active=true + tool_model_mapping="{}" must NOT wipe storedDesktopMapping,
+    //    and incomplete managed state (has_managed_config=true, omitted mapping) still sends it on apply.
+    localStorage.setItem(CLAUDE_DESKTOP_MODEL_MAPPING_KEY, JSON.stringify({ main: "gemini-4-neon" }));
+    setVisibleTools(["claude-desktop"]);
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    let desktopDetails: Record<string, string> = {
+      has_managed_config: "true",
+      tool_model_mapping_needs_repair: "true",
+      tool_model_mapping: "{}",
+    };
+    const desktopApplies: Array<Record<string, string> | undefined> = [];
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "check_tool_config" && (args as { tool: string }).tool === "claude-desktop") {
+        return configStatus("claude-desktop", false, desktopDetails);
+      }
+      if (command === "execute_tool_config_operation") {
+        desktopApplies.push((args as { toolModelMapping?: Record<string, string> }).toolModelMapping);
+        return { result: configStatus("claude-desktop", true) };
+      }
+      return base(command, args);
+    });
+    const first = renderHook(() => useAppController());
+    await waitFor(() => expect(first.result.current.toolConfigChecking).toBe(false));
+    expect(first.result.current.savedDesktopMapping.main).toBe("gemini-4-neon");
+    await act(() => first.result.current.applyToolConfig("claude-desktop", "Claude Desktop"));
+    expect(desktopApplies[0]).toEqual({ main: "gemini-4-neon" });
+
+    // Incomplete managed state (has_managed_config="true", omitted tool_model_mapping) still applies stored mapping.
+    desktopDetails = { has_managed_config: "true" };
+    first.unmount();
+    const second = renderHook(() => useAppController());
+    await waitFor(() => expect(second.result.current.toolConfigChecking).toBe(false));
+    expect(second.result.current.savedDesktopMapping.main).toBe("gemini-4-neon");
+    await act(() => second.result.current.applyToolConfig("claude-desktop", "Claude Desktop"));
+    expect(desktopApplies[1]).toEqual({ main: "gemini-4-neon" });
+    second.unmount();
+
+    // 2. Stale-closure race: startup check resolves while removeToolConfig confirmation dialog is open.
+    setVisibleTools(["codex"]);
+    let releaseInitialCheck!: (status: ToolApplyResult) => void;
+    let codexRemoved = false;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "check_tool_config" && (args as { tool: string }).tool === "codex") {
+        if (!codexRemoved && !releaseInitialCheck) {
+          return new Promise<ToolApplyResult>((resolve) => { releaseInitialCheck = resolve; });
+        }
+        return configStatus("codex", !codexRemoved, { model_sync_policy: "catalog" });
+      }
+      if (command === "execute_tool_config_operation") {
+        codexRemoved = true;
+        return { result: configStatus("codex", false) };
+      }
+      return base(command, args);
+    });
+    const third = renderHook(() => useAppController());
+    await waitFor(() => expect(releaseInitialCheck).toBeDefined());
+    // User triggers removal BEFORE the initial startup check resolves.
+    let removal!: Promise<void>;
+    act(() => { removal = third.result.current.removeToolConfig("codex", "ChatGPT"); });
+    await act(async () => releaseInitialCheck(configStatus("codex", true, { model_sync_policy: "catalog" })));
+    await waitFor(() => expect(third.result.current.toolConfigStatuses.codex?.already_configured).toBe(true));
+    await act(async () => third.result.current.resolveConfirmDialog(true));
+    await waitFor(() => expect(third.result.current.confirmDialog?.mode).toBe("notice"));
+    await act(async () => {
+      third.result.current.resolveConfirmDialog(true);
+      await removal;
+    });
+    expect(toolHasManagedConfig(third.result.current.toolConfigStatuses.codex)).toBe(false);
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "execute_tool_config_operation").pop()?.[1])
+      .toMatchObject({ tool: "codex", action: "remove" });
+  });
+
+  it("keeps edited drafts on incomplete removal and preserves unapplied drafts during batch repair of partially configured tools", async () => {
+    setVisibleTools(["claude", "claude-desktop", "opencode"]);
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    let residualManaged = true;
+    const batchApplies: Array<Record<string, unknown>> = [];
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "check_tool_config") {
+        const tool = (args as { tool: string }).tool;
+        if (tool === "claude-desktop") {
+          return configStatus("claude-desktop", false, {
+            program_located: "true",
+            has_managed_config: String(residualManaged),
+            tool_model_mapping: JSON.stringify({ main: "gemini-4-neon" }),
+          });
+        }
+        if (tool === "claude") {
+          return configStatus("claude", false, {
+            program_located: "true",
+            has_managed_config: String(residualManaged),
+          });
+        }
+        if (tool === "opencode") {
+          return configStatus("opencode", false, {
+            program_located: "true",
+            has_managed_config: String(residualManaged),
+            tool_protocol: "openai_chat",
+          });
+        }
+        return configStatus(tool, false, { program_located: "false" });
+      }
+      if (command === "execute_tool_config_operation") {
+        const input = args as { tool: string; action: "apply" | "remove" };
+        if (input.action === "remove") {
+          return { result: configStatus(input.tool, false) };
+        }
+        batchApplies.push(input as Record<string, unknown>);
+        return { result: configStatus(input.tool, true) };
+      }
+      return base(command, args);
+    });
+
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.toolConfigChecking).toBe(false));
+
+    // Edit drafts while tools still have managed config on disk.
+    act(() => {
+      result.current.changeDesktopMapping({ ...DEFAULT_CLAUDE_MODEL_SETTINGS, main: "gpt-6.2-astra" });
+      result.current.changeClaudeModelSettings({ ...DEFAULT_CLAUDE_MODEL_SETTINGS, main: "claude-opus-4-6" });
+      result.current.changeToolProtocolSelection("opencode", "anthropic_messages");
+    });
+    expect(result.current.desktopMappingChanged).toBe(true);
+    expect(result.current.claudeModelDraft.main).toBe("claude-opus-4-6");
+    expect(result.current.claudeModelSettings.main).toBe("");
+
+    // Incomplete removal (residual managed config still detected) keeps edited drafts & pending flags intact.
+    let removal!: Promise<void>;
+    act(() => { removal = result.current.removeToolConfig("claude-desktop", "Claude Desktop"); });
+    await act(async () => result.current.resolveConfirmDialog(true));
+    await waitFor(() => expect(result.current.confirmDialog?.mode).toBe("notice"));
+    await act(async () => {
+      result.current.resolveConfirmDialog(true);
+      await removal;
+    });
+    expect(result.current.desktopMappingDraft?.main).toBe("gpt-6.2-astra");
+    expect(result.current.desktopMappingChanged).toBe(true);
+
+    // Batch configure on partially configured tools repairs disk using applied settings without wiping drafts.
+    let batchConfigure!: Promise<void>;
+    act(() => { batchConfigure = result.current.configureLocatedTools(); });
+    await waitFor(() => expect(result.current.confirmDialog).not.toBeNull());
+    await act(async () => {
+      result.current.resolveConfirmDialog(true);
+      await batchConfigure;
+    });
+    expect(batchApplies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ tool: "claude", claudeModelSettings: expect.objectContaining({ main: "" }) }),
+      expect.objectContaining({ tool: "opencode", protocol: "openai_chat" }),
+    ]));
+    expect(result.current.claudeModelDraft.main).toBe("claude-opus-4-6");
+    expect(result.current.desktopMappingDraft?.main).toBe("gpt-6.2-astra");
+    expect(result.current.toolProtocolSelections.opencode).toBe("anthropic_messages");
+
+    // Complete removal of Claude Desktop with an unapplied draft preserves the edited draft instead of reverting to the pre-removal disk mapping.
+    residualManaged = false;
+    let completeRemoval!: Promise<void>;
+    act(() => { completeRemoval = result.current.removeToolConfig("claude-desktop", "Claude Desktop"); });
+    await act(async () => result.current.resolveConfirmDialog(true));
+    await waitFor(() => expect(result.current.confirmDialog?.mode).toBe("notice"));
+    await act(async () => {
+      result.current.resolveConfirmDialog(true);
+      await completeRemoval;
+    });
+    expect(result.current.savedDesktopMapping.main).toBe("gpt-6.2-astra");
+    expect(result.current.desktopMappingDraft).toBeNull();
+    expect(JSON.parse(localStorage.getItem(CLAUDE_DESKTOP_MODEL_MAPPING_KEY) ?? "{}")).toMatchObject({ main: "gpt-6.2-astra" });
   });
 });

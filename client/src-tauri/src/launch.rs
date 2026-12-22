@@ -57,6 +57,8 @@ pub(crate) enum CliCommand {
     Version,
     Image(Vec<OsString>),
     Media(Vec<OsString>),
+    Session(Vec<OsString>),
+    Search(Vec<OsString>),
 }
 
 pub(crate) fn attach_cli_console() {
@@ -77,10 +79,12 @@ impl CliCommand {
         match self {
             Self::Image(args) => return crate::image_cli::run(args.into_iter()),
             Self::Media(args) => return crate::media_cli::run(args),
+            Self::Session(args) => return crate::tool_config::session_cli::run(args),
+            Self::Search(args) => return crate::web_search::run(args),
             Self::Help => {
                 let _ = writeln!(
                     std::io::stdout().lock(),
-                    "Usage: {name} [--help | --version | image ... | media ...]\n\nRun without arguments to open the desktop app.\nImages: {name} image --help\nVideo and speech: {name} media --help"
+                    "Usage: {name} [--help | --version | image ... | media ... | session ... | search ...]\n\nRun without arguments to open the desktop app.\nImages: {name} image --help\nVideo and speech: {name} media --help\nProject conversations: {name} session --help\nWeb search: {name} search --help"
                 );
             }
             Self::Version => {
@@ -105,6 +109,8 @@ where
     };
     let action = match first.to_str() {
         Some("image") => return Ok(Invocation::Cli(CliCommand::Image(args.collect()))),
+        Some("session") => return Ok(Invocation::Cli(CliCommand::Session(args.collect()))),
+        Some("search") => return Ok(Invocation::Cli(CliCommand::Search(args.collect()))),
         Some("media") => return Ok(Invocation::Cli(CliCommand::Media(args.collect()))),
         Some("--help" | "-h") => Invocation::Cli(CliCommand::Help),
         Some("--version" | "-V") => Invocation::Cli(CliCommand::Version),
@@ -159,7 +165,15 @@ mod tests {
     }
 
     #[test]
-    fn discovers_image_commands_without_entering_desktop_mode() {
+    fn discovers_cli_commands_without_entering_desktop_mode() {
+        assert_eq!(
+            parse(&["session", "list"]).unwrap(),
+            Invocation::Cli(CliCommand::Session(vec!["list".into()]))
+        );
+        assert_eq!(
+            parse(&["search", "example topic"]).unwrap(),
+            Invocation::Cli(CliCommand::Search(vec!["example topic".into()]))
+        );
         for flag in ["--help", "-h"] {
             assert_eq!(parse(&[flag]).unwrap(), Invocation::Cli(CliCommand::Help));
         }

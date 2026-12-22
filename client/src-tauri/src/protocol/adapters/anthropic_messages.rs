@@ -1298,6 +1298,9 @@ fn decode_thinking(body: &Value) -> ReasoningConfig {
     } else {
         effort
     };
+    let display = thinking
+        .and_then(|value| value.get("display"))
+        .and_then(Value::as_str);
     let mode = match thinking_type {
         Some("disabled") => ReasoningMode::Disabled,
         Some("adaptive") => ReasoningMode::Adaptive,
@@ -1305,17 +1308,25 @@ fn decode_thinking(body: &Value) -> ReasoningConfig {
         _ if effort.is_some() => ReasoningMode::Automatic,
         _ => ReasoningMode::Disabled,
     };
+    let token_budget = if explicitly_disabled {
+        None
+    } else {
+        thinking
+            .and_then(|value| value.get("budget_tokens"))
+            .and_then(Value::as_u64)
+    };
     ReasoningConfig {
         mode,
         effort,
-        token_budget: if explicitly_disabled {
-            None
+        token_budget,
+        summary: if matches!(mode, ReasoningMode::Enabled | ReasoningMode::Adaptive)
+            && display != Some("omitted")
+            && token_budget != Some(0)
+        {
+            ReasoningSummaryMode::Auto
         } else {
-            thinking
-                .and_then(|value| value.get("budget_tokens"))
-                .and_then(Value::as_u64)
+            ReasoningSummaryMode::None
         },
-        summary: ReasoningSummaryMode::None,
         provider_extensions: Vec::new(),
     }
 }
@@ -1637,7 +1648,7 @@ fn decode_nested_extensions(
         &mut extensions,
         "anthropic_messages",
         body.get("thinking"),
-        &["type", "budget_tokens"],
+        &["type", "budget_tokens", "display"],
         "$.thinking",
         context,
         model,
@@ -1996,7 +2007,7 @@ fn encode_reasoning(
         })?;
     Ok(json!({
         "type":"thinking",
-        "thinking":reasoning.text.clone().unwrap_or_default(),
+        "thinking":reasoning.display_text().unwrap_or_default(),
         "signature":artifact.payload,
     }))
 }
@@ -2044,13 +2055,16 @@ fn encode_response_blocks(
                             ProtocolKind::AnthropicMessages,
                         )
                 });
+                // Only signed or portable thinking can be replayed by a Messages
+                // client. Plain text here would become part of the final answer,
+                // including when the caller expects a single JSON value.
                 if let Some(artifact) = artifact {
                     output.push(if reasoning.encrypted {
                         json!({"type":"redacted_thinking","data":artifact.payload})
                     } else {
                         json!({
                             "type":"thinking",
-                            "thinking":reasoning.text.clone().unwrap_or_default(),
+                            "thinking":reasoning.display_text().unwrap_or_default(),
                             "signature":artifact.payload,
                         })
                     });
@@ -2059,15 +2073,9 @@ fn encode_response_blocks(
                 {
                     output.push(json!({
                         "type":"thinking",
-                        "thinking":reasoning.text.clone().unwrap_or_default(),
+                        "thinking":reasoning.display_text().unwrap_or_default(),
                         "signature":carrier,
                     }));
-                } else if let Some(text) = reasoning.text.as_deref().filter(|text| !text.is_empty())
-                {
-                    // A foreign response has no issuer-valid Anthropic signature. The planner
-                    // reports this approximation; return the readable reasoning as ordinary text
-                    // instead of failing the complete response.
-                    output.push(json!({"type":"text","text":text}));
                 }
             }
             ContentBlock::ProviderArtifact(artifact)

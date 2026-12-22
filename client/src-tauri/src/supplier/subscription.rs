@@ -144,7 +144,7 @@ pub(crate) async fn forward_subscription_supplier_request_with_capacity(
                 .await
             }
             "antigravity" if channel.subscription.antigravity_agy => {
-                Ok(forward_antigravity_acp(config, path, body, cache_identity, None).await?
+                Ok(forward_antigravity_acp(config, path, body, cache_identity, request_headers, None).await?
                     .expect("buffered ACP execution returns a wire response"))
             }
             "antigravity" => {
@@ -328,7 +328,7 @@ fn openai_chat_sse_event_is_meaningful(data: &str) -> bool {
 }
 
 fn openai_chat_delta_is_meaningful(delta: &serde_json::Value) -> bool {
-    ["content", "reasoning_content", "reasoning"]
+    ["content", "reasoning_content", "reasoning", "reasoning_text"]
         .into_iter()
         .any(|field| {
             delta
@@ -1573,6 +1573,10 @@ mod buffered_response_tests {
             "openai_chat",
             r#"{"choices":[{"delta":{"content":"hello"}}]}"#,
         ));
+        assert!(subscription_sse_event_is_meaningful(
+            "openai_chat",
+            r#"{"choices":[{"delta":{"reasoning_text":"thinking"}}]}"#,
+        ));
 
         assert!(!subscription_sse_event_is_meaningful(
             "anthropic_messages",
@@ -2423,7 +2427,9 @@ mod buffered_response_tests {
             .headers()
             .get("anthropic-beta")
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.contains("prompt-caching-scope-2026-01-05")
+            .is_some_and(|value| !value.contains("prompt-caching-scope-2026-01-05")
+                && !value.contains("mid-conversation-system-2026-04-07")
+                && value.contains("thinking-token-count-2026-05-13")
                 && value.contains("extended-cache-ttl-2025-04-11")));
         assert_eq!(
             request.body().and_then(reqwest::Body::as_bytes),
@@ -2480,7 +2486,7 @@ mod buffered_response_tests {
                 );
                 headers.append(
                     "anthropic-beta",
-                    "per-turn-control-2026-07-01, oauth-2025-04-20"
+                    "per-turn-control-2026-07-01, oauth-2025-04-20, prompt-caching-scope-2026-01-05, mid-conversation-system-2026-04-07"
                         .parse()
                         .unwrap(),
                 );
@@ -2512,6 +2518,8 @@ mod buffered_response_tests {
                     .collect::<Vec<_>>();
                 for beta in [
                     "per-turn-control-2026-07-01",
+                    "prompt-caching-scope-2026-01-05",
+                    "mid-conversation-system-2026-04-07",
                     "oauth-2025-04-20",
                     "context-1m-2025-08-07",
                     CLAUDE_SERVER_SIDE_COMPACTION_BETA,
@@ -2729,7 +2737,7 @@ mod buffered_response_tests {
             // beta; only the caller's own opt-in tokens survive.
             assert_eq!(request.headers()["openai-beta"], "tools=future-v9");
         }
-        for version in ["2.1.220", "2.1.285", "2.1.300", "2.1.301", "2.1.302", "3.0.0"] {
+        for version in ["2.1.220", "2.1.285", "2.1.300", "2.1.301", "2.1.302", "2.1.355", "3.0.0"] {
             let model = "claude-sonnet-5-5";
             let body = serde_json::json!({"model":model, "stream":true,
                 "system":[{"type":"text","text":format!("x-anthropic-billing-header: cc_version={version}; cc_entrypoint=cli;")}],
@@ -2892,6 +2900,7 @@ mod buffered_response_tests {
         assert!(CLAUDE_COUNT_TOKENS_BETA_HEADER.contains("context-management-2025-06-27"));
         assert!(CLAUDE_COUNT_TOKENS_BETA_HEADER.contains("token-counting-2024-11-01"));
         assert!(!CLAUDE_COUNT_TOKENS_BETA_HEADER.contains(CLAUDE_SERVER_SIDE_COMPACTION_BETA));
+        assert!(!CLAUDE_COUNT_TOKENS_BETA_HEADER.contains("thinking-token-count"));
         assert_eq!(request.headers().get("accept").unwrap(), "application/json");
         assert_eq!(
             request.headers().get("accept-encoding").unwrap(),
@@ -3113,13 +3122,13 @@ mod buffered_response_tests {
 
     #[test]
     fn subscription_identity_claude_fingerprint_matches_javascript_utf16() {
-        // Vectors computed independently with Node crypto and JS string indexing.
-        assert_eq!(CLAUDE_CODE_VERSION, "2.1.302", "refresh vectors when the profile changes");
+        // Captured from the 2.1.355 SDK CLI against a loopback Messages endpoint.
+        assert_eq!(CLAUDE_CODE_VERSION, "2.1.355", "refresh vectors when the profile changes");
         for (text, expected) in [
-            ("你好，这是一次中文请求，请帮我检查代码。", "99c"),
-            ("1234😀x😀123456789012😀", "8f7"),
-            ("abcdéfg中hijklmnopqrst", "64f"),
-            ("hi", "ea8"),
+            ("你好，这是一次中文请求，请帮我检查代码。", "347"),
+            ("1234😀x😀123456789012😀", "161"),
+            ("abcdéfg中hijklmnopqrst", "638"),
+            ("hi", "433"),
         ] {
             let body = serde_json::json!({"messages":[{"role":"user","content":text}]});
             assert_eq!(claude_code_build_fingerprint(&body), expected);
@@ -3180,7 +3189,7 @@ mod buffered_response_tests {
         assert!(adjusted.get("metadata").is_none());
         assert_eq!(adjusted["messages"], body["messages"]);
         assert_eq!(adjusted["system"].as_array().unwrap().len(), 1);
-        assert!(adjusted["system"][0]["text"].as_str().unwrap().contains("2.1.302.ea8"));
+        assert!(adjusted["system"][0]["text"].as_str().unwrap().contains("2.1.355.433"));
     }
 
     #[tokio::test]
@@ -3223,7 +3232,7 @@ mod buffered_response_tests {
         let received: serde_json::Value = serde_json::from_slice(&received).unwrap();
         assert_eq!(received["tools"], body["tools"]);
         assert_eq!(received["tool_choice"], body["tool_choice"]);
-        assert!(received["system"][0]["text"].as_str().unwrap().contains("2.1.302.99c"));
+        assert!(received["system"][0]["text"].as_str().unwrap().contains("2.1.355.347"));
     }
 
     #[test]

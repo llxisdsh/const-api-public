@@ -310,7 +310,7 @@ fn with_tool_config_file_transaction<T>(
         .chain(original_tool_ownership.keys().map(PathBuf::from))
     {
         // Restoration also skips a skill replaced with a user's link or directory.
-        if path.ends_with(IMAGE_SKILL_FILE) && image_skill_reserved_by_user(&path)? {
+        if is_builtin_skill(&path) && skill_reserved_by_user(&path)? {
             continue;
         }
         if !unique_paths.iter().any(|existing| existing == &path) {
@@ -404,6 +404,7 @@ struct ToolConfigPresenceIndex {
 }
 
 struct ToolConfigPresenceFile {
+    fallback_protocol: Option<ToolProtocol>,
     path: PathBuf,
     format: ToolConfigFormat,
     applied_sha256: String,
@@ -440,7 +441,7 @@ fn tool_config_presence_value_hash(
 
 impl ToolConfigPresenceFile {
     fn is_present(&self) -> Result<bool> {
-        if self.path.ends_with(IMAGE_SKILL_FILE) && image_skill_reserved_by_user(&self.path)? {
+        if is_builtin_skill(&self.path) && skill_reserved_by_user(&self.path)? {
             return Ok(false);
         }
         let Some(content) = read_optional_file(&self.path)? else {
@@ -537,6 +538,8 @@ fn with_tool_config_presence_files<T>(
         struct Entry {
             tool: String,
             #[serde(default)]
+            fallback_protocol: Option<String>,
+            #[serde(default)]
             format: ToolConfigFormat,
             #[serde(default)]
             fields: Vec<ToolConfigOwnedField>,
@@ -589,6 +592,7 @@ fn with_tool_config_presence_files<T>(
                 .entry(entry.tool)
                 .or_default()
                 .push(ToolConfigPresenceFile {
+                    fallback_protocol: entry.fallback_protocol.as_deref().and_then(ToolProtocol::parse),
                     path: PathBuf::from(path),
                     format: entry.format,
                     applied_sha256: entry.applied_sha256,
@@ -647,6 +651,7 @@ fn manifest_manages_tool(tool: &str) -> bool {
             | "muse-code"
             | "antigravity-cli"
             | "t3-code"
+            | "omp" | "crush" | "kilo" | "droid" | "openclaude" | "continue" | "prime-agent" | "jcode"
             | "raven"
             | "pi"
             | "cline"
@@ -718,6 +723,7 @@ fn parse_tool_config_document(
             Ok(toml_table_to_owned_json(doc.as_table()))
         }
         ToolConfigFormat::Env => Ok(env_text_to_owned_json(raw)),
+        ToolConfigFormat::Yaml if raw.trim().is_empty() => Ok(serde_json::json!({})),
         ToolConfigFormat::Yaml => {
             let yaml = serde_yaml::from_str::<serde_yaml::Value>(raw)
                 .context("parse YAML tool config for ownership")?;
@@ -834,11 +840,12 @@ fn named_entry_key(value: &serde_json::Value) -> Option<String> {
     Some(name.to_string())
 }
 
-fn named_array_parts(
-    value: Option<&serde_json::Value>,
+fn named_array_parts<'a>(
+    collection: &str,
+    value: Option<&'a serde_json::Value>,
 ) -> Option<(
-    BTreeMap<ToolConfigFieldPath, &serde_json::Value>,
-    Vec<&serde_json::Value>,
+    BTreeMap<ToolConfigFieldPath, &'a serde_json::Value>,
+    Vec<&'a serde_json::Value>,
 )> {
     let Some(value) = value else {
         return Some((BTreeMap::new(), Vec::new()));
@@ -847,7 +854,7 @@ fn named_array_parts(
     let mut named = BTreeMap::new();
     let mut unnamed = Vec::new();
     for entry in array {
-        let name = tool_config_array_entry_identity(entry);
+        let name = collection_entry_identity(collection, entry);
         let Some(name) = name else {
             unnamed.push(entry);
             continue;
@@ -857,6 +864,18 @@ fn named_array_parts(
         }
     }
     Some((named, unnamed))
+}
+
+// Droid and OpenClaude identify rows by ID. Display names can be edited or
+// shared, and an incomplete row still reserves its ID.
+fn collection_entry_identity(collection: &str, entry: &Value) -> Option<ToolConfigFieldPath> {
+    if matches!(collection, "customModels" | "providerProfiles") {
+        let id = entry.get("id")?.as_str().filter(|s| !s.is_empty())?;
+        return Some(ToolConfigFieldPath::Identified(BTreeMap::from([
+            ("id".into(), id.to_owned()),
+        ])));
+    }
+    tool_config_array_entry_identity(entry)
 }
 
 fn tool_config_array_entry_identity(entry: &serde_json::Value) -> Option<ToolConfigFieldPath> {
@@ -1018,8 +1037,12 @@ fn collect_tool_config_owned_fields(
         return;
     }
 
+    let collection = match path.as_slice() {
+        [ToolConfigFieldPath::Key(key)] => key.as_str(),
+        _ => "",
+    };
     if let (Some((original_named, original_unnamed)), Some((applied_named, applied_unnamed))) =
-        (named_array_parts(original), named_array_parts(applied))
+        (named_array_parts(collection, original), named_array_parts(collection, applied))
     {
         // Structured tool configs often mix named provider entries with
         // legacy/anonymous entries. The anonymous slice belongs to the tool;
@@ -1347,7 +1370,12 @@ fn toml_item_from_owned_value(value: &serde_json::Value) -> Result<Item> {
         .as_str()
         .and_then(|value| value.strip_prefix(TOML_VALUE_PREFIX))
         .ok_or_else(|| anyhow!("invalid TOML manifest field value"))?;
-    let mut doc = format!("value = {encoded}\n")
+    let assignment = if encoded.starts_with([' ', '\t']) {
+        format!("value={encoded}\n")
+    } else {
+        format!("value = {encoded}\n")
+    };
+    let mut doc = assignment
         .parse::<DocumentMut>()
         .context("parse TOML manifest field value")?;
     doc.as_table_mut()
@@ -1769,6 +1797,7 @@ fn release_managed_fields_after_reapply(
         if ownership.tool != tool || ownership.format != tool_config_format(path) {
             return Ok(());
         }
+        let previous_len = ownership.fields.len();
         normalize_tool_config_ownership_fields(path, ownership, None)?;
         let current_document = parse_tool_config_document(ownership.format, current.as_deref())?;
         let retired_paths = field_paths
@@ -1780,7 +1809,13 @@ fn release_managed_fields_after_reapply(
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
-        let previous_len = ownership.fields.len();
+        let values_match = |left: &ToolConfigFieldValue, right: &ToolConfigFieldValue| -> bool {
+            if ownership.format == ToolConfigFormat::Toml {
+                toml_field_values_match(left, right).unwrap_or(left == right)
+            } else {
+                left == right
+            }
+        };
         ownership.fields.retain(|field| {
             if !retired_paths.contains(&field.path) {
                 return true;
@@ -1789,7 +1824,8 @@ fn release_managed_fields_after_reapply(
             // apply changed a previously unmanaged value, keep ownership so
             // cancellation can still restore it.
             let current_value = tool_config_field_value_at(&current_document, &field.path);
-            !(field.original == field.applied || current_value != field.applied)
+            !(values_match(&field.original, &field.applied)
+                || !values_match(&current_value, &field.applied))
         });
         if ownership.fields.len() == previous_len {
             return Ok(());
@@ -1802,7 +1838,12 @@ fn release_managed_fields_after_reapply(
     save_tool_config_manifest(&manifest)
 }
 
-fn remember_tool_config_write(tool: &str, path: &Path, content: &[u8]) -> Result<()> {
+fn remember_tool_config_write(
+    tool: &str,
+    path: &Path,
+    content: &[u8],
+    write: &ToolApplyBuilder,
+) -> Result<()> {
     if !manifest_manages_tool(tool) {
         return Ok(());
     }
@@ -1814,6 +1855,7 @@ fn remember_tool_config_write(tool: &str, path: &Path, content: &[u8]) -> Result
     let current = read_optional_file(path)?;
     let format = tool_config_format(path);
     let applied_sha256 = sha256_hex(content);
+    let fallback_protocol = write.fallback_protocol.map(|protocol| protocol.as_str().to_string());
     if let Some(ownership) = manifest.files.get_mut(&key) {
         if ownership.tool != tool {
             return Err(anyhow!(
@@ -1860,15 +1902,17 @@ fn remember_tool_config_write(tool: &str, path: &Path, content: &[u8]) -> Result
             ownership.whole_file_restore_safe = false;
         }
         ownership.format = format;
+        ownership.fallback_protocol = fallback_protocol;
         ownership.applied_content_base64 = Some(BASE64.encode(content));
         ownership.applied_sha256 = applied_sha256;
     } else {
-        let fields = if is_deepseek_harness_patch_path(path) {
+        let migrated = write.migrated.as_ref().filter(|_| current.is_none());
+        let fields = if is_deepseek_harness_patch_path(path) || migrated.is_some() {
             let original = parse_tool_config_document_at(path, format, current.as_deref())?;
             let applied = parse_tool_config_document_at(path, format, Some(content))?;
             let mut fields = Vec::new();
             collect_tool_config_owned_fields(
-                Some(&original),
+                Some(migrated.unwrap_or(&original)),
                 Some(&applied),
                 &mut Vec::new(),
                 &mut fields,
@@ -1885,6 +1929,7 @@ fn remember_tool_config_write(tool: &str, path: &Path, content: &[u8]) -> Result
             key,
             ToolConfigOwnership {
                 tool: tool.to_string(),
+                fallback_protocol,
                 format,
                 fields,
                 original_exists: current.is_some(),
@@ -1982,6 +2027,11 @@ fn restore_structured_tool_config_fields(
         }
         ToolConfigFormat::Json | ToolConfigFormat::Yaml | ToolConfigFormat::Text => {
             let mut document = parse_tool_config_document_at(path, ownership.format, current)?;
+            if let Some(collection) = shared_agent_collection(&ownership.tool)
+                && let Some(rows) = document.get(collection).and_then(Value::as_array)
+            {
+                unique_agent_row_identities(path, collection, rows)?;
+            }
             // A user who switched the nested endpoint still needs the OpenAI plugin selected.
             let keep_image_provider =
                 ownership.tool == "hermes" && hermes_switched_openai_endpoint(&document);
@@ -2045,7 +2095,18 @@ fn restore_structured_tool_config_fields(
             let original = ownership_original_bytes(ownership)?;
             let original_document =
                 parse_tool_config_document_at(path, ownership.format, original.as_deref())?;
-            cleanup_created_empty_json_containers(&mut document, Some(&original_document));
+            if let Some(collection) = shared_agent_collection(&ownership.tool) {
+                // These adapters own whole rows, never children of surviving user
+                // rows. Empty option objects in those rows can be meaningful.
+                if let Some(root) = document.as_object_mut()
+                    && original_document.get(collection).is_none()
+                    && root.get(collection).and_then(Value::as_array).is_some_and(Vec::is_empty)
+                {
+                    root.remove(collection);
+                }
+            } else {
+                cleanup_created_empty_json_containers(&mut document, Some(&original_document));
+            }
             if is_deepseek_harness_patch_path(path) {
                 let settings = serde_yaml::from_value(serde_yaml::to_value(document)?)?;
                 let content = render_deepseek_harness_patch(&raw, &settings)?;
@@ -2053,6 +2114,12 @@ fn restore_structured_tool_config_fields(
             }
             if !ownership.original_exists && tool_config_document_is_empty(&document) {
                 return Ok((None, preserved));
+            }
+            // Other models/rules added to a Continue file we created need its header.
+            if ownership.tool == "continue" && tool_config_document_is_empty(&original_document)
+                && !tool_config_document_is_empty(&document)
+            {
+                ensure_continue_metadata(&mut document, path)?;
             }
             let content = match ownership.format {
                 ToolConfigFormat::Json => serde_json::to_string_pretty(&document)? + "\n",
@@ -2250,7 +2317,7 @@ fn restore_owned_tool_file(
     if current.is_none() {
         return Ok((None, 0));
     }
-    if path.ends_with(IMAGE_SKILL_FILE) && !matches_applied {
+    if is_builtin_skill(path) && !matches_applied {
         // Markdown is a whole user-editable document, including its encoding.
         return Ok((current.map(<[u8]>::to_vec), usize::from(current.is_some())));
     }
@@ -2291,7 +2358,7 @@ fn restore_tool_config_files(
     let mut current_files = Vec::with_capacity(owned.len());
     let mut reserved_skills = 0;
     for (key, path, ownership) in &mut owned {
-        if path.ends_with(IMAGE_SKILL_FILE) && image_skill_reserved_by_user(path)? {
+        if is_builtin_skill(path) && skill_reserved_by_user(path)? {
             manifest.files.remove(key);
             reserved_skills += 1;
             continue;
@@ -2717,7 +2784,7 @@ fn write_text_with_backup(
     }
     let status = file_status_for(path, after)
         .map_err(|err| tool_config_file_error("read", path, err))?;
-    remember_tool_config_write(tool, path, after)?;
+    remember_tool_config_write(tool, path, after, result)?;
     if status.already_configured {
         result.file_statuses.push(status);
         return Ok(());

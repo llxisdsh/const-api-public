@@ -113,14 +113,17 @@ pub(crate) struct AssistantReply {
 impl AssistantReply {
     pub(crate) fn observe(&mut self, parts: &[Value]) -> bool {
         for part in parts {
-            if let Some(text) = part["text"].as_str() {
-                self.ordered_text.update(text);
-                if part["thought"] == true {
+            if part["thought"] == true {
+                if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
+                    self.ordered_text.update(text);
                     self.has_thoughts = true;
                     self.thoughts.update(text);
-                } else {
-                    self.text.update(text);
                 }
+                continue;
+            }
+            if let Some(text) = part["text"].as_str() {
+                self.ordered_text.update(text);
+                self.text.update(text);
             } else if let Some(call) = part
                 .get("functionCall")
                 .or_else(|| part.get("function_call"))
@@ -135,7 +138,7 @@ impl AssistantReply {
         true
     }
 
-    fn matches(&self, other: &Self, anthropic: bool) -> bool {
+    fn matches(&self, other: &Self) -> bool {
         if self.tool != other.tool {
             return false;
         }
@@ -145,10 +148,7 @@ impl AssistantReply {
                 && self.thoughts.clone().finalize() == other.thoughts.clone().finalize()
                 && self.ordered_text.clone().finalize() == other.ordered_text.clone().finalize();
         }
-        // Buffered Messages projects foreign unsigned reasoning as ordinary
-        // text. Compare that exact public rendering as well as answer-only.
         self.text.clone().finalize() == text
-            || (anthropic && self.has_thoughts && self.ordered_text.clone().finalize() == text)
     }
 }
 
@@ -156,7 +156,6 @@ pub(crate) struct Continuation {
     scope: Hash,
     history: Hash,
     turns: usize,
-    anthropic: bool,
 }
 
 struct Idle {
@@ -171,11 +170,10 @@ impl Continuation {
     pub(crate) fn new(
         identity: Option<&str>,
         channel: &crate::model::ChannelConfig,
-        model: &str,
+        model: &crate::antigravity_models::AcpModelRequest<'_>,
         protocol: &str,
         prompt: &Prompt,
         contents: &[Value],
-        body: &str,
     ) -> Option<Self> {
         let identity = identity?;
         // Only the user/model-scoped routing key can authorize a checkout.
@@ -190,7 +188,7 @@ impl Continuation {
             &channel.id,
             &channel.v2.credential_ref,
             channel.v2.use_system_proxy,
-            crate::antigravity_models::requested_acp_model(model, body),
+            (model.id, &model.effort, model.disabled),
             protocol,
             &prompt.tools,
             prompt.requires_tool,
@@ -202,7 +200,6 @@ impl Continuation {
             scope,
             history: fingerprint(contents),
             turns: contents.len(),
-            anthropic: protocol == "anthropic_messages",
         })
     }
 
@@ -223,7 +220,7 @@ impl Continuation {
             idle.previous.scope == self.scope
                 && idle.previous.turns == n
                 && idle.previous.history == prefix
-                && idle.reply.matches(&reply, self.anthropic)
+                && idle.reply.matches(&reply)
         })?;
         let (owner, snapshot) = oneshot::channel();
         idle.claim.send(owner).ok()?;
@@ -294,7 +291,6 @@ mod tests {
             scope: [173; 32],
             history: fingerprint(&turns[..1]),
             turns: 1,
-            anthropic: false,
         };
         let park = || {
             let mut reply = AssistantReply::default();

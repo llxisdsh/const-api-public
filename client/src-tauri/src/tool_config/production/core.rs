@@ -709,6 +709,8 @@ fn attach_tool_protocol_if_missing(result: &mut ToolApplyResult, protocol: ToolP
 
 #[derive(Default)]
 struct ToolApplyBuilder {
+    migrated: Option<Value>,
+    fallback_protocol: Option<ToolProtocol>,
     files: Vec<String>,
     backups: Vec<String>,
     file_statuses: Vec<ToolFileStatus>,
@@ -755,6 +757,8 @@ struct ToolConfigManifest {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct ToolConfigOwnership {
     tool: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fallback_protocol: Option<String>,
     #[serde(default)]
     format: ToolConfigFormat,
     #[serde(default)]

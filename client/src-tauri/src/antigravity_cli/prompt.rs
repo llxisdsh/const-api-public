@@ -90,13 +90,20 @@ impl Prompt {
                 "model" => "Assistant",
                 _ => bail!("invalid conversation role"),
             };
-            prompt
-                .blocks
-                .push(json!({"type":"text","text":format!("{role}:\n")}));
+            let mut role_pushed = false;
             for part in turn["parts"]
                 .as_array()
                 .ok_or_else(|| anyhow!("missing conversation parts"))?
             {
+                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if !role_pushed {
+                    prompt
+                        .blocks
+                        .push(json!({"type":"text","text":format!("{role}:\n")}));
+                    role_pushed = true;
+                }
                 if let Some(text) = part["text"].as_str() {
                     prompt.blocks.push(json!({"type":"text","text":text}));
                 } else if let Some(image) = part.get("inlineData").or(part.get("inline_data")) {

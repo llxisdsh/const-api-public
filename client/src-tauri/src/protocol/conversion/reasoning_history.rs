@@ -137,7 +137,7 @@ pub(crate) fn strip_unsigned_chat_reasoning_history(body: &mut Value) -> Vec<Str
         let Some(message) = message.as_object_mut() else {
             continue;
         };
-        for field in ["reasoning_content", "reasoning"] {
+        for field in ["reasoning_content", "reasoning", "reasoning_text"] {
             if message.get(field).is_some_and(Value::is_string) {
                 message.remove(field);
                 removed.push(format!("$.messages[{index}].{field}"));
@@ -161,19 +161,21 @@ mod tests {
                 {"role":"user", "content":"question", "reasoning_content":"keep-user-field"},
                 {"role":"assistant", "content":"answer", "reasoning_content":"hidden"},
                 {"role":"assistant", "content":"answer 2", "reasoning":"hidden alias"},
+                {"role":"assistant", "content":"answer 2b", "reasoning_text":"copilot alias"},
                 {"role":"assistant", "content":"answer 3", "reasoning":{"provider":"keep-structured"}}
             ]
         });
 
         let removed = strip_unsigned_chat_reasoning_history(&mut body);
 
-        assert_eq!(removed.len(), 2);
+        assert_eq!(removed.len(), 3);
         assert_eq!(body["reasoning_effort"], "high");
         assert_eq!(body["messages"][0]["reasoning_content"], "keep-user-field");
         assert!(body["messages"][1].get("reasoning_content").is_none());
         assert!(body["messages"][2].get("reasoning").is_none());
+        assert!(body["messages"][3].get("reasoning_text").is_none());
         assert_eq!(
-            body["messages"][3]["reasoning"]["provider"],
+            body["messages"][4]["reasoning"]["provider"],
             "keep-structured"
         );
     }

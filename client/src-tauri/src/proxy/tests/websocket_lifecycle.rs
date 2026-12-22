@@ -38,7 +38,7 @@ fn lifecycle_config() -> ClientConfig {
     config.endpoints.clear();
     config.channels.clear();
     config.prefer_local_supply = true;
-    config.allow_model_equivalence = false;
+    config.allow_model_substitution = false;
     config
 }
 

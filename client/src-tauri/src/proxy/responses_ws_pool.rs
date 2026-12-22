@@ -597,6 +597,23 @@ impl Drop for ResponsesWsPoolSession {
 }
 
 impl ResponsesWsPoolTurn {
+    // route_lane has already completed the rejected attempt. Keep the lease,
+    // connection and stream_id until the logical turn is actually finished.
+    async fn retry_rejected(&mut self, text: &str) -> Result<bool> {
+        let lease = self.lease.as_mut()
+            .ok_or_else(|| anyhow!("Responses WebSocket pooled turn is finished"))?;
+        if lease.connection.is_broken() || lease.connection.draining.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let frame = if let Some(stream_id) = &self.stream_id {
+            responses_ws_pool_add_stream_id(text, stream_id.clone())?
+        } else {
+            text.to_owned()
+        };
+        lease.start_turn(frame).await?;
+        Ok(true)
+    }
+
     async fn interrupt(&self, text: &str) -> Result<()> {
         let lease = self
             .lease
@@ -1895,6 +1912,53 @@ mod responses_ws_pool_tests {
         })
         .await
         .expect("buffered events");
+    }
+
+    #[tokio::test]
+    async fn capacity_retry_keeps_the_subscription_connection_and_lane() {
+        use tokio_tungstenite::tungstenite::Message;
+        for multiplex in [false, true] {
+            let (bucket, connection, mut server) = buffered_test_connection().await;
+            if multiplex {
+                bucket.capability.value.store(RESPONSES_WS_CAPABILITY_MULTIPLEX, Ordering::Release);
+            }
+            let mut lease = connection.try_allocate(false).unwrap();
+            let request = r#"{"type":"response.create","previous_response_id":"resp_parent","input":[]}"#;
+            let stream_id = multiplex.then(|| lease.stream_id());
+            let frame = stream_id.as_ref().map_or_else(
+                || request.to_owned(),
+                |id| responses_ws_pool_add_stream_id(request, id.clone()).unwrap(),
+            );
+            lease.start_turn(frame.clone()).await.unwrap();
+            let mut turn = ResponsesWsPoolTurn { lease: Some(lease), stream_id };
+            let mut retry = ResponsesCapacityRetry::default();
+            retry.arm(request.into(), true);
+            for attempt in 0..2 {
+                let received = tokio::time::timeout(Duration::from_secs(3), server.next())
+                    .await.unwrap().unwrap().unwrap();
+                assert_eq!(received.to_text().unwrap(), frame);
+                let mut terminal = if attempt == 0 {
+                    serde_json::json!({"type":"error","error":{"code":"server_is_overloaded"}})
+                } else {
+                    serde_json::json!({"type":"response.completed","response":{"id":"resp_child","output":[]}})
+                };
+                if let Some(id) = &turn.stream_id {
+                    terminal["stream_id"] = id.clone().into();
+                }
+                server.send(Message::Text(terminal.to_string().into())).await.unwrap();
+                let (event, body) = tokio::time::timeout(Duration::from_secs(3), retry.next(turn.next()))
+                    .await.unwrap();
+                if attempt == 0 {
+                    assert!(turn.retry_rejected(&body.unwrap()).await.unwrap());
+                } else {
+                    assert!(body.is_none());
+                    assert_eq!(responses_websocket_terminal_status(event.unwrap().unwrap().to_text().unwrap()), Some(200));
+                }
+            }
+            turn.finish();
+            assert_eq!(connection.occupied(), 0);
+            assert_eq!(connection.turns_started.load(Ordering::Relaxed), 2);
+        }
     }
 
     #[tokio::test]

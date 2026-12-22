@@ -55,10 +55,11 @@ button.quiet,
 }
 
 .tool-dock-menu-actions {
-  gap: 3px;
+  gap: 2px;
 }
 
-.tool-dock-menu-actions button {
+.tool-dock-menu-actions button,
+.tool-dock-menu-header .tool-dock-hide-action {
   border-radius: var(--radius-compact) !important;
   background: transparent;
 }
@@ -69,7 +70,7 @@ button.quiet,
 
 .tool-dock-menu-actions button:hover:not(:disabled),
 .tool-dock-menu-actions button:focus-visible:not(:disabled),
-.tool-dock-menu-actions > .tool-dock-context-toggle.active,
+.tool-dock-menu-header .tool-dock-hide-action:focus-visible,
 .quick-card-menu-panel button:hover,
 .compact-choice-list .compact-choice-option:hover,
 .compact-choice-list .compact-choice-option:focus-visible {

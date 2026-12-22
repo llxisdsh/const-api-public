@@ -4033,3 +4033,325 @@ fn runtime_conversion_reports_allowlisted_transcript_repairs() {
     assert_eq!(converted.plan.report().repairs, converted.plan.repairs());
     assert_eq!(converted.body["messages"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn buffered_reasoning_summary_and_anthropic_include_thoughts_round_trip() {
+    // Buffered Gemini/Chat(reasoning_text)/Anthropic -> Responses populates summary.
+    let gemini_resp = json!({
+        "modelVersion": "gemini-4-neon",
+        "candidates": [{
+            "content": {"role": "model", "parts": [
+                {"thought": true, "text": "Check layout."},
+                {"text": "Answer."}
+            ]},
+            "finishReason": "STOP"
+        }]
+    });
+    let to_responses = convert_response_non_stream(
+        ProtocolKind::GeminiNative,
+        ProtocolKind::OpenAiResponses,
+        &gemini_resp,
+        &context(
+            ProtocolKind::GeminiNative,
+            "gemini-4-neon",
+            "source-account",
+        ),
+        &context(
+            ProtocolKind::OpenAiResponses,
+            "gemini-4-neon",
+            "target-account",
+        ),
+    )
+    .expect("gemini -> responses");
+    assert_eq!(to_responses.body["output"][0]["type"], "reasoning");
+    assert_eq!(
+        to_responses.body["output"][0]["summary"][0]["text"],
+        "Check layout."
+    );
+    assert!(to_responses.body["output"][0].get("content").is_none());
+
+    // Chat response with reasoning_text (e.g. Copilot Gemini) alongside null reasoning_content
+    // decodes without short-circuiting and without spurious unknown-field extension issues.
+    let chat_resp = json!({
+        "id": "chatcmpl_1",
+        "object": "chat.completion",
+        "model": "gemini-4-neon",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "reasoning_content": null,
+                "reasoning_text": "Chat thought.",
+                "content": "Answer."
+            },
+            "finish_reason": "stop"
+        }]
+    });
+    let chat_to_responses = convert_response_non_stream(
+        ProtocolKind::OpenAiChat,
+        ProtocolKind::OpenAiResponses,
+        &chat_resp,
+        &context(ProtocolKind::OpenAiChat, "gemini-4-neon", "source-account"),
+        &context(
+            ProtocolKind::OpenAiResponses,
+            "gemini-4-neon",
+            "target-account",
+        ),
+    )
+    .expect("chat -> responses");
+    assert_eq!(
+        chat_to_responses.body["output"][0]["summary"][0]["text"],
+        "Chat thought."
+    );
+    assert!(
+        !chat_to_responses
+            .plan
+            .report()
+            .issues
+            .iter()
+            .any(|issue| issue.code == "provider_extension_omitted"),
+        "reasoning_text should be recognized, not reported as an unknown extension"
+    );
+
+    // Buffered Gemini signature-only thought part omits empty reasoning_text content in Responses.
+    let gemini_sig_only = json!({
+        "modelVersion": "gemini-4-neon",
+        "candidates": [{
+            "content": {"role": "model", "parts": [
+                {"thought": true, "text": "", "thoughtSignature": "gem-sig-buffered"},
+                {"text": "Answer."}
+            ]},
+            "finishReason": "STOP"
+        }]
+    });
+    let sig_to_responses = convert_response_non_stream(
+        ProtocolKind::GeminiNative,
+        ProtocolKind::OpenAiResponses,
+        &gemini_sig_only,
+        &context(
+            ProtocolKind::GeminiNative,
+            "gemini-4-neon",
+            "source-account",
+        ),
+        &context(
+            ProtocolKind::OpenAiResponses,
+            "gemini-4-neon",
+            "target-account",
+        ),
+    )
+    .expect("gemini signature-only -> responses");
+    assert_eq!(sig_to_responses.body["output"][0]["type"], "reasoning");
+    assert_eq!(sig_to_responses.body["output"][0]["summary"], json!([]));
+    assert!(sig_to_responses.body["output"][0].get("content").is_none());
+    assert!(
+        sig_to_responses.body["output"][0]["encrypted_content"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("const-api-continuation-v1:"))
+    );
+
+    // Gemini and Chat have dedicated fields for a public summary. Messages
+    // cannot round-trip unsigned thinking and must keep the answer separate.
+    let responses_summary_only = json!({
+        "id": "resp_1",
+        "object": "response",
+        "status": "completed",
+        "model": "gpt-5",
+        "output": [
+            {"id": "rs_1", "type": "reasoning", "status": "completed", "summary": [{"type": "summary_text", "text": "Summary line."}]},
+            {"id": "msg_1", "type": "message", "status": "completed", "role": "assistant", "content": [{"type": "output_text", "text": "Final.", "annotations": []}]}
+        ]
+    });
+    let to_gemini = convert_response_non_stream(
+        ProtocolKind::OpenAiResponses,
+        ProtocolKind::GeminiNative,
+        &responses_summary_only,
+        &context(ProtocolKind::OpenAiResponses, "gpt-5", "source-account"),
+        &context(ProtocolKind::GeminiNative, "gpt-5", "target-account"),
+    )
+    .expect("responses -> gemini");
+    assert_eq!(
+        to_gemini.body["candidates"][0]["content"]["parts"][0]["thought"],
+        true
+    );
+    assert_eq!(
+        to_gemini.body["candidates"][0]["content"]["parts"][0]["text"],
+        "Summary line."
+    );
+
+    let to_chat = convert_response_non_stream(
+        ProtocolKind::OpenAiResponses,
+        ProtocolKind::OpenAiChat,
+        &responses_summary_only,
+        &context(ProtocolKind::OpenAiResponses, "gpt-5", "source-account"),
+        &context(ProtocolKind::OpenAiChat, "gpt-5", "target-account"),
+    )
+    .expect("responses -> chat");
+    assert_eq!(
+        to_chat.body["choices"][0]["message"]["reasoning_content"],
+        "Summary line."
+    );
+
+    let to_anthropic = convert_response_non_stream(
+        ProtocolKind::OpenAiResponses,
+        ProtocolKind::AnthropicMessages,
+        &responses_summary_only,
+        &context(ProtocolKind::OpenAiResponses, "gpt-5", "source-account"),
+        &context(ProtocolKind::AnthropicMessages, "gpt-5", "target-account"),
+    )
+    .expect("responses -> anthropic");
+    assert_eq!(to_anthropic.body["content"].as_array().unwrap().len(), 1);
+    assert_eq!(to_anthropic.body["content"][0]["text"], "Final.");
+
+    // Anthropic thinking: enabled/adaptive requests includeThoughts on Gemini unless display=omitted or budget=0.
+    let enabled = json!({
+        "model": "claude-source", "max_tokens": 4096,
+        "thinking": {"type": "enabled", "budget_tokens": 2048},
+        "messages": [{"role": "user", "content": "Think."}]
+    });
+    let gemini_enabled = convert_non_stream(
+        ProtocolKind::AnthropicMessages,
+        ProtocolKind::GeminiNative,
+        &enabled,
+        &context(
+            ProtocolKind::AnthropicMessages,
+            "claude-source",
+            "source-account",
+        ),
+        &context(
+            ProtocolKind::GeminiNative,
+            "gemini-2.5-pro",
+            "target-account",
+        ),
+        &CapabilityProfile::default(),
+        ConversionPolicy::Production,
+    )
+    .expect("anthropic enabled -> gemini");
+    assert_eq!(
+        gemini_enabled.body["generationConfig"]["thinkingConfig"]["includeThoughts"],
+        true
+    );
+
+    let omitted = json!({
+        "model": "claude-source", "max_tokens": 4096,
+        "thinking": {"type": "adaptive", "display": "omitted"},
+        "output_config": {"effort": "high"},
+        "messages": [{"role": "user", "content": "Think."}]
+    });
+    let gemini_omitted = convert_non_stream(
+        ProtocolKind::AnthropicMessages,
+        ProtocolKind::GeminiNative,
+        &omitted,
+        &context(
+            ProtocolKind::AnthropicMessages,
+            "claude-source",
+            "source-account",
+        ),
+        &context(
+            ProtocolKind::GeminiNative,
+            "gemini-4-neon",
+            "target-account",
+        ),
+        &CapabilityProfile::default(),
+        ConversionPolicy::Production,
+    )
+    .expect("anthropic omitted -> gemini");
+    assert!(
+        gemini_omitted
+            .body
+            .pointer("/generationConfig/thinkingConfig/includeThoughts")
+            .is_none()
+    );
+    assert!(
+        !gemini_omitted
+            .plan
+            .report()
+            .issues
+            .iter()
+            .any(|issue| issue.code == "provider_extension_omitted"),
+        "thinking.display should be recognized, not reported as an unknown extension"
+    );
+
+    let zero_budget = json!({
+        "model": "claude-source", "max_tokens": 4096,
+        "thinking": {"type": "enabled", "budget_tokens": 0},
+        "messages": [{"role": "user", "content": "No thinking."}]
+    });
+    let gemini_zero = convert_non_stream(
+        ProtocolKind::AnthropicMessages,
+        ProtocolKind::GeminiNative,
+        &zero_budget,
+        &context(
+            ProtocolKind::AnthropicMessages,
+            "claude-source",
+            "source-account",
+        ),
+        &context(
+            ProtocolKind::GeminiNative,
+            "gemini-2.5-flash",
+            "target-account",
+        ),
+        &CapabilityProfile::default(),
+        ConversionPolicy::Production,
+    )
+    .expect("anthropic zero budget -> gemini");
+    assert_eq!(
+        gemini_zero.body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        0
+    );
+    assert!(
+        gemini_zero
+            .body
+            .pointer("/generationConfig/thinkingConfig/includeThoughts")
+            .is_none()
+    );
+
+    // Non-thinking Gemini 2.0 models must not receive thinkingConfig from Anthropic adaptive thinking.
+    let adaptive = json!({
+        "model": "claude-source", "max_tokens": 4096,
+        "thinking": {"type": "adaptive"},
+        "messages": [{"role": "user", "content": "Answer."}]
+    });
+    let gemini_20 = convert_non_stream(
+        ProtocolKind::AnthropicMessages,
+        ProtocolKind::GeminiNative,
+        &adaptive,
+        &context(
+            ProtocolKind::AnthropicMessages,
+            "claude-source",
+            "source-account",
+        ),
+        &context(
+            ProtocolKind::GeminiNative,
+            "gemini-2.0-flash",
+            "target-account",
+        ),
+        &CapabilityProfile::default(),
+        ConversionPolicy::Production,
+    )
+    .expect("anthropic adaptive -> gemini 2.0 flash");
+    assert!(
+        gemini_20
+            .body
+            .pointer("/generationConfig/thinkingConfig")
+            .is_none()
+    );
+
+    // Anthropic thinking does not inject OpenAI's org-gated reasoning.summary parameter.
+    for anthropic_req in [&enabled, &adaptive] {
+        let to_openai = convert_non_stream(
+            ProtocolKind::AnthropicMessages,
+            ProtocolKind::OpenAiResponses,
+            anthropic_req,
+            &context(
+                ProtocolKind::AnthropicMessages,
+                "claude-source",
+                "source-account",
+            ),
+            &context(ProtocolKind::OpenAiResponses, "gpt-5", "target-account"),
+            &CapabilityProfile::default(),
+            ConversionPolicy::Production,
+        )
+        .expect("anthropic -> openai responses");
+        assert!(to_openai.body.pointer("/reasoning/summary").is_none());
+    }
+}

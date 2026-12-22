@@ -51,7 +51,7 @@ fn prepare_codex_subscription_endpoint_request_with_lite_override(
     responses_lite_override: Option<bool>,
 ) -> Result<ReportedSubscriptionDialectAdjustment> {
     // Codex already emits the ChatGPT subscription dialect. Keep a genuine
-    // first-party payload unchanged except for supplier installation identity,
+    // first-party payload unchanged except for supplier identity,
     // missing conversation fields, or an invalid resumed history. Such a reasoning item has only
     // an rs_* server reference but no encrypted payload; the subscription
     // endpoint never persisted that reference and explicitly rejects it.
@@ -60,7 +60,9 @@ fn prepare_codex_subscription_endpoint_request_with_lite_override(
             body: body.to_string(),
             actions: Vec::new(),
         });
-        let scoped = prepare_codex_subscription_body(&config.channel_id, &adjustment.body, cache_identity, request_headers)?;
+        let scoped = prepare_codex_subscription_body(
+            &config.channel_id, &config.user_agent_profile, &adjustment.body, cache_identity, request_headers,
+        )?;
         if scoped != adjustment.body {
             adjustment.body = scoped;
             adjustment.actions.push(SubscriptionDialectAction {
@@ -85,7 +87,9 @@ fn prepare_codex_subscription_endpoint_request_with_lite_override(
         openai_subscription_body_with_cache_identity(&body, cache_identity)?
     };
     let mut adjustment = adjust_codex_subscription_request_for_operation(&body, compact)?;
-    let scoped = prepare_codex_subscription_body(&config.channel_id, &adjustment.body, cache_identity, request_headers)?;
+    let scoped = prepare_codex_subscription_body(
+        &config.channel_id, &config.user_agent_profile, &adjustment.body, cache_identity, request_headers,
+    )?;
     if scoped != adjustment.body {
         adjustment.body = scoped;
         adjustment.actions.push(SubscriptionDialectAction {
@@ -111,6 +115,7 @@ fn prepare_codex_subscription_endpoint_request_with_lite_override(
 /// as a stable fallback when the caller did not supply a conversation identity.
 pub(crate) fn prepare_codex_subscription_body(
     channel_id: &str,
+    user_agent_profile: &str,
     body: &str,
     cache_identity: Option<&str>,
     request_headers: Option<&reqwest::header::HeaderMap>,
@@ -186,6 +191,12 @@ pub(crate) fn prepare_codex_subscription_body(
         }
     }
     metadata.remove("installation_id");
+    // Codex 0.179 includes the sending client's originator in HTTP and WS bodies.
+    // The virtual session header is reserved for the submitter's own eligible
+    // first-party connection. It cannot be reused on a supplier account.
+    metadata.remove("ws_request_header_oai_client_session");
+    let profile = crate::codex_identity::CodexProfile::from_setting(user_agent_profile);
+    metadata.insert("originator".into(), profile.originator().into());
     metadata.insert(
         "x-codex-installation-id".into(),
         crate::codex_identity::installation_id(channel_id)?.into(),
@@ -1577,13 +1588,39 @@ mod native_codex_endpoint_tests {
     #[test]
     fn codex_supplier_client_id_is_stable_per_channel_across_sessions() {
         let body=r#"{"input":[],"client_metadata":{"x-codex-installation-id":"caller-device"}}"#;
-        let prepare=|channel,session| serde_json::from_str::<serde_json::Value>(&prepare_codex_subscription_body(channel,body,Some(session),None).unwrap()).unwrap();
+        let prepare=|channel,session| serde_json::from_str::<serde_json::Value>(&prepare_codex_subscription_body(channel, "", body, Some(session), None).unwrap()).unwrap();
         let a=prepare("channel-a","session-1");
         let b=prepare("channel-a","session-2");
         let c=prepare("channel-b","session-1");
         assert_eq!(a["client_metadata"]["x-codex-installation-id"],b["client_metadata"]["x-codex-installation-id"]);
         assert_ne!(a["client_metadata"]["x-codex-installation-id"],c["client_metadata"]["x-codex-installation-id"]);
         assert_ne!(a["client_metadata"]["x-codex-installation-id"],"caller-device");
+    }
+
+    #[test]
+    fn codex_originator_matches_channel_across_http_and_ws_without_caller_attribution() {
+        for setting in ["", "codex_tui", "codex_cli", "codex_exec"] {
+            let mut config = crate::default_supplier_config();
+            config.user_agent_profile = setting.into();
+            let profile = crate::codex_identity::CodexProfile::from_setting(setting);
+            let headers = crate::codex_identity::codex_model_identity_headers(&profile.identity());
+            let body = r#"{"input":[],"client_metadata":{"originator":"caller","ws_request_header_oai_client_session":"private","extra":"keep"}}"#;
+            let http = prepare_codex_subscription_endpoint_request(
+                &config, body, false, "gpt-5.4", None, None,
+            ).unwrap();
+            let mut frame: serde_json::Value = serde_json::from_str(body).unwrap();
+            frame["type"] = "response.create".into();
+            let ws = prepare_codex_subscription_body(
+                &config.channel_id, setting, &frame.to_string(), None, None,
+            ).unwrap();
+            for encoded in [&http.body, &ws] {
+                let value: serde_json::Value = serde_json::from_str(encoded).unwrap();
+                let metadata = &value["client_metadata"];
+                assert_eq!(metadata["originator"], headers["originator"].to_str().unwrap());
+                assert!(metadata.get("ws_request_header_oai_client_session").is_none());
+                assert_eq!(metadata["extra"], "keep");
+            }
+        }
     }
 
     #[test]
@@ -1861,6 +1898,7 @@ mod native_codex_endpoint_tests {
             assert!(actual["prompt_cache_key"].is_string());
             actual.as_object_mut().unwrap().remove("prompt_cache_key");
             let metadata = actual["client_metadata"].as_object_mut().unwrap();
+            assert_eq!(metadata.remove("originator").unwrap(), crate::codex_identity::CODEX_ORIGINATOR);
             for key in ["session_id", "thread_id", "x-codex-installation-id"] { metadata.remove(key); }
             assert_eq!(actual, expected);
             assert!(prepared.faults.is_empty());
@@ -1955,11 +1993,11 @@ mod native_codex_endpoint_tests {
         expected["input"][0].as_object_mut().unwrap().remove("content");
         let mut ws: serde_json::Value = serde_json::from_str(body).unwrap();
         ws["type"] = "response.create".into();
-        let frame = prepare_codex_subscription_body("channel-1", &ws.to_string(), None, Some(&headers)).unwrap();
+        let frame = prepare_codex_subscription_body("channel-1", "", &ws.to_string(), None, Some(&headers)).unwrap();
         for encoded in [&prepared.body, &frame] {
             let actual: serde_json::Value = serde_json::from_str(encoded).unwrap();
             assert_eq!(actual["input"], expected["input"]);
-            assert_eq!(prepare_codex_subscription_body("channel-1", encoded, None, Some(&headers)).unwrap(), *encoded);
+            assert_eq!(prepare_codex_subscription_body("channel-1", "", encoded, None, Some(&headers)).unwrap(), *encoded);
         }
     }
 
@@ -2297,7 +2335,7 @@ mod native_codex_endpoint_tests {
                 }).to_string()
             }
         }).to_string();
-        let scoped = prepare_codex_subscription_body("channel-1", &body, Some("c1-user-a"), None)
+        let scoped = prepare_codex_subscription_body("channel-1", "", &body, Some("c1-user-a"), None)
             .expect("scope Codex request");
         let value: serde_json::Value = serde_json::from_str(&scoped).unwrap();
         assert_eq!(value["prompt_cache_key"], "caller-cache");
@@ -2316,7 +2354,7 @@ mod native_codex_endpoint_tests {
         assert_eq!(turn_metadata["session_id"], "nested-session");
         assert_eq!(turn_metadata["thread_id"], "nested-thread");
 
-        let sanitized = prepare_codex_subscription_body("channel-1", &body, None, None)
+        let sanitized = prepare_codex_subscription_body("channel-1", "", &body, None, None)
             .expect("sanitize Codex request");
         let sanitized: serde_json::Value = serde_json::from_str(&sanitized).unwrap();
         assert_eq!(sanitized["client_metadata"]["session_id"], "caller-session");
@@ -2359,10 +2397,10 @@ mod native_codex_endpoint_tests {
         headers.insert("thread-id", "child-header".parse().unwrap());
         headers.insert("x-codex-parent-thread-id", "parent-thread".parse().unwrap());
         let body = r#"{"input":[],"client_metadata":{"session_id":"root-body","thread_id":"child-body"},"prompt_cache_key":"caller-cache"}"#;
-        let first = prepare_codex_subscription_body("channel-1", body, Some("tenant-a"), Some(&headers)).unwrap();
-        let other = prepare_codex_subscription_body("channel-1", body, Some("tenant-b"), Some(&headers)).unwrap();
+        let first = prepare_codex_subscription_body("channel-1", "", body, Some("tenant-a"), Some(&headers)).unwrap();
+        let other = prepare_codex_subscription_body("channel-1", "", body, Some("tenant-b"), Some(&headers)).unwrap();
         assert_eq!(first, other, "internal ownership scope must not rename supplied IDs");
-        assert_eq!(first, prepare_codex_subscription_body("channel-1", &first, Some("tenant-b"), Some(&headers)).unwrap());
+        assert_eq!(first, prepare_codex_subscription_body("channel-1", "", &first, Some("tenant-b"), Some(&headers)).unwrap());
         let value: serde_json::Value = serde_json::from_str(&first).unwrap();
         assert_eq!(value["client_metadata"]["session_id"], "root-body");
         assert_eq!(value["client_metadata"]["thread_id"], "child-body");
@@ -2371,7 +2409,7 @@ mod native_codex_endpoint_tests {
         complete_codex_conversation_headers(&mut headers, &first);
         assert_eq!(headers["session-id"], "root-header");
         assert_eq!(headers["thread-id"], "child-header");
-        let from_headers = prepare_codex_subscription_body("channel-1", r#"{"input":[]}"#, None, Some(&headers)).unwrap();
+        let from_headers = prepare_codex_subscription_body("channel-1", "", r#"{"input":[]}"#, None, Some(&headers)).unwrap();
         let value: serde_json::Value = serde_json::from_str(&from_headers).unwrap();
         assert_eq!(value["client_metadata"]["session_id"], "root-header");
         assert_eq!(value["client_metadata"]["thread_id"], "child-header");
@@ -2380,9 +2418,9 @@ mod native_codex_endpoint_tests {
     #[test]
     fn codex_missing_conversation_ids_share_one_stable_root_per_scope() {
         let body = r#"{"input":[]}"#;
-        let first = prepare_codex_subscription_body("channel-1", body, Some("scope-a"), None).unwrap();
-        assert_eq!(first, prepare_codex_subscription_body("channel-1", body, Some("scope-a"), None).unwrap());
-        assert_ne!(first, prepare_codex_subscription_body("channel-1", body, Some("scope-b"), None).unwrap());
+        let first = prepare_codex_subscription_body("channel-1", "", body, Some("scope-a"), None).unwrap();
+        assert_eq!(first, prepare_codex_subscription_body("channel-1", "", body, Some("scope-a"), None).unwrap());
+        assert_ne!(first, prepare_codex_subscription_body("channel-1", "", body, Some("scope-b"), None).unwrap());
         let value: serde_json::Value = serde_json::from_str(&first).unwrap();
         let id = value["client_metadata"]["session_id"].as_str().unwrap();
         assert!(uuid::Uuid::parse_str(id).is_ok());
@@ -2392,8 +2430,8 @@ mod native_codex_endpoint_tests {
         complete_codex_conversation_headers(&mut headers, &first);
         assert_eq!(headers["session-id"], id);
         assert_eq!(headers["thread-id"], id);
-        let unscoped = prepare_codex_subscription_body("channel-1", body, None, None).unwrap();
-        assert_ne!(unscoped, prepare_codex_subscription_body("channel-1", body, None, None).unwrap());
+        let unscoped = prepare_codex_subscription_body("channel-1", "", body, None, None).unwrap();
+        assert_ne!(unscoped, prepare_codex_subscription_body("channel-1", "", body, None, None).unwrap());
     }
 
     #[test]
@@ -2401,7 +2439,7 @@ mod native_codex_endpoint_tests {
         let body = r#"{"input":[],"prompt_cache_key":"shared-business-cache"}"#;
         let prepare = |scope| {
             serde_json::from_str::<serde_json::Value>(
-                &prepare_codex_subscription_body("channel-1", body, scope, None).unwrap(),
+                &prepare_codex_subscription_body("channel-1", "", body, scope, None).unwrap(),
             ).unwrap()
         };
         let first = prepare(Some("caller-a"));
@@ -2410,7 +2448,7 @@ mod native_codex_endpoint_tests {
         assert_eq!(first["prompt_cache_key"], second["prompt_cache_key"]);
         assert_ne!(prepare(None)["client_metadata"]["session_id"], prepare(None)["client_metadata"]["session_id"]);
         let pretty = serde_json::to_string_pretty(&first).unwrap();
-        assert_eq!(prepare_codex_subscription_body("channel-1", &pretty, Some("caller-a"), None).unwrap(), pretty);
+        assert_eq!(prepare_codex_subscription_body("channel-1", "", &pretty, Some("caller-a"), None).unwrap(), pretty);
     }
 
     #[test]

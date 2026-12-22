@@ -534,8 +534,11 @@ pub(crate) fn lan_share_restricted_config(config: &ClientConfig) -> ClientConfig
     let mut restricted = config.clone();
     restricted.account_device_api_key.clear();
     restricted.endpoints.clear();
+    restricted.platform_priority = None;
+    restricted.platform_supply_enabled = false;
     restricted.prefer_local_supply = true;
-    restricted.allow_model_equivalence = false;
+    restricted.allow_model_substitution = false;
+    restricted.max_input_price_usd_per_1m = None;
     restricted.channels = restricted
         .channels
         .into_iter()
@@ -918,7 +921,7 @@ mod tests {
         assert_eq!(restricted.channels.len(), 2);
         assert!(restricted.channels.iter().any(channel_is_lan_share));
         assert!(restricted.endpoints.is_empty());
-        assert!(!restricted.allow_model_equivalence);
+        assert!(!restricted.allow_model_substitution);
     }
 
     #[test]

@@ -470,15 +470,15 @@ async fn voice_call_falls_back_only_on_confirmed_pre_dispatch_rejection() -> Res
         let body = bytes::Bytes::from(
             serde_json::json!({"sdp":offer,"session":{"model":"gpt-realtime-2.1"}}).to_string(),
         );
-        let response =
+        let outcome =
             try_platform_voice_call("/v1/realtime/calls", "", &headers, &body, &config, &shared)
                 .await?;
         assert_eq!(
-            response.is_none(),
+            matches!(outcome, PlatformVoiceCallOutcome::FallbackToLocal),
             expect_fallback,
             "safe={safe} skip={skip_local}"
         );
-        if let Some(response) = response {
+        if let PlatformVoiceCallOutcome::Handled(response) = outcome {
             assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
         }
         assert!(shared.platform_voice_calls.lock().await.is_empty());

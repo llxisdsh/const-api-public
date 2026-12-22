@@ -2216,6 +2216,7 @@ fn model_observations_from_tool_catalog(
             media_operations: Default::default(),
             kiro_request_schema: None,
             probe_cost_nanos: None,
+            input_price_micro_usd_per_1m: None,
             id: model.id,
             priority: None,
             source: source.to_string(),
@@ -2273,6 +2274,20 @@ fn model_observations_from_saved_channel(
                         observation.max_context_tokens,
                         profile.max_context_tokens,
                     );
+                    if let Some(price) = profile
+                        .catalog_input_usd_per_1m
+                        .filter(|price| price.is_finite() && *price >= 0.0)
+                    {
+                        let micro = (price * 1_000_000.0).round();
+                        if micro.is_finite() && micro >= 0.0 && micro <= u64::MAX as f64 {
+                            let micro = micro as u64;
+                            observation.input_price_micro_usd_per_1m = Some(
+                                observation
+                                    .input_price_micro_usd_per_1m
+                                    .map_or(micro, |current| current.min(micro)),
+                            );
+                        }
+                    }
                     observation.input_tokens = crate::model_catalog::conservative_limit(
                         observation.input_tokens,
                         profile.input_tokens,
@@ -2410,6 +2425,7 @@ fn model_modality_capability_profiles(
                 || model.supported_endpoints.is_some()
                 || model.image_operations.is_some()
                 || !model.media_operations.empty()
+                || model.input_price_micro_usd_per_1m.is_some()
         })
         .map(|model| {
             let has_input = |candidate: &str| {
@@ -2430,6 +2446,9 @@ fn model_modality_capability_profiles(
                 max_context_tokens: model.max_context_tokens,
                 input_tokens: model.input_tokens,
                 probe_cost_nanos: model.probe_cost_nanos,
+                catalog_input_usd_per_1m: model
+                    .input_price_micro_usd_per_1m
+                    .map(|micro| micro as f64 / 1_000_000.0),
                 catalog_text_output: (!model.output_modalities.is_empty())
                     .then(|| model.output_modalities.iter().any(|m| m == "text")),
                 catalog_source_model: Some(model.id.clone()),
@@ -3357,6 +3376,7 @@ mod stream_probe_tests {
                 media_operations: Default::default(),
                 kiro_request_schema: None,
                 probe_cost_nanos: None,
+                input_price_micro_usd_per_1m: None,
                 id: "gpt-audio-preview".to_string(),
                 priority: Some(0),
                 source: "codex".to_string(),
@@ -3403,6 +3423,7 @@ mod stream_probe_tests {
                 media_operations: Default::default(),
                 kiro_request_schema: None,
                 probe_cost_nanos: None,
+                input_price_micro_usd_per_1m: None,
                 id: "gpt-5.6-sol".to_string(),
                 priority: None,
                 source: "openai_subscription".to_string(),
@@ -3470,6 +3491,7 @@ mod stream_probe_tests {
                 media_operations: Default::default(),
                 kiro_request_schema: None,
                 probe_cost_nanos: None,
+                input_price_micro_usd_per_1m: None,
                 id: "gpt-5.6-sol".to_string(),
                 priority: None,
                 source: "codex_manifest".to_string(),
@@ -3491,6 +3513,7 @@ mod stream_probe_tests {
                 media_operations: Default::default(),
                 kiro_request_schema: None,
                 probe_cost_nanos: None,
+                input_price_micro_usd_per_1m: None,
                 id: "future-codex-model".to_string(),
                 priority: None,
                 source: "codex_manifest".to_string(),
@@ -3927,7 +3950,7 @@ async fn fetch_opencode_console_catalog(
     {
         headers.insert("x-org-id", HeaderValue::from_str(&org_id)?);
     }
-    crate::opencode_client::apply_headers(&mut headers, None);
+    crate::opencode_client::apply_headers(&mut headers, None, None);
     let mut models = fetch_model_catalog(
         client,
         Url::parse(OPENCODE_CONSOLE_CATALOG_URL)?,

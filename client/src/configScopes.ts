@@ -15,7 +15,8 @@ export function overlayAccessConfig(
     allow_lan_access: draftValue("allow_lan_access"),
     proxy_auto_start: draftValue("proxy_auto_start"),
     api_key: draftValue("api_key"),
-    allow_model_equivalence: draftValue("allow_model_equivalence"),
+    allow_model_substitution: draftValue("allow_model_substitution"),
+    max_input_price_usd_per_1m: draftValue("max_input_price_usd_per_1m"),
     prefer_local_supply: draftValue("prefer_local_supply"),
   };
 }

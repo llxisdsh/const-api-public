@@ -229,7 +229,22 @@ fn platform_request_headers(
     forwarded_headers.remove(PLATFORM_MODEL_ROUTE_MODE_HEADER);
     forwarded_headers.remove(PLATFORM_UPSTREAM_ATTEMPT_BUDGET_HEADER);
     forwarded_headers.remove(MAX_PRICE_RATIO_HEADER);
+    forwarded_headers.remove(crate::local_pricing::MAX_INPUT_PRICE_USD_HEADER);
     forwarded_headers.remove(ALLOW_UNVERIFIED_PLATFORM_ROUTES_HEADER);
+    if cfg.platform_supply_enabled && !platform_api_key.trim().is_empty() {
+        forwarded_headers.insert(search_route::HEADER, reqwest::header::HeaderValue::from_static("1"));
+        let units = market_own_units(cfg).map(|(_, unit)| unit).collect::<Vec<_>>();
+        if !units.is_empty() {
+            forwarded_headers.insert(
+                MARKET_OWN_UNITS_HEADER,
+                reqwest::header::HeaderValue::from_str(&units.join(","))?,
+            );
+        } else if cfg.platform_priority.is_some() {
+            // Distinguish a deliberate empty list from a legacy client on a
+            // development server that permits same-account testing.
+            forwarded_headers.insert(MARKET_OWN_UNITS_HEADER, reqwest::header::HeaderValue::from_static("none"));
+        }
+    }
     // The desktop language owns CONST API's own actionable errors. Override a
     // tool's locale here so the platform can return guidance that matches the
     // language the user selected in the client.
@@ -243,10 +258,10 @@ fn platform_request_headers(
             reqwest::header::HeaderValue::from_str(&format!("Bearer {}", platform_api_key.trim()))?,
         );
     }
-    let allow_model_equivalence = match model_route_mode {
-        PlatformModelRouteMode::Configured => cfg.allow_model_equivalence,
+    let allow_model_substitution = match model_route_mode {
+        PlatformModelRouteMode::Configured => cfg.allow_model_substitution,
         PlatformModelRouteMode::ExactOnly => false,
-        PlatformModelRouteMode::CompatibleOnly => cfg.allow_model_equivalence,
+        PlatformModelRouteMode::CompatibleOnly => cfg.allow_model_substitution,
     };
     if let Some(value) = model_route_mode.header_value() {
         forwarded_headers.insert(
@@ -254,7 +269,7 @@ fn platform_request_headers(
             reqwest::header::HeaderValue::from_static(value),
         );
     }
-    if allow_model_equivalence {
+    if allow_model_substitution {
         forwarded_headers.insert(
             reqwest::header::HeaderName::from_static("x-const-api-allow-model-substitution"),
             reqwest::header::HeaderValue::from_static("1"),
@@ -262,6 +277,14 @@ fn platform_request_headers(
         forwarded_headers.insert(
             reqwest::header::HeaderName::from_static("x-const-api-allow-model-equivalence"),
             reqwest::header::HeaderValue::from_static("1"),
+        );
+    }
+    if let Some(limit) = crate::local_pricing::normalize_max_input_price_usd(cfg.max_input_price_usd_per_1m)? {
+        forwarded_headers.insert(
+            reqwest::header::HeaderName::from_static(
+                crate::local_pricing::MAX_INPUT_PRICE_USD_HEADER,
+            ),
+            reqwest::header::HeaderValue::from_str(&limit.to_string())?,
         );
     }
     // Older servers still require this opt-in header. Current servers apply

@@ -59,8 +59,10 @@ pub(crate) async fn send_openai_subscription_endpoint(
     };
     let send_started = std::time::Instant::now();
     let mut retried = false;
+    let mut capacity = crate::upstream_transport::capacity_retry::CapacityRetry::for_inference(!compact);
     loop {
         let mut response = send_openai_subscription_response_request(
+            &mut capacity,
             client,
             channel,
             url,

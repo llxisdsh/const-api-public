@@ -1,5 +1,8 @@
-const CODEX_RETIRED_CONFIG_PATHS: &[&[&str]] =
-    &[&["model_reasoning_effort"], &["disable_response_storage"]];
+const CODEX_RETIRED_CONFIG_PATHS: &[&[&str]] = &[
+    &["model_reasoning_effort"],
+    &["disable_response_storage"],
+    &["web_search"],
+];
 
 pub(crate) fn upsert_codex_toml(raw: &str, base_url: &str, api_key: &str) -> Result<String> {
     let mut doc = if raw.trim().is_empty() {
@@ -81,7 +84,8 @@ fn is_retired_codex_catalog_url(value: &str) -> bool {
     let Some((port, path)) = endpoint.split_once('/') else {
         return false;
     };
-    port.parse::<u16>().is_ok() && path == "v1/backend-api/codex/models"
+    port.parse::<u16>().is_ok()
+        && (path == "v1/backend-api/codex/models" || path == "v1/codex/models")
 }
 
 fn codex_provider_table_matches_const_api(provider: &Table, base_url: &str, api_key: &str) -> bool {
@@ -213,6 +217,7 @@ pub(crate) fn remove_env_vars_if(raw: &str, should_remove: impl Fn(&str, &str) -
     text
 }
 
+#[cfg(test)]
 pub(crate) fn apply_codex_config(base_url: &str, api_key: &str) -> Result<ToolApplyResult> {
     let mut ignore_progress = |_: &str, _: Option<u64>, _: Option<u64>, _: Option<f64>| {};
     apply_codex_config_with_progress(base_url, api_key, &mut ignore_progress)
@@ -265,23 +270,25 @@ fn codex_has_active_desktop_turn() -> Result<bool> {
     Ok(false)
 }
 
+#[cfg(test)]
 pub(crate) fn apply_codex_config_with_progress(
     base_url: &str,
     api_key: &str,
     report_progress: &mut dyn FnMut(&'static str, Option<u64>, Option<u64>, Option<f64>),
 ) -> Result<ToolApplyResult> {
-    // Legacy callers retain the selected directory mode; only the explicit
-    // menu choice switches it off. No model discovery on the default path.
-    apply_codex_config_with_catalog_and_progress(base_url, api_key, None, None, report_progress)
+    let catalog = serde_json::from_str(include_str!("../tests/fixtures/codex-models.json"))?;
+    apply_codex_config_with_catalog_and_progress(base_url, api_key, &catalog, report_progress)
 }
 
 pub(crate) fn apply_codex_config_with_catalog_and_progress(
     base_url: &str,
     api_key: &str,
-    model_source: Option<CodexModelSource>,
-    catalog: Option<&serde_json::Value>,
+    catalog: &serde_json::Value,
     report_progress: &mut dyn FnMut(&'static str, Option<u64>, Option<u64>, Option<f64>),
 ) -> Result<ToolApplyResult> {
+    if !codex_catalog_has_models(catalog) {
+        return Err(anyhow!("TOOL_CONFIG_MODELS_UNAVAILABLE: Codex"));
+    }
     let base_url = tool_surface_url(base_url, "v1");
     let dir = codex_home();
     let auth_path = dir.join("auth.json");
@@ -293,52 +300,23 @@ pub(crate) fn apply_codex_config_with_catalog_and_progress(
         &read_text_or_empty(&config_path)?,
         CODEX_RETIRED_CONFIG_PATHS,
     )?;
-    let current_config = if model_source == Some(CodexModelSource::Codex) {
-        restore_managed_toml_fields_for_reapply(
-            "codex", &config_path, &current_config, CODEX_CATALOG_CONFIG_PATHS,
-        )?
-    } else {
-        current_config
-    };
     let auth = upsert_codex_auth(
         read_json_or_default(&auth_path, serde_json::json!({}))?,
         api_key,
     )?;
-    let mut config = upsert_codex_toml(&current_config, &base_url, api_key)?;
-    if model_source == Some(CodexModelSource::Codex)
-        && codex_model_source_from_config(&config) == CodexModelSource::Const {
-        // Also permit disabling our path when a previous installation's
-        // manifest is unavailable. Never remove a user's custom catalog path.
-        let mut doc = config.parse::<DocumentMut>()?;
-        doc.as_table_mut().remove("model_catalog_json");
-        config = doc.to_string();
-    }
-    if model_source == Some(CodexModelSource::Const) {
-        if !catalog.and_then(|value| value.get("models"))
-            .and_then(serde_json::Value::as_array).is_some_and(|models| !models.is_empty()) {
-            return Err(anyhow!("TOOL_CONFIG_MODELS_UNAVAILABLE: Codex"));
-        }
-        let mut doc = config.parse::<DocumentMut>()?;
-        doc["model_catalog_json"] = toml_value(codex_managed_catalog_path().to_string_lossy().as_ref());
-        // Codex includes this hosted tool even on an ordinary greeting. A
-        // function-capable third-party model is not evidence of hosted search.
-        doc["web_search"] = toml_value("disabled");
-        config = doc.to_string();
-    }
-    let paths = [auth_path.clone(), config_path.clone(), codex_managed_catalog_path()];
+    let mut doc = upsert_codex_toml(&current_config, &base_url, api_key)?.parse::<DocumentMut>()?;
+    let catalog_path = codex_managed_catalog_path();
+    doc["model_catalog_json"] = toml_value(catalog_path.to_string_lossy().as_ref());
+    let config = doc.to_string();
+    let paths = [auth_path.clone(), config_path.clone(), catalog_path.clone()];
     with_tool_config_file_transaction("codex", &paths, || {
         // Publish the complete directory before referencing it. Roll back the
         // config, directory and manifest together if any write fails.
-        if let Some(catalog) = catalog.filter(|_| model_source == Some(CodexModelSource::Const)) {
-            write_json_with_backup(&codex_managed_catalog_path(), catalog, "codex", &mut result)?;
-        }
+        write_json_with_backup(&catalog_path, catalog, "codex", &mut result)?;
         write_json_with_backup(&auth_path, &auth, "codex", &mut result)?;
         write_text_with_backup(&config_path, &config, "codex", &mut result)?;
         verify_codex_config_written(&config_path, &base_url, api_key)?;
         release_managed_fields_after_reapply("codex", &config_path, CODEX_RETIRED_CONFIG_PATHS)?;
-        if model_source == Some(CodexModelSource::Codex) {
-            release_managed_fields_after_reapply("codex", &config_path, CODEX_CATALOG_CONFIG_PATHS)?;
-        }
         Ok(())
     })?;
     let mut finished = result.finish("codex");
@@ -351,6 +329,19 @@ pub(crate) fn apply_codex_config_with_catalog_and_progress(
 }
 
 pub(crate) fn check_codex_config(base_url: &str, api_key: &str) -> Result<ToolApplyResult> {
+    let mut status = check_codex_launch_config(base_url, api_key)?;
+    if status.already_configured && status.details["codex_model_source"] != "const" {
+        // A previous provider-only install is usable, but still needs one catalog
+        // sync. Include it in batch configuration and allow removal while pending.
+        status.details.insert("has_managed_config".into(), "true".into());
+        status.already_configured = false;
+    }
+    Ok(status)
+}
+
+// A failed discovery during launch may keep using an existing working setup,
+// including a provider-only install from before automatic catalog injection.
+pub(crate) fn check_codex_launch_config(base_url: &str, api_key: &str) -> Result<ToolApplyResult> {
     let base_url = tool_surface_url(base_url, "v1");
     let dir = codex_home();
     let auth_path = dir.join("auth.json");
@@ -362,11 +353,12 @@ pub(crate) fn check_codex_config(base_url: &str, api_key: &str) -> Result<ToolAp
     let config = upsert_codex_toml(&current_config, &base_url, api_key)?;
     observe_json(&auth_path, &auth, &mut result)?;
     observe_text(&config_path, &config, &mut result)?;
-    if codex_model_source_from_config(&current_config) == CodexModelSource::Const {
+    let details = codex_status_details(&raw_auth, &current_config);
+    if details["codex_model_source"] == "const" {
         check_codex_managed_catalog(&mut result)?;
     }
     let mut finished = result.finish("codex");
-    finished.details = codex_status_details(&raw_auth, &current_config);
+    finished.details = details;
     Ok(finished)
 }
 
@@ -435,7 +427,9 @@ fn verify_codex_config_written(config_path: &Path, base_url: &str, api_key: &str
         .and_then(|provider| provider.as_table())
         .map(|provider| codex_provider_table_matches_const_api(provider, base_url, api_key))
         .unwrap_or(false);
-    if active_provider == Some(CODEX_CONST_API_PROVIDER_ID) && provider_matches {
+    if active_provider == Some(CODEX_CONST_API_PROVIDER_ID) && provider_matches
+        && uses_codex_managed_catalog(&doc, &codex_managed_catalog_path())
+    {
         return Ok(());
     }
     Err(anyhow!(
@@ -446,17 +440,14 @@ fn verify_codex_config_written(config_path: &Path, base_url: &str, api_key: &str
 
 fn codex_status_details(auth: &serde_json::Value, config_text: &str) -> HashMap<String, String> {
     let mut details = HashMap::new();
-    let model_source = codex_model_source_from_config(config_text);
-    details.insert("codex_model_source".to_string(), model_source.as_str().to_string());
-    details.insert("model_sync_policy".to_string(), if model_source == CodexModelSource::Const {
-        "catalog"
-    } else {
-        "none"
-    }.to_string());
+    details.insert("model_sync_policy".into(), tool_model_sync_policy("codex").as_str().into());
     let account = codex_account_status_from_auth(auth);
     details.insert("account".to_string(), account.to_string());
 
     let parsed = config_text.parse::<DocumentMut>().ok();
+    // Kept as read-only status for older renderers, never as a routing choice.
+    let managed = parsed.as_ref().is_some_and(|doc| uses_codex_managed_catalog(doc, &codex_managed_catalog_path()));
+    details.insert("codex_model_source".into(), if managed { "const" } else { "codex" }.into());
     let provider_id = parsed
         .as_ref()
         .and_then(|doc| doc.get("model_provider").and_then(|value| value.as_str()))
@@ -1025,7 +1016,7 @@ fn plan_codex_state_db_provider_updates(
             .with_context(|| format!("open Codex state db {}", path.display()))?;
         conn.busy_timeout(Duration::from_millis(1500))?;
         for table in codex_state_provider_tables(&conn, &path)? {
-            let columns = codex_state_table_columns(&conn, table.name())?;
+            let columns = sqlite_table_columns(&conn, table.name())?;
             if table == CodexStateProviderTable::LocalThreadCatalog && !columns.contains("host_id") {
                 return Err(anyhow!(
                     "CODEX_SESSION_INDEX_UNAVAILABLE: Codex desktop catalog has no host_id; cannot safely distinguish local and remote sessions. Open or update Codex, then retry."
@@ -1130,7 +1121,7 @@ fn apply_codex_state_db_provider_updates(planned: &[CodexStateProviderUpdate]) -
         let tx = conn.transaction()?;
         let mut changed_catalog = false;
         for row in rows {
-            let columns = codex_state_table_columns(&tx, row.table.name())?;
+            let columns = sqlite_table_columns(&tx, row.table.name())?;
             if row.provider.as_deref() != Some(row.target_provider.as_str()) {
                 let table = row.table.name();
                 let scope = format!(
@@ -1263,7 +1254,7 @@ fn read_codex_session_index() -> Result<HashMap<String, CodexSessionIndexEntry>>
     let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .with_context(|| format!("open Codex state db {}", path.display()))?;
     conn.busy_timeout(Duration::from_millis(1500))?;
-    let columns = codex_state_table_columns(&conn, "threads")?;
+    let columns = sqlite_table_columns(&conn, "threads")?;
     if !columns.contains("model_provider") {
         return Ok(HashMap::new());
     }
@@ -1340,10 +1331,10 @@ fn codex_table_exists(conn: &Connection, table: &str) -> Result<bool> {
 
 fn codex_state_table_has_model_provider(conn: &Connection, table: &str) -> Result<bool> {
     Ok(codex_table_exists(conn, table)?
-        && codex_state_table_columns(conn, table)?.contains("model_provider"))
+        && sqlite_table_columns(conn, table)?.contains("model_provider"))
 }
 
-fn codex_state_table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {
+fn sqlite_table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let columns = stmt.query_map([], |row| row.get::<_, String>(1))?;
     Ok(columns.collect::<rusqlite::Result<HashSet<_>>>()?)

@@ -1,6 +1,6 @@
-import mediaSkillTools from "../tool-media-skill-tools.json";
+import builtinSkillTools from "../builtin-skill-tools.json";
 import { modelDisplayName } from "./modelPresentation";
-import { withLocalPriorities } from "./channelOrdering";
+import { isValidLocalPriority, withLocalPriorities } from "./channelOrdering";
 import type {
   ApiSurface,
   AppMetaState,
@@ -79,10 +79,16 @@ export const emptyConfig: ClientConfig = {
   registry_public_keys: [],
   registry_version: 0,
   development_endpoint: DEFAULT_DEVELOPMENT_ENDPOINT,
-  allow_model_equivalence: true,
+  allow_model_substitution: false,
+  max_input_price_usd_per_1m: null,
+  platform_supply_enabled: true,
   protect_outgoing_secrets: true,
   configure_image_skill: true,
-  media_skill_tools: Object.entries(mediaSkillTools).filter(([, selected]) => selected).map(([tool]) => tool),
+  media_skill_tools: Object.entries(builtinSkillTools).filter(([, selected]) => selected.media).map(([tool]) => tool),
+  configure_session_skill: true,
+  session_skill_tools: Object.entries(builtinSkillTools).filter(([, selected]) => selected.session).map(([tool]) => tool),
+  configure_search_skill: true,
+  search_skill_tools: Object.entries(builtinSkillTools).filter(([, selected]) => selected.search).map(([tool]) => tool),
   prefer_local_supply: true,
   tool_model_injection: { all_models: true, extra_models: [] },
   allow_unverified_platform_routes: true,
@@ -2220,6 +2226,17 @@ export function hydrateClientConfigV5(config: ClientConfigV5Wire): ClientConfig 
   return {
     ...emptyConfig,
     ...config,
+    allow_model_substitution: Boolean(config.allow_model_substitution),
+    max_input_price_usd_per_1m: typeof config.max_input_price_usd_per_1m === "number"
+      && Number.isFinite(config.max_input_price_usd_per_1m)
+      && config.max_input_price_usd_per_1m >= 0
+      ? config.max_input_price_usd_per_1m
+      : null,
+    platform_priority: typeof config.platform_priority === "number"
+      && isValidLocalPriority(config.platform_priority)
+      ? config.platform_priority
+      : undefined,
+    platform_supply_enabled: config.platform_supply_enabled !== false,
     config_version: 5,
     channels: channels.length > 0 ? channels : [fallback],
     supplier: supplierFromChannel(fallback),

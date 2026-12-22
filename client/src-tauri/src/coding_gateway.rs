@@ -757,7 +757,7 @@ pub(crate) fn prepare_headers(
     if channel.source_driver() == SourceDriverId::OpencodeConsole {
         // Console requests must look like OpenCode's own: User-Agent,
         // OpenCode-shaped session and turn IDs, and no affinity headers.
-        crate::opencode_client::apply_headers(headers, cache_identity);
+        crate::opencode_client::apply_headers(headers, cache_identity, Some(target_protocol));
     }
     let header = match channel.source_driver() {
         SourceDriverId::OpencodeGo
@@ -995,6 +995,25 @@ pub(crate) mod tests {
         );
         assert_eq!(headers["x-opencode-client"], "cli");
         assert_eq!(headers["x-opencode-project"], "global");
+
+        // A Chat client may be translated to another upstream protocol.
+        for (protocol, provider_utils) in [
+            (ProtocolKind::OpenAiResponses, "4.0.40"),
+            (ProtocolKind::AnthropicMessages, "4.0.46"),
+            (ProtocolKind::OpenAiChat, "4.0.23"),
+        ] {
+            prepare_headers(
+                &channel,
+                ApiOperation::ChatCompletions,
+                protocol,
+                &mut headers,
+                None,
+            );
+            assert_eq!(
+                headers["user-agent"].to_str().unwrap(),
+                format!("opencode/1.19.6 ai-sdk/provider-utils/{provider_utils} runtime/bun/1.4.4")
+            );
+        }
     }
 
     #[test]

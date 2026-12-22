@@ -126,6 +126,30 @@
   line-height: 1.5;
 }
 
+.supplier-market-empty-local-hint {
+  margin: 10px 2px 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.detail-drawer .drawer-summary.drawer-summary-two-col {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.platform-market-detail-notes {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.platform-market-detail-notes p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
 .supplier-channel-header {
   display: grid;
   grid-template-columns: var(--supplier-channel-columns);

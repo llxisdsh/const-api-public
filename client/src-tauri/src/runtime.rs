@@ -91,12 +91,25 @@ impl RuntimeSummary {
     }
 }
 
-// Local calls and already-open supplier tunnels read the same setting at the
-// start of each ACP turn, without re-registering suppliers or reading disk.
+// Check the current channel before a search or ACP turn, even on a tunnel
+// that was opened before the user withdrew the channel.
 static LIVE_SUPPLIER_CONFIG: std::sync::OnceLock<std::sync::Weak<crate::config::LiveClientConfig>> =
     std::sync::OnceLock::new();
 
 pub(crate) fn agy_forward_system(supplier: &crate::model::SupplierConfig) -> bool {
+    live_supplier_settings(supplier, |channel| {
+        channel.subscription.agy_forward_system == Some(true)
+    })
+}
+
+pub(crate) fn supplier_search_enabled(supplier: &crate::model::SupplierConfig) -> bool {
+    live_supplier_settings(supplier, crate::source_driver::channel_shares_to_market)
+}
+
+fn live_supplier_settings(
+    supplier: &crate::model::SupplierConfig,
+    enabled: impl Fn(&crate::model::ChannelConfig) -> bool,
+) -> bool {
     LIVE_SUPPLIER_CONFIG
         .get()
         .and_then(std::sync::Weak::upgrade)
@@ -105,7 +118,7 @@ pub(crate) fn agy_forward_system(supplier: &crate::model::SupplierConfig) -> boo
             cfg.channels.iter().any(|channel| {
                 channel.id == supplier.channel_id
                     && channel.v2.credential_ref == supplier.credential_ref
-                    && channel.subscription.agy_forward_system == Some(true)
+                    && enabled(channel)
             })
         })
 }

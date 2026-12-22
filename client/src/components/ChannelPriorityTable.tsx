@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { MAX_LOCAL_PRIORITY, prioritiesForChannelDrop, type PriorityDropTarget } from "../channelOrdering";
 
-type PriorityChannel = { id: string; local_priority: number; enabled: boolean };
+type PriorityChannel = { id: string; local_priority: number; enabled: boolean; solo?: boolean };
 type Gesture = {
   id: string; pointerId: number;
   x: number; y: number; moved: boolean; target: PriorityDropTarget | null;
@@ -15,7 +15,7 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
   channels, allChannels, disabled, selectedId, header, empty, name, onOpen, onSave, children,
 }: {
   channels: readonly T[];
-  allChannels: readonly { id: string; local_priority?: number }[];
+  allChannels: readonly { id: string; local_priority?: number; solo?: boolean }[];
   disabled: boolean;
   selectedId: string;
   header: ReactNode;
@@ -33,7 +33,9 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
   const rowMotions = useRef(new Map<string, Animation>());
   const renderedOrder = useRef("");
   const [drag, setDrag] = useState<Gesture | null>(null);
-  const [keyboardPreview, setKeyboardPreview] = useState<{ id: string; priority: number } | null>(null);
+  const [keyboardPreview, setKeyboardPreview] = useState<
+    { id: string; priority: number; patch?: Record<string, number> } | null
+  >(null);
   const current = useRef({ channels, allChannels, disabled, onSave });
   current.current = { channels, allChannels, disabled, onSave };
   const signature = JSON.stringify(allChannels.map((channel) => [channel.id, channel.local_priority]));
@@ -78,7 +80,8 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
       if (x < bounds.left || x > bounds.right) return null;
       const rows = [...table.current.querySelectorAll<HTMLElement>("[data-priority-channel]")];
       const sourceIndex = rows.findIndex((row) => row.dataset.priorityChannel === id);
-      const sourcePriority = current.current.channels.find((channel) => channel.id === id)!.local_priority;
+      const sourceChannel = current.current.channels.find((channel) => channel.id === id)!;
+      const sourcePriority = sourceChannel.local_priority;
       const peers = current.current.channels.filter((channel) => channel.id !== id);
       const groups = peers.filter((channel, index) => index === 0 || peers[index - 1].local_priority !== channel.local_priority);
       // The top/bottom edges are drop zones too, including a vertical overshoot.
@@ -120,11 +123,12 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
             ? groups[groupIndex].id : groups[groupIndex + 1]?.id ?? null);
         }
         const numberTop = rowTop + number.top - rect.top;
-        if (inNumberColumn && y >= numberTop && y <= numberTop + number.height) {
+        const canJoinRow = !sourceChannel.solo && !channel.solo;
+        if (canJoinRow && inNumberColumn && y >= numberTop && y <= numberTop + number.height) {
           return { kind: "join", channelId: rowId };
         }
         // Keep an approach stable, but a merge ends at the number's boundary.
-        if (inNumberColumn && previousTarget?.kind !== "join") return previousTarget;
+        if (canJoinRow && inNumberColumn && previousTarget?.kind !== "join") return previousTarget;
         const area = gesture.current!.insertionArea;
         if (previousTarget?.kind === "insert" && area && y >= bounds.top + area.top && y <= bounds.top + area.bottom) {
           return previousTarget;
@@ -241,11 +245,77 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
     const value = keyboardPreview?.id === channel.id ? keyboardPreview.priority : channel.local_priority;
     if (event.key === "ArrowUp" || event.key === "ArrowDown") {
       event.preventDefault();
-      setKeyboardPreview({ id: channel.id, priority: Math.max(1, Math.min(MAX_LOCAL_PRIORITY, value + (event.key === "ArrowUp" ? -1 : 1))) });
+      const delta = event.key === "ArrowUp" ? -1 : 1;
+      const currentPatch = keyboardPreview?.id === channel.id
+        ? (keyboardPreview.patch ?? { [channel.id]: keyboardPreview.priority })
+        : undefined;
+      const previewBase = currentPatch
+        ? allChannels.map((item) => ({ ...item, local_priority: currentPatch[item.id] ?? item.local_priority }))
+        : allChannels;
+      const soloPriorities = new Set(
+        previewBase.filter((item) => item.solo && item.id !== channel.id).map((item) => item.local_priority),
+      );
+      if (channel.solo || soloPriorities.has(value + delta)) {
+        const ordered = [...channels].map((item) => ({
+          ...item,
+          local_priority: currentPatch?.[item.id] ?? item.local_priority,
+        })).sort((a, b) => a.local_priority - b.local_priority);
+        const peers = ordered.filter((item) => item.id !== channel.id);
+        const groups = peers.filter((item, index) => index === 0 || peers[index - 1].local_priority !== item.local_priority);
+        let insertBefore: string | null;
+        if (delta < 0) {
+          let prevGroupIndex = -1;
+          for (let index = groups.length - 1; index >= 0; index -= 1) {
+            if (groups[index].local_priority < value) {
+              prevGroupIndex = index;
+              break;
+            }
+          }
+          if (prevGroupIndex === -1) return;
+          insertBefore = groups[prevGroupIndex].id;
+        } else {
+          const nextGroupIndex = groups.findIndex((item) => item.local_priority > value);
+          if (nextGroupIndex === -1) return;
+          insertBefore = groups[nextGroupIndex + 1]?.id ?? null;
+        }
+        const stepPatch = prioritiesForChannelDrop(previewBase, channel.id, { kind: "insert", beforeChannelId: insertBefore });
+        if (Object.keys(stepPatch).length === 0) return;
+        const merged = { ...currentPatch, ...stepPatch };
+        const originalById = new Map(allChannels.map((item) => [item.id, item.local_priority]));
+        const cleaned = Object.fromEntries(
+          Object.entries(merged).filter(([id, priority]) => originalById.get(id) !== priority),
+        );
+        const nextPriority = cleaned[channel.id] ?? channel.local_priority;
+        setKeyboardPreview({
+          id: channel.id,
+          priority: nextPriority,
+          patch: Object.keys(cleaned).length > 0 ? cleaned : {},
+        });
+        return;
+      }
+      if (currentPatch && keyboardPreview?.patch) {
+        const nextValue = Math.max(1, Math.min(MAX_LOCAL_PRIORITY, value + delta));
+        const merged = { ...currentPatch, [channel.id]: nextValue };
+        const originalById = new Map(allChannels.map((item) => [item.id, item.local_priority]));
+        const cleaned = Object.fromEntries(
+          Object.entries(merged).filter(([id, priority]) => originalById.get(id) !== priority),
+        );
+        setKeyboardPreview({ id: channel.id, priority: nextValue, patch: cleaned });
+        return;
+      }
+      setKeyboardPreview({
+        id: channel.id,
+        priority: Math.max(1, Math.min(MAX_LOCAL_PRIORITY, value + delta)),
+      });
     } else if (event.key === "Enter" && keyboardPreview) {
       event.preventDefault();
+      const pendingPatch = keyboardPreview.patch;
       setKeyboardPreview(null);
-      if (value !== channel.local_priority) save({ [channel.id]: value });
+      if (pendingPatch) {
+        save(pendingPatch);
+      } else if (value !== channel.local_priority) {
+        save({ [channel.id]: value });
+      }
     } else if (event.key === "Escape") {
       event.preventDefault();
       setKeyboardPreview(null);
@@ -255,7 +325,7 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
   const join = target?.kind === "join" ? channels.find((channel) => channel.id === target.channelId) : undefined;
   const dragged = channels.find((channel) => channel.id === drag?.id);
   const preview = drag?.target ? prioritiesForChannelDrop(allChannels, drag.id, drag.target)
-    : keyboardPreview ? { [keyboardPreview.id]: keyboardPreview.priority } : {};
+    : keyboardPreview ? (keyboardPreview.patch ?? { [keyboardPreview.id]: keyboardPreview.priority }) : {};
   const priorityNumber = (channel: T) => preview[channel.id] ?? channel.local_priority;
   const orderedChannels = [...channels].sort((a, b) => priorityNumber(a) - priorityNumber(b));
   renderedOrder.current = JSON.stringify(orderedChannels.map((channel) => channel.id));

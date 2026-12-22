@@ -101,15 +101,16 @@ pub(crate) async fn forward_kiro_subscription_request(
         )
         .header("Accept", "application/vnd.amazon.eventstream")
     };
+    let mut capacity = crate::upstream_transport::capacity_retry::CapacityRetry::default();
     let mut response =
-        send_kiro_runtime_request(send(&token), outbound.map(|(sender, _)| sender)).await?;
+        send_kiro_runtime_request(&mut capacity, send(&token), outbound.map(|(sender, _)| sender)).await?;
     if response.status() == reqwest::StatusCode::UNAUTHORIZED {
         // A concrete authentication rejection is safe to retry once. Never replay
         // an ambiguous send failure, a partial stream, or a quota rejection.
         let _rejection = crate::kiro::rejection(response, &token).await?;
         (token, _, _) = ensure_kiro_subscription_access_token(&client, &channel, true).await?;
         response =
-            send_kiro_runtime_request(send(&token), outbound.map(|(sender, _)| sender)).await?;
+            send_kiro_runtime_request(&mut capacity, send(&token), outbound.map(|(sender, _)| sender)).await?;
     }
     if !response.status().is_success() {
         let headers = subscription_response_headers(response.headers());
@@ -348,6 +349,7 @@ pub(crate) async fn forward_kiro_subscription_request(
 }
 
 async fn send_kiro_runtime_request(
+    capacity: &mut crate::upstream_transport::capacity_retry::CapacityRetry,
     request: reqwest::RequestBuilder,
     outbound: Option<&SupplierOutbound>,
 ) -> Result<reqwest::Response> {
@@ -355,8 +357,8 @@ async fn send_kiro_runtime_request(
         Some(sender) => tokio::select! {
             biased;
             _ = sender.closed() => anyhow::bail!("Kiro request cancelled by downstream"),
-            response = crate::upstream_transport::send(request) => Ok(response?),
+            response = Box::pin(capacity.send(request, None)) => Ok(response?),
         },
-        None => Ok(crate::upstream_transport::send(request).await?),
+        None => Ok(Box::pin(capacity.send(request, None)).await?),
     }
 }

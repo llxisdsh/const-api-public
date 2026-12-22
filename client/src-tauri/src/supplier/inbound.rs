@@ -6,6 +6,21 @@ pub(crate) async fn handle_supplier_request(
     tasks: Option<&SupplierRequestTasks>,
 ) -> Result<()> {
     let id = msg.id.clone();
+    if let Some(request) = msg.payload.get("public_search_v1") {
+        // supplier_for_request has already matched the active registration.
+        // Never accept the legacy implicit-primary route for a search.
+        let targeted = !config.channel_id.is_empty()
+            && msg.payload.get("target_channel_id").and_then(|v| v.as_str()) == Some(config.channel_id.as_str())
+            && msg.payload.get("target_supplier_unit_id").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty());
+        let results = if targeted && crate::runtime::supplier_search_enabled(config) {
+            crate::web_search::shared_search(request, config.use_system_proxy).await
+        } else { None };
+        let mut payload = serde_json::Map::new();
+        payload.insert("search_results".into(), serde_json::json!(results));
+        return send_supplier_message(outbound, SupplierMessage {
+            id, kind: "http_response".into(), payload, output_credit: None,
+        }).await;
+    }
     let wire =
         crate::surface_wire::SurfaceEnvelope::from_payload(&msg.payload).map_err(|error| {
             platform_execution_failure("request_surface_decode", "invalid_surface_wire", error)

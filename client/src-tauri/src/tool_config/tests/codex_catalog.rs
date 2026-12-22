@@ -11,6 +11,55 @@ fn catalog_test_model(id: &str) -> ToolModelInfo {
 }
 
 #[test]
+fn codex_written_catalog_follows_injection_settings_on_each_apply() {
+    with_temp_home(|_| {
+        let payload = serde_json::json!({
+            "data": [
+                {"id": "aaa-unlisted"},
+                {"id": "z-extra"},
+                {"id": "demo-first"},
+                {"id": "demo-hidden"},
+                {"id": "demo-no-tool", "const_api": {"capability_states": {"tool_calls": false}}}
+            ],
+            "const_api_model_presentation": {"schema_version": 1, "rules": [
+                {"pattern": "demo-hidden", "hidden": true},
+                {"pattern": "demo-*", "priority": 50, "hidden": false}
+            ]}
+        });
+        let mut config = crate::default_config();
+        let settings = &mut config.tool_model_injection;
+        settings.extra_models = vec!["z-*".into(), "demo-hidden".into()];
+        let path = codex_managed_catalog_path();
+        for (all, expected) in [
+            (true, vec!["demo-first", "aaa-unlisted", "z-extra"]),
+            (false, vec!["demo-first", "z-extra"]),
+        ] {
+            settings.all_models = all;
+            let models = settings.select_from_payload("codex", &payload).unwrap();
+            let catalog = build_codex_model_catalog(&models, &serde_json::Value::Null).unwrap();
+            apply_test_codex_catalog(&catalog).unwrap();
+            let stored = read_json_or_default(&path, serde_json::Value::Null).unwrap();
+            let slugs = stored["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["slug"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(slugs, expected);
+        }
+
+        let mut incompatible = payload;
+        incompatible["data"].as_array_mut().unwrap().retain(|model| {
+            matches!(model["id"].as_str(), Some("demo-no-tool" | "aaa-unlisted"))
+        });
+        assert_eq!(
+            settings.select_from_payload("codex", &incompatible).unwrap_err(),
+            "TOOL_MODEL_INJECTION_EMPTY"
+        );
+    });
+}
+
+#[test]
 fn codex_conversation_catalog_keeps_vision_but_excludes_media_generators() {
     let mut vision = catalog_test_model("vision-chat");
     vision.input_modalities.push("image".into());
@@ -55,7 +104,7 @@ fn tool_model_discovery_priority_reaches_array_based_tool_writers() {
 #[test]
 fn model_discovery_rules_also_filter_generated_claude_desktop_aliases() {
     let mut config = crate::default_config();
-    config.allow_model_equivalence = true;
+    config.allow_model_substitution = true;
     let model_ids = ["gpt-5.6-sol".to_string()];
     let routes = crate::model_compatibility::anthropic_model_routes(&config, &model_ids);
     assert!(routes.len() > 1);
@@ -77,7 +126,7 @@ fn model_discovery_rules_also_filter_generated_claude_desktop_aliases() {
 #[test]
 fn restricted_injection_preserves_claude_desktop_compatible_models() {
     let mut config = crate::default_config();
-    config.allow_model_equivalence = true;
+    config.allow_model_substitution = true;
     config.tool_model_injection.all_models = false;
     // No native Claude supply, and no Haiku recommendation: compatible models
     // must still be derived from the full supply snapshot, with admin hiding kept.
@@ -109,21 +158,17 @@ fn restricted_injection_preserves_claude_desktop_compatible_models() {
         "TOOL_MODEL_INJECTION_EMPTY"
     );
 
-    config.allow_model_equivalence = false;
+    config.allow_model_substitution = false;
     assert!(
         claude_desktop_inference_models(&config, &models).is_empty(),
         "exemption must not enable compatible routing"
     );
 }
 
-fn apply_test_codex_catalog(
-    source: CodexModelSource,
-    catalog: Option<&serde_json::Value>,
-) -> Result<ToolApplyResult> {
+fn apply_test_codex_catalog(catalog: &serde_json::Value) -> Result<ToolApplyResult> {
     apply_codex_config_with_catalog_and_progress(
         TOOL_CONFIG_OPENAI_BASE_URL,
         "sk-test",
-        Some(source),
         catalog,
         &mut |_, _, _, _| {},
     )
@@ -198,6 +243,51 @@ fn codex_catalog_context_and_reasoning_are_bounded_without_guessing_capabilities
     model.context_tokens = Some(u64::MAX);
     assert_eq!(codex_catalog_windows(&model, None), (CODEX_MAX_CATALOG_CONTEXT, CODEX_MAX_CATALOG_CONTEXT));
     assert!(build_codex_model_catalog(&[], &serde_json::Value::Null).is_err());
+
+    let gemini_reasoning = ToolModelInfo {
+        catalog_vendor: "google".into(),
+        reasoning: true,
+        reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
+        ..catalog_test_model("gemini-3.1-pro")
+    };
+    let gemini_legacy = ToolModelInfo {
+        catalog_vendor: "google".into(),
+        reasoning: true,
+        ..catalog_test_model("gemini-2.0-flash")
+    };
+    let openai_generic = ToolModelInfo {
+        catalog_vendor: "openai".into(),
+        reasoning: true,
+        reasoning_efforts: vec!["medium".into()],
+        ..catalog_test_model("gpt-future")
+    };
+    let gemini_catalog = build_codex_model_catalog(
+        &[gemini_reasoning, gemini_legacy, openai_generic],
+        &serde_json::Value::Null,
+    )
+    .unwrap();
+    let entries = gemini_catalog["models"].as_array().unwrap();
+    let by_slug = |slug: &str| {
+        entries
+            .iter()
+            .find(|entry| entry["slug"] == slug)
+            .expect(slug)
+    };
+    assert_eq!(by_slug("gemini-3.1-pro")["supports_reasoning_summaries"], true);
+    assert_eq!(
+        by_slug("gemini-3.1-pro")["supports_reasoning_summary_parameter"],
+        true
+    );
+    assert_eq!(by_slug("gemini-3.1-pro")["default_reasoning_summary"], "auto");
+    assert_eq!(
+        by_slug("gemini-2.0-flash")["supports_reasoning_summary_parameter"],
+        false
+    );
+    assert_eq!(by_slug("gemini-2.0-flash")["default_reasoning_summary"], "none");
+    assert_eq!(
+        by_slug("gpt-future")["supports_reasoning_summary_parameter"],
+        false
+    );
 }
 
 #[test]
@@ -292,7 +382,7 @@ fn codex_catalog_matches_offline_codex_smoke_fixture() {
 }
 
 #[test]
-fn codex_catalog_switch_restores_custom_directory_and_does_not_change_selected_model() {
+fn codex_catalog_restores_custom_directory_and_does_not_change_selected_model() {
     with_temp_home(|home| {
         let config_path = home.join(".codex/config.toml");
         fs::create_dir_all(config_path.parent().unwrap()).unwrap();
@@ -306,7 +396,7 @@ fn codex_catalog_switch_restores_custom_directory_and_does_not_change_selected_m
             &serde_json::Value::Null,
         )
         .unwrap();
-        apply_test_codex_catalog(CodexModelSource::Const, Some(&catalog)).unwrap();
+        apply_test_codex_catalog(&catalog).unwrap();
         let checked = check_codex_config(TOOL_CONFIG_OPENAI_BASE_URL, "sk-test").unwrap();
         assert!(checked.already_configured);
         assert_eq!(checked.details["codex_model_source"], "const");
@@ -317,17 +407,11 @@ fn codex_catalog_switch_restores_custom_directory_and_does_not_change_selected_m
                 .parse::<DocumentMut>()
                 .unwrap()["web_search"]
                 .as_str(),
-            Some("disabled")
+            Some("live")
         );
-        // Legacy calls must not silently disable a selected custom directory.
-        apply_codex_config(TOOL_CONFIG_OPENAI_BASE_URL, "sk-test").unwrap();
-        assert_eq!(
-            current_codex_model_source().unwrap(),
-            CodexModelSource::Const
-        );
-        let repeated = apply_test_codex_catalog(CodexModelSource::Const, Some(&catalog)).unwrap();
+        let repeated = apply_test_codex_catalog(&catalog).unwrap();
         assert!(repeated.files.is_empty());
-        apply_test_codex_catalog(CodexModelSource::Codex, None).unwrap();
+        remove_codex_config(TOOL_CONFIG_OPENAI_BASE_URL, "sk-test").unwrap();
         let config = read_text_or_empty(&config_path)
             .unwrap()
             .parse::<DocumentMut>()
@@ -340,13 +424,6 @@ fn codex_catalog_switch_restores_custom_directory_and_does_not_change_selected_m
             config["model_catalog_json"].as_str(),
             Some("C:/custom/models.json")
         );
-        assert_eq!(
-            current_codex_model_source().unwrap(),
-            CodexModelSource::Codex
-        );
-        // Generated file is retained while connected for reuse, and normal
-        // manifest removal cleans it up without touching the user's directory.
-        remove_codex_config(TOOL_CONFIG_OPENAI_BASE_URL, "sk-test").unwrap();
         assert!(!codex_managed_catalog_path().exists());
     });
 }
@@ -354,11 +431,7 @@ fn codex_catalog_switch_restores_custom_directory_and_does_not_change_selected_m
 #[test]
 fn codex_catalog_empty_apply_does_not_write_configuration() {
     with_temp_home(|home| {
-        let error = apply_test_codex_catalog(
-            CodexModelSource::Const,
-            Some(&serde_json::json!({"models": []})),
-        )
-        .unwrap_err();
+        let error = apply_test_codex_catalog(&serde_json::json!({"models": []})).unwrap_err();
         assert!(error.to_string().contains("MODELS_UNAVAILABLE"));
         assert!(!home.join(".codex/config.toml").exists());
         assert!(!home.join(".codex/auth.json").exists());
@@ -367,20 +440,54 @@ fn codex_catalog_empty_apply_does_not_write_configuration() {
 }
 
 #[test]
-fn codex_catalog_disable_without_manifest_and_remove_both_modes() {
-    with_temp_home(|home| {
-        let config_path = home.join(".codex/config.toml");
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        let mut doc = DocumentMut::new();
-        doc["model_catalog_json"] =
-            toml_value(codex_managed_catalog_path().to_string_lossy().as_ref());
-        fs::write(&config_path, doc.to_string()).unwrap();
-        apply_test_codex_catalog(CodexModelSource::Codex, None).unwrap();
-        assert!(!read_text_or_empty(&config_path)
-            .unwrap()
-            .contains("model_catalog_json"));
+fn codex_catalog_upgrades_legacy_provider_on_first_apply_and_recovers_missing_directory() {
+    with_temp_home(|_| {
+        let config_path = codex_home().join("config.toml");
+        let auth_path = codex_home().join("auth.json");
+        fs::create_dir_all(codex_home()).unwrap();
+        let legacy = upsert_codex_toml(
+            "model = 'gpt-6.2-astra'\nweb_search = 'cached'\n",
+            TOOL_CONFIG_OPENAI_BASE_URL,
+            "sk-test",
+        )
+        .unwrap();
+        let auth = upsert_codex_auth(serde_json::json!({}), "sk-test").unwrap();
+        let mut builder = ToolApplyBuilder::default();
+        write_json_with_backup(&auth_path, &auth, "codex", &mut builder).unwrap();
+        write_text_with_backup(&config_path, &legacy, "codex", &mut builder).unwrap();
+        let check = || check_codex_config(TOOL_CONFIG_OPENAI_BASE_URL, "sk-test").unwrap();
+        let launch_ready = || check_codex_launch_config(TOOL_CONFIG_OPENAI_BASE_URL, "sk-test").unwrap().already_configured;
+        let status = check();
+        assert!(!status.already_configured);
+        assert_eq!(status.details["has_managed_config"], "true");
+        assert_eq!(status.details["model_sync_policy"], "catalog");
+        assert!(launch_ready());
+        assert!(!check_codex_launch_config(TOOL_CONFIG_OPENAI_BASE_URL, "sk-different").unwrap().already_configured);
+        assert!(apply_test_codex_catalog(&serde_json::json!({"models":[]})).is_err());
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), legacy);
+        assert!(!codex_managed_catalog_path().exists());
+
+        let catalog = build_codex_model_catalog(&[catalog_test_model("gpt-6.2-astra")], &serde_json::Value::Null).unwrap();
+        apply_test_codex_catalog(&catalog).unwrap();
+        let applied = fs::read_to_string(&config_path).unwrap().parse::<DocumentMut>().unwrap();
+        assert!(uses_codex_managed_catalog(&applied, &codex_managed_catalog_path()));
+        assert_eq!(applied["model"].as_str(), Some("gpt-6.2-astra"));
+        assert_eq!(applied["web_search"].as_str(), Some("cached"));
+        assert!(check().already_configured);
+        assert!(apply_test_codex_catalog(&catalog).unwrap().files.is_empty());
+        fs::remove_file(codex_managed_catalog_path()).unwrap();
+        assert!(!check().already_configured);
+        assert!(!launch_ready());
+        apply_test_codex_catalog(&catalog).unwrap();
+        assert!(check().already_configured);
         remove_codex_config(TOOL_CONFIG_OPENAI_BASE_URL, "sk-test").unwrap();
+        assert!(!codex_managed_catalog_path().exists());
+        assert!(!read_text_or_empty(&config_path).unwrap().contains("model_catalog_json"));
     });
+}
+
+#[test]
+fn codex_catalog_remove_both_modes() {
     for mode in [
         ToolConfigRemoveMode::RestorePreConst,
         ToolConfigRemoveMode::NativeRoute,
@@ -391,7 +498,7 @@ fn codex_catalog_disable_without_manifest_and_remove_both_modes() {
                 &serde_json::Value::Null,
             )
             .unwrap();
-            apply_test_codex_catalog(CodexModelSource::Const, Some(&catalog)).unwrap();
+            apply_test_codex_catalog(&catalog).unwrap();
             remove_codex_config_with_progress_and_mode(
                 TOOL_CONFIG_OPENAI_BASE_URL,
                 "sk-test",
@@ -408,12 +515,12 @@ fn codex_catalog_disable_without_manifest_and_remove_both_modes() {
 }
 
 #[test]
-fn codex_catalog_disable_preserves_later_user_edits() {
+fn codex_catalog_removal_preserves_later_user_edits() {
     with_temp_home(|home| {
         let catalog =
             build_codex_model_catalog(&[catalog_test_model("custom")], &serde_json::Value::Null)
                 .unwrap();
-        apply_test_codex_catalog(CodexModelSource::Const, Some(&catalog)).unwrap();
+        apply_test_codex_catalog(&catalog).unwrap();
         let path = home.join(".codex/config.toml");
         let mut doc = read_text_or_empty(&path)
             .unwrap()
@@ -421,7 +528,6 @@ fn codex_catalog_disable_preserves_later_user_edits() {
             .unwrap();
         doc["model_catalog_json"] = toml_value("C:/user/edited.json");
         fs::write(&path, doc.to_string()).unwrap();
-        apply_test_codex_catalog(CodexModelSource::Codex, None).unwrap();
         remove_codex_config(TOOL_CONFIG_OPENAI_BASE_URL, "sk-test").unwrap();
         assert!(read_text_or_empty(&path)
             .unwrap()
@@ -445,9 +551,133 @@ fn codex_catalog_failed_config_write_rolls_back_directory_and_manifest() {
         let catalog =
             build_codex_model_catalog(&[catalog_test_model("custom")], &serde_json::Value::Null)
                 .unwrap();
-        assert!(apply_test_codex_catalog(CodexModelSource::Const, Some(&catalog)).is_err());
+        assert!(apply_test_codex_catalog(&catalog).is_err());
         assert!(!codex_managed_catalog_path().exists());
         assert!(!home.join(".codex/config.toml").exists());
         assert_eq!(fs::read(tool_config_manifest_path()).unwrap(), before);
     });
+}
+
+#[test]
+fn codex_web_search_is_never_managed_by_a_new_install_or_reapply() {
+    let catalog = build_codex_model_catalog(
+        &[catalog_test_model("custom")], &serde_json::Value::Null,
+    ).unwrap();
+    for choice in [None, Some("live"), Some("cached"), Some("disabled")] {
+        with_temp_home(|_| {
+            let path = codex_home().join("config.toml");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut original = "model = 'custom'\n".to_string();
+            if let Some(choice) = choice {
+                original.push_str(&format!("web_search = '{choice}' # personal\n"));
+            }
+            fs::write(&path, &original).unwrap();
+            for _ in 0..2 {
+                apply_test_codex_catalog(&catalog).unwrap();
+                let text = read_text_or_empty(&path).unwrap();
+                let doc = text.parse::<DocumentMut>().unwrap();
+                assert_eq!(doc.get("web_search").and_then(Item::as_str), choice);
+                if choice.is_some() {
+                    assert!(text.contains("# personal"));
+                }
+                let manifest = load_tool_config_manifest().unwrap();
+                assert!(!manifest.files[&manifest_file_key(&path)].fields.iter().any(codex_catalog_search_field));
+            }
+            remove_codex_config(TOOL_CONFIG_ROOT_URL, "sk-test").unwrap();
+            assert_eq!(read_text_or_empty(&path).unwrap(), original);
+        });
+    }
+}
+
+#[test]
+fn codex_reapply_retires_legacy_web_search_without_double_space_and_ignores_const_cache() {
+    let catalog =
+        build_codex_model_catalog(&[catalog_test_model("custom")], &serde_json::Value::Null)
+            .unwrap();
+
+    // 1. Legacy apply that overwrote user's `web_search = "live"` with `"disabled"`
+    //    restores `"live"` cleanly (no double space) and releases manifest ownership.
+    with_temp_home(|_| {
+        let config_path = codex_home().join("config.toml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(&config_path, "web_search = \"live\"\n").unwrap();
+        apply_test_codex_catalog(&catalog).unwrap();
+        // Simulate an older CONST build having written `web_search = "disabled"`.
+        let mut legacy = read_text_or_empty(&config_path)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        legacy["web_search"] = toml_value("disabled");
+        let mut builder = ToolApplyBuilder::default();
+        write_text_with_backup(&config_path, &legacy.to_string(), "codex", &mut builder).unwrap();
+
+        apply_test_codex_catalog(&catalog).unwrap();
+        let text = read_text_or_empty(&config_path).unwrap();
+        assert!(!text.contains("=  \""), "restored TOML must not double-space: {text}");
+        let doc = text.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["web_search"].as_str(), Some("live"));
+        let manifest = load_tool_config_manifest().unwrap();
+        let ownership = manifest.files.get(&manifest_file_key(&config_path)).unwrap();
+        assert!(
+            !ownership.fields.iter().any(codex_catalog_search_field),
+            "retired web_search field must be released from manifest after restore"
+        );
+    });
+
+    // 2. Legacy apply that added `web_search = "disabled"` when absent removes it on reapply;
+    //    a later user edit (`web_search = "cached"`) is preserved.
+    for (user_edit, expected) in [(None, None), (Some("cached"), Some("cached"))] {
+        with_temp_home(|_| {
+            let config_path = codex_home().join("config.toml");
+            apply_test_codex_catalog(&catalog).unwrap();
+            let mut legacy = read_text_or_empty(&config_path)
+                .unwrap()
+                .parse::<DocumentMut>()
+                .unwrap();
+            legacy["web_search"] = toml_value("disabled");
+            let mut builder = ToolApplyBuilder::default();
+            write_text_with_backup(&config_path, &legacy.to_string(), "codex", &mut builder)
+                .unwrap();
+            if let Some(edited) = user_edit {
+                let mut doc = read_text_or_empty(&config_path)
+                    .unwrap()
+                    .parse::<DocumentMut>()
+                    .unwrap();
+                doc["web_search"] = toml_value(edited);
+                fs::write(&config_path, doc.to_string()).unwrap();
+            }
+
+            apply_test_codex_catalog(&catalog).unwrap();
+            let doc = read_text_or_empty(&config_path)
+                .unwrap()
+                .parse::<DocumentMut>()
+                .unwrap();
+            assert_eq!(doc.get("web_search").and_then(Item::as_str), expected);
+            let manifest = load_tool_config_manifest().unwrap();
+            let ownership = manifest.files.get(&manifest_file_key(&config_path)).unwrap();
+            assert!(!ownership.fields.iter().any(codex_catalog_search_field));
+        });
+    }
+
+    // 3. Cached CONST-generated entries in models_cache.json are ignored as native metadata.
+    let cached = serde_json::json!({
+        "models": [{
+            "slug": "claude-opus-5-5",
+            "display_name": "claude-opus-5-5",
+            "description": "CONST API",
+            "shell_type": "unified_exec",
+            "supported_reasoning_levels": [{"effort": "medium", "description": "medium"}],
+            "support_verbosity": false,
+            "truncation_policy": {"mode": "tokens", "limit": 10000},
+            "model_messages": {
+                "instructions_template": CODEX_GENERIC_BASE_INSTRUCTIONS
+            },
+            "supports_parallel_tool_calls": true
+        }]
+    });
+    let built = build_codex_model_catalog(&[catalog_test_model("claude-opus-5-5")], &cached)
+        .unwrap();
+    let entry = &built["models"][0];
+    assert_eq!(entry["shell_type"], "default");
+    assert_eq!(entry["supports_parallel_tool_calls"], false);
 }

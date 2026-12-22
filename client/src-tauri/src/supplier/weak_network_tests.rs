@@ -129,6 +129,10 @@ mod weak_network_tests {
     }
     impl Upstream {
         async fn new() -> Self {
+            Self::with_initial_overload(false).await
+        }
+
+        async fn with_initial_overload(reject_once: bool) -> Self {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let (tx, calls) = mpsc::channel(16);
@@ -151,6 +155,12 @@ mod weak_network_tests {
                                     if !frame.is_text() { continue; }
                                     let body: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
                                     let turn = executions.fetch_add(1, Ordering::SeqCst);
+                                    if reject_once && turn == 0 {
+                                        let event = json!({"type":"error","error":{
+                                            "type":"service_unavailable_error","code":"server_is_overloaded"}});
+                                        ws.send(WsMessage::Text(event.to_string().into())).await.unwrap();
+                                        continue;
+                                    }
                                     if body["generate"] == false {
                                         let event = json!({"type":"response.completed","response":{
                                             "id":format!("resp-warmup-{turn}"),"model":body["model"],
@@ -242,8 +252,14 @@ mod weak_network_tests {
     }
 
     fn agent(urls: &Value, transport: &str, supplier: SupplierConfig) -> Agent {
+        agent_with_identity(urls, transport, supplier, uuid::Uuid::new_v4().to_string(), "weak-supplier")
+    }
+
+    fn agent_with_identity(
+        urls: &Value, transport: &str, supplier: SupplierConfig, client_id: String, token: &str,
+    ) -> Agent {
         let config = SupplierAgentConfig {
-            client_id: uuid::Uuid::new_v4().to_string(),
+            client_id,
             session_id: uuid::Uuid::new_v4().to_string(),
             suppliers: vec![supplier],
             server_ws_url: urls["websocket"].as_str().unwrap().into(),
@@ -252,7 +268,7 @@ mod weak_network_tests {
             } else {
                 String::new()
             },
-            access_token: Arc::new(StdMutex::new("weak-supplier".into())),
+            access_token: Arc::new(StdMutex::new(token.into())),
             account_refresh_notify: Arc::new(Notify::new()),
         };
         let (stop, shutdown) = oneshot::channel();
@@ -667,7 +683,7 @@ mod weak_network_tests {
                 let mut calls = recorded.lock().unwrap();
                 calls.push(body);
                 let number = calls.len();
-                if number == 4 {
+                if matches!(number, 4 | 5) {
                     let event = json!({"type":"error","x_fixture_event":number,
                         "error":{"code":429,"message":"rate limit exceeded"}});
                     return warp::reply::with_header(format!("data: {event}\n\n"), "content-type", "text/event-stream");
@@ -710,9 +726,10 @@ mod weak_network_tests {
         assert_eq!(limited["type"], "error", "{limited}");
         assert_eq!(limited["status"], 429, "{limited}");
         assert_eq!(limited["error"]["code"], 429);
-        assert_eq!(limited["x_fixture_event"], 4);
+        assert_eq!(limited["x_fixture_event"], 5);
         let calls = calls.lock().unwrap();
-        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.len(), 5);
+        assert_eq!(calls[3], calls[4], "exactly one supplier retry");
         assert_eq!(calls[0]["input"], input);
         assert_eq!(calls[0]["tools"], tools);
         assert_eq!(calls[0]["x_fixture_request"], "keep");
@@ -725,8 +742,25 @@ mod weak_network_tests {
         println!("PASS Responses WS through Go to HTTP/SSE: native fields, tool call/result, stored parent, usage and in-stream 429");
     }
 
-    async fn run_gemini_api(client: &Client, base: &str) {
+    fn neon_api_supplier(address: SocketAddr) -> SupplierConfig {
         use crate::source_driver::SourceDriverId;
+        const NEON: &str = "gemini-4-neon";
+        let mut supplier = native_supplier(address);
+        supplier.source_driver = SourceDriverId::GeminiApi;
+        supplier.default_target = crate::source_driver::source_driver(supplier.source_driver).unwrap().default_target.clone();
+        supplier.api_format = "gemini_native".into();
+        supplier.upstream_base_url = format!("http://{address}");
+        supplier.surface_bindings = crate::source_driver_surface_bindings(supplier.source_driver, &supplier.upstream_base_url);
+        supplier.detection_checks.clear();
+        supplier.capability_profiles[0].protocol = supplier.api_format.clone();
+        supplier.capability_profiles[0].model_pattern = NEON.into();
+        supplier.models = vec![NEON.into()];
+        supplier.public_model = NEON.into();
+        supplier.upstream_model = NEON.into();
+        supplier
+    }
+
+    async fn run_gemini_api(client: &Client, base: &str) {
         use warp::Filter;
 
         const NEON: &str = "gemini-4-neon";
@@ -744,29 +778,82 @@ mod weak_network_tests {
             });
         let (address, server) = crate::bind_ephemeral!(route, ([127, 0, 0, 1], 0));
         let task = tokio::spawn(server);
-        let mut supplier = native_supplier(address);
-        supplier.source_driver = SourceDriverId::GeminiApi;
-        supplier.default_target = crate::source_driver::source_driver(supplier.source_driver).unwrap().default_target.clone();
-        supplier.api_format = "gemini_native".into();
-        supplier.upstream_base_url = format!("http://{address}");
-        supplier.surface_bindings = crate::source_driver_surface_bindings(supplier.source_driver, &supplier.upstream_base_url);
-        supplier.detection_checks.clear();
-        supplier.capability_profiles[0].protocol = supplier.api_format.clone();
-        supplier.capability_profiles[0].model_pattern = NEON.into();
-        supplier.models = vec![NEON.into()];
-        supplier.public_model = NEON.into();
-        supplier.upstream_model = NEON.into();
+        let mut supplier = neon_api_supplier(address);
+        supplier.price_ratio = 1.2;
+        let mut cfg = crate::default_config();
+        cfg.api_key = "desktop-fixture".into();
+        cfg.account_device_api_key = "weak-consumer".into();
+        cfg.channels.clear();
+        cfg.endpoints = vec![usage_endpoint(&urls, "websocket")];
+        cfg.allow_model_substitution = false;
+        cfg.max_input_price_usd_per_1m = crate::local_pricing::normalize_max_input_price_usd(Some(1.0 / 7.0)).unwrap();
+        let shared = Arc::new(crate::proxy::ProxyShared::from_config(cfg, client.clone()));
+        *shared.platform_access_token.lock().unwrap() = "weak-consumer".into();
+        let proxy = crate::proxy_routes(shared.clone());
+        let mapping = crate::tool_model_mapping::encode(&crate::tool_model_mapping::ModelMap::from([
+            ("main".into(), NEON.into()),
+        ])).unwrap();
+        let desktop = || warp::test::request().method("POST").path("/tools/claude-desktop/anthropic/v1/messages")
+            .header("x-api-key","desktop-fixture").header(crate::tool_model_mapping::HEADER, &mapping)
+            .header("accept-language", "en-US")
+            .header("user-agent","claude-cli/2.1.354")
+            .json(&json!({"model":"const-claude-main","max_tokens":64,"stream":true,
+                "messages":[{"role":"user","content":"Hello"}]}));
+        let absent = desktop().reply(&proxy).await;
+        assert_eq!(absent.status(), 503);
+        assert_eq!(absent.headers()["x-const-error-code"], "no_supplier_route");
         let _agent = agent(&urls["supply"], "websocket", supplier);
         wait_for_registration(client, base, 1).await;
-        let pool = PlatformDuplexPool::default();
-        let (session, _) = open_platform_responses_duplex(&pool, &usage_endpoint(&urls, "websocket"),
-            Arc::new(StdMutex::new("weak-consumer".into())), Arc::new(Notify::new()), consumer_headers()).await.unwrap();
-        let (mut sender, mut receiver) = session.split();
+        crate::native_i18n::set_display_language("zh-CN");
+        let capped = desktop().reply(&proxy).await;
+        crate::native_i18n::set_display_language("en-US");
+        let capped_en = desktop().reply(&proxy).await;
+        crate::native_i18n::set_display_language("");
+        assert_eq!(capped.status(), 422, "Neon price limit: {}", String::from_utf8_lossy(capped.body()));
+        assert_eq!(capped.headers()["x-const-error-code"], "input_price_limit_exceeded");
+        assert!(capped.headers()["x-const-lowest-input-price-usd"].to_str().unwrap().parse::<f64>().unwrap() > 1.0 / 7.0);
+        let failure: Value = serde_json::from_slice(capped.body()).unwrap();
+        assert_eq!(failure["error"]["type"], "invalid_request_error");
+        let message = failure["error"]["message"].as_str().unwrap();
+        assert!(message.contains(NEON) && message.contains("input_price_limit_exceeded"));
+        assert!(message.contains("上限 ¥1。") && !message.contains('$'), "{message}");
+        assert_eq!(capped_en.status(), 422);
+        let failure_en: Value = serde_json::from_slice(capped_en.body()).unwrap();
+        let message_en = failure_en["error"]["message"].as_str().unwrap();
+        assert!(message_en.contains("$0.142857") && !message_en.contains('¥'), "{message_en}");
+        assert!(calls.lock().unwrap().is_empty(), "capped model reached the upstream");
+        println!("PASS Claude Desktop Neon: 503 when absent, localized CNY/USD 422 when only 1.2x is available, zero dispatches");
+        // Exercise the live settings and real proxy on one socket. An over-limit
+        // continuation must not consume its parent or close the session.
+        shared.live_config.lock().unwrap().max_input_price_usd_per_1m = Some(10.0);
+        let mut ws = warp::test::ws().path("/v1/responses")
+            .header("authorization", "Bearer desktop-fixture")
+            .handshake(proxy).await.unwrap();
         let mut frame = json!({"type":"response.create","model":NEON,"input":"first turn"});
         let mut ids = Vec::new();
-        for _ in 0..2 {
-            let event = adapter_turn(&mut sender, &mut receiver, frame).await;
-            assert_eq!(event["type"], "response.completed", "{event}");
+        for turn in 0..3 {
+            if turn == 2 {
+                shared.live_config.lock().unwrap().max_input_price_usd_per_1m = None;
+            }
+            ws.send_text(frame.to_string()).await;
+            let event = loop {
+                let msg = tokio::time::timeout(Duration::from_secs(10), ws.recv()).await.unwrap().unwrap();
+                let event: Value = serde_json::from_str(msg.to_str().unwrap()).unwrap();
+                match event["type"].as_str() {
+                    Some("response.created") if turn == 0 => {
+                        shared.live_config.lock().unwrap().max_input_price_usd_per_1m = Some(0.0);
+                    }
+                    Some("response.completed" | "response.failed" | "error") => break event,
+                    _ => {}
+                }
+            };
+            if turn == 1 {
+                assert_eq!(event["status"], 422);
+                assert_eq!(event["error"]["code"], "input_price_limit_exceeded");
+                assert_eq!(calls.lock().unwrap().len(), 1);
+                continue;
+            }
+            assert_eq!(event["type"], "response.completed");
             let response = &event["response"];
             assert_eq!(response["usage"]["input_tokens"], 12);
             ids.push(response["id"].as_str().unwrap().to_owned());
@@ -782,13 +869,95 @@ mod weak_network_tests {
         assert_eq!(contents[1]["parts"][0]["text"], "Gemini answer");
         assert_eq!(contents[2]["parts"][0]["text"], "second turn");
         task.abort();
-        println!("PASS Responses WS through Go to Gemini API: two turns, distinct IDs, exact model and history");
+        println!("PASS Responses WS through Go to Gemini API: cap changed and cleared, two executions, exact history");
+    }
+
+    // Use the same Antigravity adapter and desktop session on both sides
+    // of a live reorder. Only the first turn should produce a market bill.
+    async fn run_market_priority(client: &Client, base: &str, home: &std::path::Path, mut channel: ChannelConfig) {
+        use warp::Filter;
+
+        let urls = control(client, base, "reset", Value::Null).await;
+        let mut cfg = crate::default_config();
+        cfg.api_key = "desktop-fixture".into();
+        cfg.account_device_api_key = "weak-consumer".into();
+        cfg.max_input_price_usd_per_1m = crate::local_pricing::normalize_max_input_price_usd(Some(1.0 / 7.0)).unwrap();
+        cfg.allow_model_substitution = false;
+        let id = uuid::Uuid::new_v4().to_string();
+        channel.id = id.clone();
+        channel.enabled = true;
+        channel.share_enabled = true;
+        channel.price_ratio = 0.02;
+        let own = crate::supplier_from_channel(&channel);
+        channel.v2.local_priority = Some(3);
+        cfg.channels = vec![channel];
+        cfg.platform_priority = Some(2);
+        cfg.prefer_local_supply = true;
+        cfg.platform_supply_enabled = true;
+        cfg.endpoints = vec![usage_endpoint(&urls, "websocket")];
+        let _own = agent_with_identity(
+            &urls["supply"], "websocket", own, cfg.client_id.clone(), &cfg.account_device_api_key,
+        );
+        wait_for_registration(client, base, 1).await;
+        let shared = Arc::new(crate::proxy::ProxyShared::from_config(cfg, client.clone()));
+        let proxy = warp::method().and(warp::path::full()).and(crate::proxy::optional_raw_query())
+            .and(warp::header::headers_cloned()).and(warp::body::bytes())
+            .and(crate::proxy::with_shared(shared.clone())).and_then(crate::proxy::proxy_request);
+        let mapping = crate::tool_model_mapping::encode(&crate::tool_model_mapping::ModelMap::from([
+            ("main".into(), "gemini-4-neon".into()),
+        ])).unwrap();
+        let prompt_count = || std::fs::read_to_string(home.join("fixture-methods")).unwrap()
+            .lines().filter(|line| *line == "session/prompt").count();
+        let before = prompt_count();
+        for (rank, ingress, count) in [(2, "supplier_agent", 1), (4, "local_proxy", 2)] {
+            shared.live_config.lock().unwrap().platform_priority = Some(rank);
+            let response = warp::test::request().method("POST").path("/tools/claude-desktop/anthropic/v1/messages")
+                .header("x-api-key","desktop-fixture").header(crate::tool_model_mapping::HEADER, &mapping)
+                .header("user-agent","claude-cli/2.1.354").header("x-claude-code-session-id", "market-priority")
+                .json(&json!({"model":"const-claude-main","max_tokens":64,"stream":true,"output_config":{"effort":"low"},
+                    "messages":[{"role":"user","content":format!("turn {count} verify-depth=gemini-4-neon:low")}]}))
+                .reply(&proxy).await;
+            assert_eq!(response.status(), 200, "Neon market rank {rank}: {}", String::from_utf8_lossy(response.body()));
+            assert!(String::from_utf8_lossy(response.body()).contains("message_stop"));
+            assert!(!response.headers().contains_key("x-const-api-market-tried-units"));
+            assert_eq!(prompt_count(), before + count);
+            let rows = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let rows = read_subscription_usage_records(50, None).unwrap().into_iter()
+                        .filter(|row| row["channel_id"] == id).collect::<Vec<_>>();
+                    if rows.len() >= count {
+                        break rows;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }).await.expect("Antigravity channel log after the last SSE frame");
+            assert_eq!(rows.len(), count);
+            assert_eq!(rows[0]["ingress"], ingress, "Neon market rank {rank}");
+        }
+        let records = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let s = state(client, base).await;
+                if s["ledger"].as_array().is_some_and(|rows| !rows.is_empty())
+                    && s["usage"].as_array().is_some_and(|rows| !rows.is_empty()) {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("market call should produce usage and a bill");
+        assert_eq!(records["ledger"].as_array().unwrap().len(), 1);
+        assert_eq!(records["usage"].as_array().unwrap().len(), 1);
+        let bill = &records["ledger"][0];
+        assert_eq!(bill["request_id"], records["usage"][0]["request_id"]);
+        assert_eq!(bill["channel_id"], id);
+        assert_eq!(bill["price_ratio"], 0.02);
+        assert!(bill["charged_usd"].as_f64().unwrap() > 0.0);
+        println!("PASS Claude Desktop Neon ACP: own 0.02x market then local, two executions, two channel logs, one usage and one bill");
     }
 
     async fn run_acp(client: &Client, base: &str, home: &std::path::Path) {
         const NEON: &str = "gemini-4-neon";
         let urls = control(client, base, "reset", Value::Null).await;
-        let mut sol = Upstream::new().await;
+        let mut sol = Upstream::with_initial_overload(true).await;
         let _sol_agent = agent(&urls["supply"], "websocket", native_supplier(sol.address));
         wait_for_registration(client, base, 1).await;
         let endpoint = usage_endpoint(&urls, "websocket");
@@ -824,10 +993,12 @@ mod weak_network_tests {
                 call.rest.send(()).unwrap();
             });
             assert_eq!(event["response"]["model"], MODEL, "Sol must be an eligible substitute: {event}");
-            assert_eq!(sol.count.load(Ordering::SeqCst), 1);
+            assert_eq!(sol.count.load(Ordering::SeqCst), 2, "one retry on the bound supplier");
         }
         let mut channel = crate::antigravity_cli::platform_fixture_channel(home);
         channel.models = vec![NEON.into()];
+        channel.price_ratio = 0.02;
+        let cheap_id = channel.id.clone();
         let mut supplier = crate::supplier_from_channel(&channel);
         supplier.enabled = true;
         supplier.public_model = NEON.into();
@@ -930,8 +1101,11 @@ mod weak_network_tests {
         }
         // Change the supplier's local policy after the platform socket opened.
         // The next turn observes the saved choice even with the original channel snapshot.
-        {
+        let supplier_state = {
             let mut cfg = crate::default_config();
+            cfg.configure_search_skill = false;
+            channel.enabled = true;
+            channel.share_enabled = true;
             cfg.channels = vec![channel];
             let path = home.join("acp-channel-config.json");
             crate::write_config_to_path(&path, &cfg).unwrap();
@@ -951,7 +1125,8 @@ mod weak_network_tests {
                 assert_eq!(event["type"], "response.completed", "channel opt-in={forward}: {event}");
             }
             println!("PASS Antigravity channel prompt settings on the same platform WebSocket");
-        }
+            state
+        };
         // Codex can retry an initial HTTP 503 even with no supplier attempts.
         // Exercise the HTTP entry and its own preflight with the switch off.
         let http = client.post(format!("{}/v1/responses", endpoint.base_url))
@@ -990,26 +1165,71 @@ mod weak_network_tests {
         // mapped target, including when cross-model fallback is disabled.
         {
             use warp::Filter;
+            // Substitute only the public endpoint. Both clients, the Go platform
+            // and the supplier's normal source selection and HTTP parser run.
+            let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let observed = queries.clone();
+            let mdn = warp::get().and(warp::path("search"))
+                .and(warp::query::<std::collections::HashMap<String, String>>())
+                .and(warp::header::headers_cloned())
+                .map(move |params: std::collections::HashMap<String, String>, headers: warp::http::HeaderMap| {
+                    assert!(matches!(params["q"].as_str(), "CONST fixture MDN" | "example search" | "first miss" | "both miss"));
+                    assert_eq!(params["locale"], "en-US");
+                    assert_eq!(params["size"], "5");
+                    assert_eq!(params.len(), 3);
+                    for private in ["authorization", "cookie", "x-api-key", "x-const-search", "x-claude-code-session-id"] {
+                        assert!(!headers.contains_key(private));
+                    }
+                    let attempt = observed.fetch_add(1, Ordering::SeqCst);
+                    if params["q"] == "both miss" || (params["q"] == "first miss" && attempt == 0) {
+                        return warp::reply::json(&json!({"documents":[]}));
+                    }
+                    warp::reply::json(&json!({"documents":[{"mdn_url":"/en-US/docs/Fetch","title":"Fetch","summary":"fixture"}]}))
+                });
+            let (addr, serve) = crate::bind_ephemeral!(mdn, ([127, 0, 0, 1], 0));
+            crate::web_search::FIXTURE_MDN.set(format!("http://{addr}/search")).unwrap();
+            let mdn_task = tokio::spawn(serve);
             let mut cfg = crate::default_config();
             cfg.api_key = "desktop-fixture".into();
+            cfg.configure_search_skill = false;
             cfg.account_device_api_key = "weak-consumer".into();
             cfg.channels.clear();
             cfg.endpoints = vec![endpoint.clone()];
-            cfg.allow_model_equivalence = false;
+            cfg.allow_model_substitution = false;
             let shared = Arc::new(crate::proxy::ProxyShared::from_config(cfg, client.clone()));
             let proxy = warp::method().and(warp::path::full()).and(crate::proxy::optional_raw_query())
                 .and(warp::header::headers_cloned()).and(warp::body::bytes())
-                .and(crate::proxy::with_shared(shared)).and_then(crate::proxy::proxy_request);
+                .and(crate::proxy::with_shared(shared.clone())).and_then(crate::proxy::proxy_request);
             let map = crate::tool_model_mapping::ModelMap::from([("sonnet".into(), NEON.into())]);
             let header = crate::tool_model_mapping::encode(&map).unwrap();
             for stream in [false, true] {
                 let mapped = warp::test::request().method("POST").path("/tools/claude-desktop/anthropic/v1/messages")
                     .header("x-api-key","desktop-fixture").header(crate::tool_model_mapping::HEADER, &header)
+                    .header("user-agent","claude-cli/2.1.353").header("x-claude-code-session-id", "fixture-desktop")
                     .json(&json!({"model":"const-claude-sonnet","max_tokens":64,"stream":stream,"output_config":{"effort":"low"},
                         "messages":[{"role":"user","content":format!("verify-depth={NEON}:low")}]}))
                     .reply(&proxy).await;
                 assert_eq!(mapped.status(), 200, "{}", String::from_utf8_lossy(mapped.body()));
+                assert!(!mapped.headers().contains_key("x-const-search"));
+                let search_request = || warp::test::request().method("POST").path(crate::web_search::SUPPLIER_PATH)
+                    .header("x-api-key","desktop-fixture")
+                    .json(&json!({"tool":"claude","query":"CONST fixture MDN","sources":"mdn","session":"fixture-desktop"}));
+                let search = search_request().reply(&proxy).await;
+                assert_eq!(search.status(),200, "no supplier search result (stream={stream})");
+                let result: Value = serde_json::from_slice(search.body()).unwrap();
+                assert_eq!(result["results"][0]["url"], "https://developer.mozilla.org/en-US/docs/Fetch");
                 if stream {
+                    // The ticket still has a use left. Turning off sharing must
+                    // take effect before the supplier makes another HTTP request.
+                    for enabled in [false, true] {
+                        crate::config::commit_config_update(&supplier_state.config_path, &supplier_state.proxy_config, |cfg| {
+                            cfg.channels[0].share_enabled = enabled;
+                            Ok(())
+                        }).unwrap();
+                        if !enabled {
+                            assert_eq!(search_request().reply(&proxy).await.status(), 503);
+                        }
+                    }
                     let events: Vec<Value> = std::str::from_utf8(mapped.body()).unwrap().lines()
                         .filter_map(|line| serde_json::from_str(line.strip_prefix("data:")?.trim()).ok()).collect();
                     assert!(events.iter().any(|e| e["type"] == "message_start" && e["message"]["model"] == NEON));
@@ -1018,13 +1238,116 @@ mod weak_network_tests {
                     let reply: Value = serde_json::from_slice(mapped.body()).unwrap();
                     assert_eq!(reply["model"], NEON);
                     let text: String = reply["content"].as_array().unwrap().iter().filter_map(|b| b["text"].as_str()).collect();
-                    // The existing Messages adapter can also render an unsigned
-                    // thought as a preceding text block. Verify the final answer.
-                    assert!(text.ends_with("hello world"));
+                    assert_eq!(text, "hello world");
                     assert!(reply["usage"]["input_tokens"].as_u64().is_some_and(|n| n > 0));
                 }
             }
-            println!("PASS buffered and streaming Claude Desktop Sonnet mapping through the consumer proxy, real Go platform and Neon ACP supplier");
+            println!("PASS buffered and streaming Desktop mapping and supplier search through the consumer proxy, real Go platform and Neon ACP supplier");
+
+            let before_search = methods();
+            queries.store(0, Ordering::SeqCst);
+            let gemini = warp::test::request().method("POST")
+                .path("/gemini/v1beta/models/gemini-4-neon:generateContent")
+                .header("x-api-key", "desktop-fixture").header("user-agent", "GeminiCLI/0.1")
+                .json(&json!({"systemInstruction":{"parts":[{"text":"caller-only fixture"}]},
+                    "contents":[{"role":"user","parts":[{"text":"example search"}]}],
+                    "tools":[{"googleSearch":{}}]})).reply(&proxy).await;
+            assert_eq!(gemini.status(),200,"Gemini CLI helper rejected: {}",String::from_utf8_lossy(gemini.body()));
+            let result:Value=serde_json::from_slice(gemini.body()).unwrap();
+            assert_eq!(result["candidates"][0]["groundingMetadata"]["groundingChunks"][0]["web"]["uri"],
+                "https://developer.mozilla.org/en-US/docs/Fetch", "missing Gemini CLI grounding: {result}");
+            assert_eq!(result["usageMetadata"]["totalTokenCount"], 0);
+            assert_eq!(queries.load(Ordering::SeqCst), 1);
+            assert_eq!(methods(), before_search);
+            assert!(!result.to_string().contains("caller-only"));
+            println!("PASS Gemini CLI standalone search through Go and public sources without ACP");
+            // A second Neon supplier advertises native hosted search. Search must not
+            // change the chosen price, even without a consumer cap (JSON).
+            let expensive_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let calls = expensive_calls.clone();
+            let route = warp::post().map(move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                warp::reply::json(&json!({"modelVersion":NEON, "candidates":[{"content":{"role":"model",
+                    "parts":[{"text":"expensive"}]},"finishReason":"STOP"}]}))
+            });
+            let (addr, server) = crate::bind_ephemeral!(route, ([127, 0, 0, 1], 0));
+            let task = tokio::spawn(server);
+            let mut expensive = neon_api_supplier(addr);
+            expensive.price_ratio = 1.2;
+            expensive.capability_profiles[0].hosted_tools = vec!["web_search".into()];
+            let _expensive_agent = agent(&urls["supply"], "websocket", expensive);
+            wait_for_registration(client, base, 3).await;
+            for (allow, stream, query) in [
+                (true, false, "example search"), (true, true, "example search"),
+                (true, false, "first miss"), (true, true, "first miss"),
+                (true, true, "both miss"), (false, true, "example search"),
+            ] {
+                queries.store(0, Ordering::SeqCst);
+                shared.live_config.lock().unwrap().max_input_price_usd_per_1m = stream.then_some(0.1);
+                crate::config::commit_config_update(&supplier_state.config_path, &supplier_state.proxy_config, |cfg| {
+                    cfg.channels[0].share_enabled = allow;
+                    Ok(())
+                }).unwrap();
+                let reply = warp::test::request().method("POST")
+                    .path("/tools/claude-desktop/anthropic/v1/messages?beta=true")
+                    .header("x-api-key","desktop-fixture").header(crate::tool_model_mapping::HEADER, &header)
+                    .header("user-agent", "claude-cli/2.1.353")
+                    .json(&json!({
+                        "model":"const-claude-sonnet", "max_tokens":32000, "stream":stream,
+                        "system":[{"type":"text","text":"You run a web search for another Claude model, caller-only fixture"}],
+                        "messages":[{"role":"user","content":[{"type":"text","text":format!("Perform a web search for the query: {query}")}]}],
+                        "tools":[{"type":"web_search_20250305","name":"web_search","max_uses":8}],
+                        "tool_choice":{"type":"auto"}
+                    })).reply(&proxy).await;
+                let body = std::str::from_utf8(reply.body()).unwrap();
+                assert_eq!(reply.status(), 200, "search allowed={allow}, stream={stream}: {body}");
+                assert!(!reply.headers().contains_key(crate::proxy::agent_search::PUBLIC_SEARCH_MISS));
+                assert_eq!(body.contains("https://developer.mozilla.org/en-US/docs/Fetch"), query != "both miss", "{query} stream={stream}: {body}");
+                assert_eq!(body.contains("unavailable"), query == "both miss", "{body}");
+                assert!(!body.contains("caller-only"));
+                if stream {
+                    assert_eq!(body.matches("event: message_stop").count(), 1);
+                }
+                assert_eq!(queries.load(Ordering::SeqCst), if query == "example search" { 1 } else { 2 });
+                assert_eq!(methods(), before_search, "independent search started agy");
+            }
+            // Two normal Desktop turns, five public lookups and one preflight
+            // refusal. A local fallback must not create another market request.
+            let usage = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let snapshot = state(client, base).await;
+                    let rows: Vec<_> = snapshot["usage"].as_array().unwrap().iter()
+                        .filter(|row| row["request_path"].as_str().is_some_and(|p| p.contains("/messages")))
+                        .cloned().collect();
+                    if rows.len() >= 8 {
+                        break rows;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }).await.expect("Desktop and search records did not settle");
+            assert_eq!(usage.len(), 8, "unexpected duplicate settlement");
+            for stream in [false, true] {
+                let searches: Vec<_> = usage.iter().filter(|row| {
+                    row["stream"].as_bool().unwrap_or(false) == stream && row["input_tokens"].as_u64().unwrap_or(0) == 0
+                        && row["http_status"] == 200
+                }).collect();
+                assert_eq!(searches.len(), if stream { 3 } else { 2 }, "public lookups, stream={stream}");
+                for search in searches {
+                    assert_eq!(search["upstream_model"], NEON);
+                    assert_eq!(search["channel_id"], cheap_id);
+                    assert_eq!(search["pricing_evidence"]["price_ratio"], 0.02);
+                    assert_eq!(search["output_tokens"].as_u64().unwrap_or(0), 0);
+                    assert_eq!(search["charged"], 0.0);
+                    assert_eq!(search["supplier_earned"], 0.0);
+                }
+            }
+            let refused = usage.iter().find(|row| row["http_status"] == 422).expect("revoked search");
+            assert_eq!(refused["charged"], 0.0);
+            assert_eq!(refused["supplier_earned"], 0.0);
+            assert_eq!(expensive_calls.load(Ordering::SeqCst), 0);
+            task.abort();
+            mdn_task.abort();
+            println!("PASS Claude Desktop WebSearch on Neon 0.02x over 1.2x without ACP or charges, JSON, capped SSE, at most one local fallback, revoked sharing and skill off");
         }
         // Sol is in the same fixture compatibility group. With its channel offline,
         // the Gemini URL still names Sol while the platform dispatches Neon.
@@ -1064,8 +1387,13 @@ mod weak_network_tests {
         assert_eq!(failed["type"], "error", "{failed}");
         assert_eq!(failed["status"], 429, "{failed}");
         assert_eq!(methods().lines().filter(|line| *line == "session/prompt").count(), before_failure + 1);
-        assert_eq!(sol.count.load(Ordering::SeqCst), 1, "only the substitution control should reach Sol");
+        assert_eq!(sol.count.load(Ordering::SeqCst), 2, "only the substitution control and its retry should reach Sol");
         println!("PASS Responses WS through Go: Sol substitution when Neon is absent, exact Neon ACP when both are available, two turns, cached usage and upstream 429");
+
+        let own = supplier_state.proxy_config.lock().unwrap().channels[0].clone();
+        drop(_agent);
+        drop(_sol_agent);
+        run_market_priority(client, base, home, own).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

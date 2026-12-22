@@ -1,4 +1,5 @@
 import { modelDisplayName } from "./modelPresentation";
+import type { BuiltinSkill } from "./appTypes";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -125,7 +126,6 @@ import type {
   ChannelUpstreamTestResult,
   ClientConfig,
   ClientConfigV5Wire,
-  DevRequestRoute,
   CodexSessionScanResult,
   ConfirmDialogState,
   CopyField,
@@ -179,6 +179,7 @@ import {
   type UsageStat
 } from "./callLogs";
 import {
+  PLATFORM_MARKET_PRIORITY_ID,
   channelsVisibleInModelMarket,
   configuredModelMarketChannelCount,
   applyLocalPriorities,
@@ -188,8 +189,11 @@ import {
 import {
   DEFAULT_CLAUDE_MODEL_SETTINGS,
   claudeModelSettingsEqual,
-  readClaudeModelSettings,
   desktopMappingFromStatus,
+  normalizeClaudeModelSettings,
+  readClaudeDesktopModelMapping,
+  readClaudeModelSettings,
+  writeClaudeDesktopModelMapping,
   writeClaudeModelSettings,
   type ClaudeModelSettings,
 } from "./claudeModelSettings";
@@ -263,7 +267,7 @@ import { toolSupportsModelInjectionSelection, type ToolModelInjectionSettings, t
 import {
   DEFAULT_TOOL_PROTOCOLS,
   TOOL_PROTOCOLS_BY_TOOL,
-  codexModelSourceFromStatus,
+  readToolProtocolSelections,
   toolConfigCheckFailed,
   toolConfigCapabilityWarning,
   toolHasManagedConfig,
@@ -271,7 +275,7 @@ import {
   toolProtocolId,
   toolRemovalCopy,
   toolSyncsModelsOnLaunch,
-  type CodexModelSource,
+  writeToolProtocolSelections,
   type ToolProtocolId
 } from "./toolMenuPresentation";
 import {
@@ -837,8 +841,8 @@ export function sourceDriverCardPresentation(driver: SourceDriver): Pick<React.C
 
 export type AppTab = "access" | "supplier" | "about" | "account";
 
-type RoutingSwitch = "prefer_local_supply" | "allow_model_equivalence" | "protect_outgoing_secrets" | "configure_image_skill";
-type RoutingPreference = RoutingSwitch | "development_request_route";
+type RoutingSwitch = "platform_supply_enabled" | "prefer_local_supply" | "allow_model_substitution" | "protect_outgoing_secrets" | "configure_image_skill" | "configure_session_skill" | "configure_search_skill";
+type RoutingPreference = RoutingSwitch | "max_input_price_usd_per_1m";
 
 type AppControllerOptions = {
   initialTab?: AppTab;
@@ -862,6 +866,9 @@ export function useAppController({
   const [config, setConfig] = useState<ClientConfig>(emptyConfig);
 
   const [savedConfig, setSavedConfig] = useState<ClientConfig>(emptyConfig);
+  const [configLoadState, setConfigLoadState] = useState<"loading" | "ready" | "failed">(
+    () => hasTauriRuntime() ? "loading" : "ready",
+  );
 
   const [configActionBusy, setConfigActionBusy] = useState(false);
   const [pendingPriorities, setPendingPriorities] = useState<Record<string, number> | null>(null);
@@ -935,37 +942,101 @@ export function useAppController({
 
   const [toolOrder, setToolOrder] = useState<ToolCatalogId[]>(readToolOrder);
 
-  const [toolConfigChecking, setToolConfigChecking] = useState(false);
+  const [toolChecksRunning, setToolConfigChecking] = useState(false);
+  const toolConfigChecking = configLoadState === "loading" || toolChecksRunning;
 
   const toolConfigStatusEpochRef = useRef<Record<string, number>>({});
   const toolConfigChecksRunningRef = useRef<Record<string, number>>({});
+  const toolConfigStatusesRef = useRef(toolConfigStatuses);
+  toolConfigStatusesRef.current = toolConfigStatuses;
 
   const toolProtocolDraftTouchedRef = useRef<Record<string, boolean>>({});
 
-  const codexModelSourceTouchedRef = useRef(false);
-  const [codexModelSource, setCodexModelSource] = useState<CodexModelSource>("codex");
-
-  function changeCodexModelSource(value: CodexModelSource) {
-    codexModelSourceTouchedRef.current = true;
-    setCodexModelSource(value);
-  }
-
   const [toolProtocolSelections, setToolProtocolSelections] = useState<Record<string, ToolProtocolId>>(
-      DEFAULT_TOOL_PROTOCOLS,
+      readToolProtocolSelections,
     );
+  const toolProtocolSelectionsRef = useRef(toolProtocolSelections);
+  toolProtocolSelectionsRef.current = toolProtocolSelections;
+
+  function changeToolProtocolSelection(tool: string, protocol: ToolProtocolId) {
+    toolProtocolDraftTouchedRef.current[tool] = true;
+    const next = { ...toolProtocolSelectionsRef.current, [tool]: protocol };
+    toolProtocolSelectionsRef.current = next;
+    setToolProtocolSelections(next);
+    writeToolProtocolSelections(next);
+  }
 
   const [claudeModelSettings, setClaudeModelSettings] = useState<ClaudeModelSettings>(
       readClaudeModelSettings,
     );
+  const claudeModelSettingsRef = useRef(claudeModelSettings);
+  claudeModelSettingsRef.current = claudeModelSettings;
 
   const [claudeModelDraft, setClaudeModelDraft] = useState<ClaudeModelSettings>(
       () => ({ ...claudeModelSettings }),
     );
+  const claudeModelDraftRef = useRef(claudeModelDraft);
+  claudeModelDraftRef.current = claudeModelDraft;
+
+  function changeClaudeModelSettings(settings: ClaudeModelSettings) {
+    const normalized = normalizeClaudeModelSettings(settings);
+    const currentStatus = toolConfigStatusesRef.current.claude;
+    if (currentStatus && !toolHasManagedConfig(currentStatus)) {
+      storeAppliedClaudeModelSettings(normalized);
+      return;
+    }
+    claudeModelDraftRef.current = normalized;
+    setClaudeModelDraft(normalized);
+  }
+
+  function statusHasValidDesktopMapping(status: ToolApplyResult | null | undefined): boolean {
+    return toolHasManagedConfig(status)
+      && status?.details?.tool_model_mapping !== undefined
+      && status.details?.tool_model_mapping_needs_repair !== "true";
+  }
+
+  const [storedDesktopMapping, setStoredDesktopMapping] = useState<ClaudeModelSettings | null>(
+      readClaudeDesktopModelMapping,
+    );
   const [desktopMappingDraft, setDesktopMappingDraft] = useState<ClaudeModelSettings | null>(null);
-  const savedDesktopMapping = useMemo(() => desktopMappingFromStatus(
-    toolConfigStatuses["claude-desktop"]?.details?.tool_model_mapping,
-  ), [toolConfigStatuses["claude-desktop"]?.details?.tool_model_mapping]);
-  const desktopMappingChanged = desktopMappingDraft !== null && !claudeModelSettingsEqual(savedDesktopMapping, desktopMappingDraft);
+  const desktopMappingDraftRef = useRef(desktopMappingDraft);
+  desktopMappingDraftRef.current = desktopMappingDraft;
+  const desktopStatusForMapping = toolConfigStatuses["claude-desktop"];
+  const desktopConfigured = toolHasManagedConfig(desktopStatusForMapping);
+  const savedDesktopMapping = useMemo(() => {
+    const statusMapping = desktopStatusForMapping?.details?.tool_model_mapping;
+    if (statusHasValidDesktopMapping(desktopStatusForMapping) && statusMapping !== undefined) {
+      return desktopMappingFromStatus(statusMapping);
+    }
+    return storedDesktopMapping ?? { ...DEFAULT_CLAUDE_MODEL_SETTINGS };
+  }, [desktopStatusForMapping, storedDesktopMapping]);
+  const savedDesktopMappingRef = useRef(savedDesktopMapping);
+  savedDesktopMappingRef.current = savedDesktopMapping;
+  const desktopMappingChanged = desktopConfigured
+    && desktopMappingDraft !== null
+    && !claudeModelSettingsEqual(savedDesktopMapping, desktopMappingDraft);
+
+  function storeAppliedDesktopMapping(settings: ClaudeModelSettings) {
+    const normalized = normalizeClaudeModelSettings(settings);
+    if (!statusHasValidDesktopMapping(toolConfigStatusesRef.current["claude-desktop"])) {
+      savedDesktopMappingRef.current = normalized;
+    }
+    setStoredDesktopMapping((current) => (current && claudeModelSettingsEqual(current, normalized) ? current : normalized));
+    writeClaudeDesktopModelMapping(normalized);
+  }
+
+  function changeDesktopMapping(settings: ClaudeModelSettings) {
+    const normalized = normalizeClaudeModelSettings(settings);
+    const currentStatus = toolConfigStatusesRef.current["claude-desktop"];
+    if (currentStatus && !toolHasManagedConfig(currentStatus)) {
+      storeAppliedDesktopMapping(normalized);
+      desktopMappingDraftRef.current = null;
+      setDesktopMappingDraft(null);
+      return;
+    }
+    desktopMappingDraftRef.current = normalized;
+    setDesktopMappingDraft(normalized);
+  }
 
   const toolOperationRunningRef = useRef<Record<string, boolean>>({});
 
@@ -1180,7 +1251,7 @@ export function useAppController({
 
   const configActionInFlightRef = useRef(false);
 
-  const routingPreferenceSavesRef = useRef(new Map<RoutingPreference | "media_skill_tools", Promise<void>>());
+  const routingPreferenceSavesRef = useRef(new Map<RoutingPreference | BuiltinSkill, Promise<void>>());
 
   const activeCallLogRef = useRef<ActiveCallLog | null>(null);
 
@@ -1256,7 +1327,15 @@ export function useAppController({
     );
 
   const priorityChannels = useMemo(
-      () => pendingPriorities ? applyLocalPriorities(channels, pendingPriorities) : channelsByLocalPriority(channels),
+      () => {
+        if (!pendingPriorities) return channelsByLocalPriority(channels);
+        const localPatch = Object.fromEntries(
+          Object.entries(pendingPriorities).filter(([id]) => id !== PLATFORM_MARKET_PRIORITY_ID),
+        );
+        return Object.keys(localPatch).length > 0
+          ? applyLocalPriorities(channels, localPatch)
+          : channelsByLocalPriority(channels);
+      },
       [channels, pendingPriorities],
     );
   const displayChannels = useMemo(
@@ -1527,6 +1606,14 @@ export function useAppController({
       octop: { icon: null, customIcon: "octop", fallback: Bot, tone: "#ef3340" },
       toonflow: { icon: null, customIcon: "toonflow", fallback: Bot, tone: "#111827" },
       "antigravity-cli": { icon: null, customIcon: "antigravity", fallback: Terminal, tone: "#4169e1" },
+      "omp": { icon: null, customIcon: "omp", fallback: Terminal, tone: "var(--text)" },
+      "crush": { icon: null, customIcon: "crush", fallback: Terminal, tone: "var(--text)" },
+      "kilo": { icon: null, customIcon: "kilo-code", fallback: Terminal, tone: "var(--text)" },
+      "droid": { icon: null, customIcon: "droid", fallback: Terminal, tone: "var(--text)" },
+      "openclaude": { icon: null, customIcon: "openclaude", fallback: Terminal, tone: "var(--text)" },
+      "continue": { icon: null, customIcon: "continue", fallback: Terminal, tone: "var(--text)" },
+      "prime-agent": { icon: null, customIcon: "prime-agent", fallback: Terminal, tone: "var(--text)" },
+      "jcode": { icon: null, customIcon: "jcode", fallback: Terminal, tone: "var(--text)" },
       "t3-code": { icon: null, customIcon: "t3-code", fallback: Bot, tone: "#111827" },
       "vibe-trading": { icon: null, customIcon: "vibe-trading", fallback: Bot, tone: "#ef5a46" },
       zcode: { icon: null, customIcon: "zcode", fallback: Code2, tone: "#111315" },
@@ -1683,13 +1770,14 @@ export function useAppController({
     }, [activeCallLog]);
 
   useEffect(() => {
-      if (!isTauriRuntime() || !config.listen) return;
+      if (!isTauriRuntime() || configLoadState !== "ready" || !config.listen) return;
       void refreshToolConfigStatuses();
-    }, [config.listen, config.api_key, claudeModelSettings]);
+    }, [configLoadState, config.listen, config.api_key]);
 
   const refreshToolConfigOnReturn = useEffectEvent(() => {
       if (
-        !config.listen
+        configLoadState !== "ready"
+        || !config.listen
         || toolConfigChecking
         || toolBatchRunningRef.current
         || Object.values(toolOperationRunningRef.current).some(Boolean)
@@ -2298,11 +2386,28 @@ export function useAppController({
       }
     }
 
+  async function readSettings() {
+      try {
+        const cfg = hydrateClientConfigV5(await invoke<ClientConfigV5Wire>("get_config"));
+        configRef.current = cfg;
+        savedConfigRef.current = cfg;
+        setConfig(cfg);
+        setSavedConfig(cfg);
+        setConfigLoadState("ready");
+        setAppMeta((current) => ({ ...current, endpointSources: cfg.registry_sources }));
+        return cfg;
+      } catch (error) {
+        setConfigLoadState((current) => current === "ready" ? current : "failed");
+        throw error;
+      }
+    }
+
   async function reload() {
       const startedAt = performance.now();
       try {
+        // Publish settings immediately. Late runtime status must not undo a newer switch save.
         const [cfg, st, supplierSt] = await Promise.all([
-          invoke<ClientConfigV5Wire>("get_config"),
+          readSettings(),
           invoke<ProxyStatus>("proxy_status"),
           invoke<SupplierStatus>("supplier_status"),
         ]);
@@ -2310,18 +2415,11 @@ export function useAppController({
           "[const-api][startup][ui] config and runtime snapshot finished in %dms",
           Math.round(performance.now() - startedAt),
         );
-        const normalizedCfg = hydrateClientConfigV5(cfg);
-        setConfig(normalizedCfg);
-        setSavedConfig(normalizedCfg);
         setStatus(st);
         setSupplierStatus(supplierSt);
-        setAppMeta((current) => ({
-          ...current,
-          endpointSources: normalizedCfg.registry_sources,
-        }));
         resolveDiagnostic("config-load");
         startupConsoleInfo("[const-api][startup][ui] reload complete in %dms", Math.round(performance.now() - startedAt));
-        return { cfg: normalizedCfg, st, supplierSt };
+        return { cfg, st, supplierSt };
       } catch (error) {
         pushDiagnostic({
           id: "config-load",
@@ -2334,6 +2432,12 @@ export function useAppController({
         showToast(localizedError(error), "error", 4200);
         return null;
       }
+    }
+
+  async function retryConfigLoad() {
+      setConfigLoadState("loading");
+      const result = await reload();
+      if (result) void ensureAutoStartup(result.cfg, result.st, result.supplierSt, account.status);
     }
 
   async function ensureAutoStartup(
@@ -2400,16 +2504,12 @@ export function useAppController({
       }
     }
 
-  async function saveRoutingPreference(
-      ...[preference, value]: [RoutingSwitch, boolean] | ["development_request_route", DevRequestRoute]
-    ) {
+  async function saveRoutingPreference(preference: RoutingSwitch, value: boolean) {
       if (configActionInFlightRef.current || routingPreferenceSavesRef.current.has(preference)) return;
       setRoutingPreferenceSaving((current) => ({ ...current, [preference]: true }));
       const saving = (async () => {
         try {
-          const actual = preference === "development_request_route"
-            ? await invoke<DevRequestRoute>("set_development_request_route", { route: value })
-            : await invoke<boolean>("save_routing_preference", { preference, enabled: value });
+          const actual = await invoke<boolean>("save_routing_preference", { preference, enabled: value });
           // Only this switch is committed. Preserve pending connection/channel
           // edits and unrelated settings saved while this request was in flight.
           configRef.current = { ...configRef.current, [preference]: actual };
@@ -2427,23 +2527,49 @@ export function useAppController({
       await saving;
     }
 
-  async function saveMediaSkillTools(tools: string[]) {
-      if (configActionInFlightRef.current || routingPreferenceSavesRef.current.has("media_skill_tools")) {
+  async function saveMaxInputPriceLimit(limitUsdPer1m: number | null): Promise<number | null> {
+      if (configActionInFlightRef.current || routingPreferenceSavesRef.current.has("max_input_price_usd_per_1m")) {
+        throw new Error(tr("common.saving"));
+      }
+      setRoutingPreferenceSaving((current) => ({ ...current, max_input_price_usd_per_1m: true }));
+      const saving = (async () => {
+        const saved = await invoke<number | null>("save_max_input_price_limit", {
+          limitUsdPer1m,
+        });
+        const normalized = typeof saved === "number" && Number.isFinite(saved) && saved >= 0 ? saved : null;
+        configRef.current = { ...configRef.current, max_input_price_usd_per_1m: normalized };
+        savedConfigRef.current = { ...savedConfigRef.current, max_input_price_usd_per_1m: normalized };
+        setConfig(configRef.current);
+        setSavedConfig(savedConfigRef.current);
+        return normalized;
+      })();
+      routingPreferenceSavesRef.current.set("max_input_price_usd_per_1m", saving.then(() => undefined, () => undefined));
+      try {
+        return await saving;
+      } finally {
+        routingPreferenceSavesRef.current.delete("max_input_price_usd_per_1m");
+        setRoutingPreferenceSaving((current) => ({ ...current, max_input_price_usd_per_1m: false }));
+      }
+    }
+
+  async function saveSkillTools(skill: BuiltinSkill, tools: string[]) {
+      const field = `${skill}_skill_tools` as const;
+      if (configActionInFlightRef.current || routingPreferenceSavesRef.current.has(skill)) {
         throw new Error(tr("common.saving"));
       }
       const saving = (async () => {
-        const selected = await invoke<string[]>("save_media_skill_tools", { tools });
-        configRef.current = { ...configRef.current, media_skill_tools: selected };
-        savedConfigRef.current = { ...savedConfigRef.current, media_skill_tools: selected };
+        const selected = await invoke<string[]>("save_skill_tools", { skill, tools });
+        configRef.current = { ...configRef.current, [field]: selected };
+        savedConfigRef.current = { ...savedConfigRef.current, [field]: selected };
         setConfig(configRef.current);
         setSavedConfig(savedConfigRef.current);
       })();
       // A subsequent full save waits for completion. The editor owns any error.
-      routingPreferenceSavesRef.current.set("media_skill_tools", saving.catch(() => {}));
+      routingPreferenceSavesRef.current.set(skill, saving.catch(() => {}));
       try {
         await saving;
       } finally {
-        routingPreferenceSavesRef.current.delete("media_skill_tools");
+        routingPreferenceSavesRef.current.delete(skill);
       }
     }
 
@@ -2459,7 +2585,8 @@ export function useAppController({
           allow_lan_access: draft.allow_lan_access,
           proxy_auto_start: draft.proxy_auto_start,
           api_key: draft.api_key,
-          allow_model_equivalence: draft.allow_model_equivalence,
+          allow_model_substitution: draft.allow_model_substitution,
+          max_input_price_usd_per_1m: draft.max_input_price_usd_per_1m ?? null,
           prefer_local_supply: draft.prefer_local_supply,
         },
       });
@@ -3572,14 +3699,35 @@ export function useAppController({
         let success = false;
         while (priorityChangesRef.current) {
           const patch = priorityChangesRef.current;
+          const platformPriority = patch[PLATFORM_MARKET_PRIORITY_ID];
+          const localPatch = Object.fromEntries(
+            Object.entries(patch).filter(([id]) => id !== PLATFORM_MARKET_PRIORITY_ID),
+          );
           try {
+            let legacyFallbackUsed = false;
             await invokeChannelSave<void>("save_local_channel_priorities", { priorities: patch }, async () => {
+              if (platformPriority !== undefined) {
+                throw new Error("Update CONST API to reorder CONST Model Marketplace priority.");
+              }
+              legacyFallbackUsed = true;
               const baseline = savedConfigRef.current.channels;
-              await writeSupplierChannels(applyLocalPriorities(baseline, patch), baseline);
+              await writeSupplierChannels(applyLocalPriorities(baseline, localPatch), baseline);
             });
             const update = (cfg: ClientConfig) => {
-              const channels = applyLocalPriorities(cfg.channels, patch);
-              return { ...cfg, channels, supplier: channels[0] ? supplierFromChannel(channels[0]) : cfg.supplier };
+              const channels = applyLocalPriorities(cfg.channels, localPatch);
+              const nextPlatformPriority = legacyFallbackUsed
+                ? cfg.platform_priority
+                : (platformPriority ?? cfg.platform_priority);
+              const nextPreferLocal = nextPlatformPriority !== undefined
+                ? channels.some((channel) => channel.enabled && (channel.local_priority ?? Number.POSITIVE_INFINITY) < nextPlatformPriority)
+                : cfg.prefer_local_supply;
+              return {
+                ...cfg,
+                platform_priority: nextPlatformPriority,
+                prefer_local_supply: nextPreferLocal,
+                channels,
+                supplier: channels[0] ? supplierFromChannel(channels[0]) : cfg.supplier,
+              };
             };
             applySavedSupplierConfig(update(savedConfigRef.current), update(configRef.current));
             success = true;
@@ -4197,7 +4345,7 @@ export function useAppController({
             const result = await withUiTimeout(
               invoke<ToolApplyResult>("check_tool_config", {
                 tool: card.tool,
-                claudeModelSettings: card.tool === "claude" ? claudeModelSettings : undefined,
+                claudeModelSettings: card.tool === "claude" ? claudeModelSettingsRef.current : undefined,
               }),
               TOOL_STATUS_TIMEOUT_MS,
               tr("toolOperations.statusCheckTimeout", { tool: card.title }),
@@ -4208,6 +4356,12 @@ export function useAppController({
           }
         }));
         const currentEntries = entries.filter(([tool]) => epochs[tool] === toolConfigStatusEpochRef.current[tool]);
+        const previousStatuses = toolConfigStatusesRef.current;
+        const nextStatusesRef = { ...previousStatuses };
+        for (const [tool, status] of currentEntries) {
+          nextStatusesRef[tool] = status ?? toolConfigCheckFailed(nextStatusesRef[tool]);
+        }
+        toolConfigStatusesRef.current = nextStatusesRef;
         setToolConfigStatuses((current) => {
           const next = { ...current };
           for (const [tool, status] of currentEntries) {
@@ -4215,21 +4369,33 @@ export function useAppController({
           }
           return next;
         });
-        const codexStatus = currentEntries.find(([tool]) => tool === "codex")?.[1];
-        if (!background && codexStatus && !codexModelSourceTouchedRef.current) {
-          setCodexModelSource(codexModelSourceFromStatus(codexStatus));
+        for (const [tool, status] of currentEntries) {
+          if (status && toolHasManagedConfig(previousStatuses[tool]) && !toolHasManagedConfig(status)) {
+            commitPendingDraftAfterUnmanagedTransition(tool);
+          }
         }
-        if (!background) setToolProtocolSelections((current) => {
-          const next = { ...current };
+        const codexStatus = currentEntries.find(([tool]) => tool === "codex")?.[1];
+        const desktopStatus = currentEntries.find(([tool]) => tool === "claude-desktop")?.[1];
+        if (!background && statusHasValidDesktopMapping(desktopStatus)) {
+          storeAppliedDesktopMapping(desktopMappingFromStatus(desktopStatus?.details?.tool_model_mapping));
+        }
+        if (!background) {
+          let changed = false;
+          const next = { ...toolProtocolSelectionsRef.current };
           for (const [tool, status] of currentEntries) {
-            if (toolProtocolDraftTouchedRef.current[tool]) continue;
+            if (toolProtocolDraftTouchedRef.current[tool] || !toolHasManagedConfig(status)) continue;
             const detected = toolProtocolId(status?.details?.tool_protocol);
-            if (detected && TOOL_PROTOCOLS_BY_TOOL[tool]?.includes(detected)) {
+            if (detected && TOOL_PROTOCOLS_BY_TOOL[tool]?.includes(detected) && next[tool] !== detected) {
               next[tool] = detected;
+              changed = true;
             }
           }
-          return next;
-        });
+          if (changed) {
+            toolProtocolSelectionsRef.current = next;
+            setToolProtocolSelections(next);
+            writeToolProtocolSelections(next);
+          }
+        }
         if (!background && codexStatus) void refreshCodexSessionScan();
         // A newer UI scan supersedes the display, but the batch still needs every result it requested.
         return Object.fromEntries(entries);
@@ -4267,7 +4433,7 @@ export function useAppController({
   async function refreshSingleToolConfigStatus(
       tool: string,
       claudeSettings: ClaudeModelSettings | undefined = tool === "claude"
-        ? claudeModelSettings
+        ? claudeModelSettingsRef.current
         : undefined,
       syncSelections = true,
     ) {
@@ -4284,20 +4450,36 @@ export function useAppController({
         );
       } catch (error) {
         if (epoch === toolConfigStatusEpochRef.current[tool]) {
+          toolConfigStatusesRef.current = {
+            ...toolConfigStatusesRef.current,
+            [tool]: toolConfigCheckFailed(toolConfigStatusesRef.current[tool]),
+          };
           setToolConfigStatuses((current) => ({ ...current, [tool]: toolConfigCheckFailed(current[tool]) }));
         }
         throw error;
       }
       if (epoch === toolConfigStatusEpochRef.current[tool]) {
+        const wasManaged = toolHasManagedConfig(toolConfigStatusesRef.current[tool]);
+        toolConfigStatusesRef.current = { ...toolConfigStatusesRef.current, [tool]: status };
         setToolConfigStatuses((current) => ({ ...current, [tool]: status }));
-        if (syncSelections && tool === "codex") {
-          codexModelSourceTouchedRef.current = false;
-          setCodexModelSource(codexModelSourceFromStatus(status));
+        const managed = toolHasManagedConfig(status);
+        if (wasManaged && !managed) {
+          commitPendingDraftAfterUnmanagedTransition(tool);
+        }
+        if (syncSelections && tool === "claude-desktop" && statusHasValidDesktopMapping(status)) {
+          storeAppliedDesktopMapping(desktopMappingFromStatus(status.details?.tool_model_mapping));
         }
         const detected = toolProtocolId(status.details?.tool_protocol);
-        if (syncSelections && detected && TOOL_PROTOCOLS_BY_TOOL[tool]?.includes(detected)) {
+        if (syncSelections && managed && detected && TOOL_PROTOCOLS_BY_TOOL[tool]?.includes(detected)) {
           toolProtocolDraftTouchedRef.current[tool] = false;
-          setToolProtocolSelections((current) => ({ ...current, [tool]: detected }));
+          if (toolProtocolSelectionsRef.current[tool] !== detected) {
+            const next = { ...toolProtocolSelectionsRef.current, [tool]: detected };
+            toolProtocolSelectionsRef.current = next;
+            setToolProtocolSelections(next);
+            writeToolProtocolSelections(next);
+          } else {
+            writeToolProtocolSelections(toolProtocolSelectionsRef.current);
+          }
         }
       }
       return status;
@@ -4407,15 +4589,33 @@ export function useAppController({
       action: "configure" | "launch" | "remove",
       claudeSettings?: ClaudeModelSettings,
       closeRunningProcessConfirmed = false,
-      appliedSelections?: { protocol?: ToolProtocolId; codexModelSource: CodexModelSource },
+      appliedSelections?: { protocol?: ToolProtocolId },
+      statusOverride?: ToolApplyResult,
     ): Promise<ToolApplyResult | null> {
       const backendAction = action === "remove" ? "remove" : "apply";
       const protocol = appliedSelections
         ? appliedSelections.protocol ?? DEFAULT_TOOL_PROTOCOLS[tool]
-        : toolProtocolSelections[tool] ?? DEFAULT_TOOL_PROTOCOLS[tool];
+        : toolProtocolSelectionsRef.current[tool] ?? DEFAULT_TOOL_PROTOCOLS[tool];
       const effectiveClaudeSettings = tool === "claude" && backendAction === "apply"
-        ? claudeSettings ?? claudeModelSettings
+        ? claudeSettings ?? claudeModelSettingsRef.current
         : undefined;
+      const existingStatus = statusOverride ?? toolConfigStatusesRef.current[tool];
+      const effectiveDesktopMapping = desktopMappingDraftRef.current ?? savedDesktopMappingRef.current;
+      const hasStoredDesktopMapping = !claudeModelSettingsEqual(
+        effectiveDesktopMapping,
+        DEFAULT_CLAUDE_MODEL_SETTINGS,
+      );
+      const desktopDraftChanged = toolHasManagedConfig(existingStatus)
+        && desktopMappingDraftRef.current !== null
+        && !claudeModelSettingsEqual(savedDesktopMappingRef.current, desktopMappingDraftRef.current);
+      const sendDesktopMapping = tool === "claude-desktop"
+        && backendAction === "apply"
+        && !appliedSelections
+        && (
+          desktopDraftChanged
+          || existingStatus?.details?.tool_model_mapping_needs_repair === "true"
+          || (!statusHasValidDesktopMapping(existingStatus) && hasStoredDesktopMapping)
+        );
       const request = async (confirmationToken?: string) => {
         const ticket = await invoke<ToolConfigOperationTicket>("begin_tool_config_operation", {
           tool,
@@ -4452,12 +4652,9 @@ export function useAppController({
             action: backendAction,
             protocol: backendAction === "apply" ? protocol : undefined,
             claudeModelSettings: effectiveClaudeSettings,
-            toolModelMapping: tool === "claude-desktop" && backendAction === "apply" && !appliedSelections
-                && (desktopMappingChanged || toolConfigStatuses[tool]?.details?.tool_model_mapping_needs_repair === "true")
-              ? Object.fromEntries(Object.entries(desktopMappingDraft ?? savedDesktopMapping).filter(([, target]) => target !== ""))
+            toolModelMapping: sendDesktopMapping
+              ? Object.fromEntries(Object.entries(effectiveDesktopMapping).filter(([, target]) => target !== ""))
               : undefined,
-            codexModelSource: tool === "codex" && backendAction === "apply"
-              ? appliedSelections?.codexModelSource ?? codexModelSource : undefined,
             confirmationToken: confirmationToken,
             restart: action === "launch",
           });
@@ -4586,10 +4783,62 @@ export function useAppController({
     }
 
   function storeAppliedClaudeModelSettings(settings: ClaudeModelSettings) {
-      const next = { ...settings };
-      setClaudeModelSettings(next);
-      setClaudeModelDraft(next);
+      const next = normalizeClaudeModelSettings(settings);
+      claudeModelSettingsRef.current = next;
+      claudeModelDraftRef.current = next;
+      setClaudeModelSettings((current) => (claudeModelSettingsEqual(current, next) ? current : next));
+      setClaudeModelDraft((current) => (claudeModelSettingsEqual(current, next) ? current : next));
       writeClaudeModelSettings(next);
+    }
+
+  function commitPendingDraftAfterUnmanagedTransition(tool: string) {
+      if (tool === "claude" && !claudeModelSettingsEqual(claudeModelSettingsRef.current, claudeModelDraftRef.current)) {
+        storeAppliedClaudeModelSettings(claudeModelDraftRef.current);
+      } else if (tool === "claude-desktop" && desktopMappingDraftRef.current !== null) {
+        storeAppliedDesktopMapping(desktopMappingDraftRef.current);
+        desktopMappingDraftRef.current = null;
+        setDesktopMappingDraft(null);
+      }
+    }
+
+  function preserveToolMenuPreferencesOnRemoval(
+      tool: string,
+      preRemovalStatus?: ToolApplyResult,
+      removalComplete = true,
+      preRemovalDesktopDraft?: ClaudeModelSettings | null,
+    ) {
+      if (tool === "claude") {
+        if (removalComplete) {
+          storeAppliedClaudeModelSettings(claudeModelDraftRef.current);
+        } else {
+          writeClaudeModelSettings(claudeModelSettingsRef.current);
+        }
+      } else if (tool === "claude-desktop") {
+        const currentMapping = desktopMappingDraftRef.current
+          ?? preRemovalDesktopDraft
+          ?? (statusHasValidDesktopMapping(preRemovalStatus)
+            ? desktopMappingFromStatus(preRemovalStatus?.details?.tool_model_mapping)
+            : savedDesktopMappingRef.current);
+        storeAppliedDesktopMapping(currentMapping);
+        if (removalComplete) {
+          desktopMappingDraftRef.current = null;
+          setDesktopMappingDraft(null);
+        }
+      }
+      const detectedProtocol = !toolProtocolDraftTouchedRef.current[tool] && preRemovalStatus && toolHasManagedConfig(preRemovalStatus)
+        ? toolProtocolId(preRemovalStatus.details?.tool_protocol)
+        : null;
+      const effectiveProtocol = detectedProtocol && TOOL_PROTOCOLS_BY_TOOL[tool]?.includes(detectedProtocol)
+        ? detectedProtocol
+        : toolProtocolSelectionsRef.current[tool];
+      if (effectiveProtocol && TOOL_PROTOCOLS_BY_TOOL[tool]?.includes(effectiveProtocol)) {
+        const next = toolProtocolSelectionsRef.current[tool] === effectiveProtocol
+          ? toolProtocolSelectionsRef.current
+          : { ...toolProtocolSelectionsRef.current, [tool]: effectiveProtocol };
+        toolProtocolSelectionsRef.current = next;
+        setToolProtocolSelections(next);
+        writeToolProtocolSelections(next);
+      }
     }
 
   async function configureTool(
@@ -4600,14 +4849,22 @@ export function useAppController({
       closeRunningProcessConfirmed = false,
       showNotices = true,
       statusOverride?: ToolApplyResult,
-      appliedSelections?: { protocol?: ToolProtocolId; codexModelSource: CodexModelSource },
+      appliedSelections?: { protocol?: ToolProtocolId },
     ) {
       if (!beginToolOperation(tool)) return false;
-      const currentStatus = statusOverride ?? toolConfigStatuses[tool] ?? undefined;
-      const wasConfiguredBefore = Boolean(currentStatus?.already_configured);
+      const currentStatus = statusOverride ?? toolConfigStatusesRef.current[tool] ?? undefined;
+      // Adding the catalog to an existing Codex connection is an upgrade.
+      const wasConfiguredBefore = tool === "codex"
+        ? toolHasManagedConfig(currentStatus)
+        : Boolean(currentStatus?.already_configured);
       const effectiveClaudeSettings = tool === "claude"
-        ? { ...(claudeSettings ?? claudeModelDraft) }
+        ? { ...(claudeSettings ?? claudeModelDraftRef.current) }
         : undefined;
+      const submittedDesktopDraft = tool === "claude-desktop" && !appliedSelections
+        ? desktopMappingDraftRef.current
+        : null;
+      const desktopDraftWasChanged = submittedDesktopDraft !== null
+        && !claudeModelSettingsEqual(savedDesktopMappingRef.current, submittedDesktopDraft);
       try {
         const result = await executeToolConfigOperation(
           tool,
@@ -4616,6 +4873,7 @@ export function useAppController({
           effectiveClaudeSettings,
           closeRunningProcessConfirmed,
           appliedSelections,
+          currentStatus,
         );
         if (!result) return false;
         const restartCommand = result.details?.restart_command;
@@ -4635,6 +4893,7 @@ export function useAppController({
           title,
           result,
           effectiveClaudeSettings,
+          !appliedSelections,
         );
         const sessionWarning = toolSessionAttentionReason(result);
         if (sessionWarning) {
@@ -4705,11 +4964,19 @@ export function useAppController({
         const capabilityWarning = toolConfigCapabilityWarning(refreshedStatus) ?? toolConfigCapabilityWarning(result);
         if (showNotices && capabilityWarning) showToast(capabilityWarning, "info", 9000);
         if (showNotices && statusRefreshWarning) showToast(statusRefreshWarning, "error", 5200);
-        if (effectiveClaudeSettings) {
+        if (effectiveClaudeSettings && !appliedSelections) {
           storeAppliedClaudeModelSettings(effectiveClaudeSettings);
         }
         if (tool === "claude-desktop" && !appliedSelections && refreshedStatus) {
-          setDesktopMappingDraft(current => current === desktopMappingDraft ? null : current);
+          if (statusHasValidDesktopMapping(refreshedStatus)) {
+            storeAppliedDesktopMapping(desktopMappingFromStatus(refreshedStatus.details?.tool_model_mapping));
+          } else if (submittedDesktopDraft !== null) {
+            storeAppliedDesktopMapping(submittedDesktopDraft);
+          }
+          if (desktopMappingDraftRef.current === submittedDesktopDraft) {
+            desktopMappingDraftRef.current = null;
+          }
+          setDesktopMappingDraft((current) => (current === submittedDesktopDraft ? null : current));
         }
         return true;
       } catch (error) {
@@ -4718,7 +4985,7 @@ export function useAppController({
         ) {
           await openToolLocator(tool, title, true);
           toolLocatorContinuationRef.current = async () => {
-            await configureTool(tool, title, true, effectiveClaudeSettings);
+            await configureTool(tool, title, true, effectiveClaudeSettings, false, true, currentStatus, appliedSelections);
           };
           return false;
         }
@@ -4727,7 +4994,7 @@ export function useAppController({
         await refreshSingleToolConfigStatus(tool, effectiveClaudeSettings, false).catch(() => {});
         if (
           restartAfterConfig
-          && !(tool === "claude-desktop" && desktopMappingChanged && !appliedSelections)
+          && !(tool === "claude-desktop" && desktopDraftWasChanged && !appliedSelections)
           && toolConfigCanLaunchExistingAfterFailure(error)
         ) {
           try {
@@ -4801,13 +5068,11 @@ export function useAppController({
         try {
           const status = await refreshSingleToolConfigStatus(card.tool, undefined, false);
           if (!toolHasManagedConfig(status)) continue;
-          if (card.tool === "codex" && codexModelSourceFromStatus(status) !== "const") continue;
           onProgress(card.title);
           started = beginToolOperation(card.tool);
           if (!started) throw new Error("TOOL_MODEL_INJECTION_BUSY");
           const applied = await executeToolConfigOperation(card.tool, card.title, "configure", undefined, false, {
             protocol: toolProtocolId(status.details?.tool_protocol) ?? undefined,
-            codexModelSource: codexModelSourceFromStatus(status),
           });
           if (!applied) {
             result.errors.push(tr("toolModelInjection.skipped", { tool: card.title }));
@@ -4852,8 +5117,8 @@ export function useAppController({
       }
     }
 
-  async function launchToolConfig(tool: string, title: string) {
-      await configureTool(tool, title, true);
+  async function launchToolConfig(tool: string, title: string, statusOverride?: ToolApplyResult) {
+      await configureTool(tool, title, true, undefined, false, true, statusOverride);
     }
 
   async function useTool(tool: string, title: string, configurationChanged = false) {
@@ -4873,7 +5138,7 @@ export function useAppController({
         await openToolLocator(tool, title, true);
         toolLocatorContinuationRef.current = () => useTool(tool, title, configurationChanged);
       } else if (action === "configure_and_launch" || toolSyncsModelsOnLaunch(status)) {
-        await launchToolConfig(tool, title);
+        await launchToolConfig(tool, title, status);
       } else {
         await startToolProgram(tool, title, true);
       }
@@ -4904,6 +5169,8 @@ export function useAppController({
       if (!confirmed) return;
       if (!beginToolOperation(tool)) return;
       try {
+        const preRemovalStatus = toolConfigStatusesRef.current[tool] ?? undefined;
+        const preRemovalDesktopDraft = tool === "claude-desktop" ? desktopMappingDraftRef.current : null;
         const result = await executeToolConfigOperation(
           tool,
           title,
@@ -4912,16 +5179,10 @@ export function useAppController({
           true,
         );
         if (!result) return;
-        const resetClaudeSettings = tool === "claude"
-          ? { ...DEFAULT_CLAUDE_MODEL_SETTINGS }
-          : undefined;
-        if (resetClaudeSettings) {
-          storeAppliedClaudeModelSettings(resetClaudeSettings);
-        }
-        if (tool === "claude-desktop") setDesktopMappingDraft(null);
         try {
           updateToolOperationLabel(tool, tr("toolOperations.progress.refreshStatus"));
-          const checked = await refreshSingleToolConfigStatus(tool, resetClaudeSettings);
+          const checked = await refreshSingleToolConfigStatus(tool, undefined, false);
+          preserveToolMenuPreferencesOnRemoval(tool, preRemovalStatus, !toolHasManagedConfig(checked), preRemovalDesktopDraft);
           const attentionReason = toolRemovalAttentionReason(title, result, checked);
           const needsAttention = Boolean(attentionReason);
           const externalVariables = copy.note && checked.details?.defined_environment_variables;
@@ -4943,6 +5204,7 @@ export function useAppController({
             mode: "notice",
           });
         } catch (checkError) {
+          preserveToolMenuPreferencesOnRemoval(tool, preRemovalStatus, false, preRemovalDesktopDraft);
           await askConfirm({
             title: tr("toolOperations.dialogs.removeResultAttentionTitle", { tool: title }),
             message: tr("toolOperations.dialogs.removeResultAttentionMessage", {
@@ -5041,22 +5303,26 @@ export function useAppController({
           const status = statuses[card.tool] ?? undefined;
           try {
             if (action === "configure") {
+              const preserveApplied = toolHasManagedConfig(status)
+                && !(card.tool === "claude-desktop" && status?.details?.tool_model_mapping_needs_repair === "true");
               const configured = await configureTool(
                 card.tool,
                 card.title,
                 false,
-                undefined,
+                preserveApplied && card.tool === "claude" ? claudeModelSettingsRef.current : undefined,
                 true,
                 false,
                 status ?? undefined,
-                {
-                  protocol: toolProtocolId(status?.details?.tool_protocol) ?? undefined,
-                  codexModelSource: codexModelSourceFromStatus(status),
-                },
+                preserveApplied
+                  ? {
+                      protocol: toolProtocolId(status?.details?.tool_protocol) ?? undefined,
+                    }
+                  : undefined,
               );
               if (!configured) throw new Error("TOOL_BATCH_ITEM_FAILED");
             } else {
               if (!beginToolOperation(card.tool)) throw new Error("TOOL_CONFIG_BUSY");
+              const preRemovalDesktopDraft = card.tool === "claude-desktop" ? desktopMappingDraftRef.current : null;
               try {
                 const result = await executeToolConfigOperation(
                   card.tool,
@@ -5066,15 +5332,19 @@ export function useAppController({
                   true,
                 );
                 if (!result) throw new Error("TOOL_BATCH_ITEM_FAILED");
-                if (card.tool === "claude") {
-                  storeAppliedClaudeModelSettings({ ...DEFAULT_CLAUDE_MODEL_SETTINGS });
-                }
-                if (card.tool === "claude-desktop") setDesktopMappingDraft(null);
                 updateToolOperationLabel(card.tool, tr("toolOperations.progress.refreshStatus"));
-                const checked = await refreshSingleToolConfigStatus(
-                  card.tool,
-                  card.tool === "claude" ? { ...DEFAULT_CLAUDE_MODEL_SETTINGS } : undefined,
-                );
+                let checked: ToolApplyResult;
+                try {
+                  checked = await refreshSingleToolConfigStatus(
+                    card.tool,
+                    undefined,
+                    false,
+                  );
+                } catch (checkError) {
+                  preserveToolMenuPreferencesOnRemoval(card.tool, status, false, preRemovalDesktopDraft);
+                  throw checkError;
+                }
+                preserveToolMenuPreferencesOnRemoval(card.tool, status, !toolHasManagedConfig(checked), preRemovalDesktopDraft);
                 const attentionReason = toolRemovalAttentionReason(card.title, result, checked);
                 if (attentionReason) throw new Error(attentionReason);
               } finally {
@@ -5633,6 +5903,9 @@ export function useAppController({
     setTab,
     config,
     setConfig,
+    configLoadState,
+    retryConfigLoad,
+    localEntryStatusReady: !isTauriRuntime() || localEntryDiagnosticReady,
     status,
     supplierStatus,
     account,
@@ -5642,18 +5915,20 @@ export function useAppController({
     refreshVsCodeExtensionConfigStatuses,
     saveToolModelInjectionSettings,
     saveRoutingPreference,
-    saveMediaSkillTools,
+    saveMaxInputPriceLimit,
+    saveSkillTools,
     toolProtocolDraftTouchedRef,
     toolProtocolSelections,
-    codexModelSource,
-    changeCodexModelSource,
+    changeToolProtocolSelection,
     setToolProtocolSelections,
     claudeModelSettings,
     claudeModelDraft,
+    changeClaudeModelSettings,
     setClaudeModelDraft,
     savedDesktopMapping,
     desktopMappingChanged,
     desktopMappingDraft,
+    changeDesktopMapping,
     setDesktopMappingDraft,
     toolLaunching,
     toolOperationLabels,
@@ -5763,6 +6038,8 @@ export function useAppController({
     channels,
     savedChannels,
     priorityChannels,
+    pendingPriorities,
+    pendingPlatformPriority: pendingPriorities?.[PLATFORM_MARKET_PRIORITY_ID],
     priorityReorderDisabled: configActionBusy || selectedChannelHasChanges || selectedChannelBusy || Boolean(supplierChannelOperation),
     displayChannels,
     selectedChannel,

@@ -75,7 +75,7 @@ export type LanShareSelfStatus = LanShareUsageSnapshot & {
   output_weight: number;
 };
 
-export type CustomBrandIcon = "abacus" | "antigravity" | "codebuddy" | "commandcode" | "groq" | "kilo" | "kiro" | "anythingllm" | "azure" | "bedrock" | "claude" | "claude-science" | "cline" | "codex" | "copilot" | "deepseek-harness" | "gemini" | "goose" | "grok" | "grok-build" | "hermes" | "kimi" | "mimocode" | "minimax-code" | "mistral-vibe" | "omniroute" | "open-design" | "open-interpreter" | "openclaw" | "opencode" | "openscience" | "octop" | "pi" | "qoder" | "qwen" | "raven" | "reasonix" | "t3-code" | "toonflow" | "trae" | "trae-work" | "vibe-trading" | "vscode" | "workbuddy" | "zcode";
+export type CustomBrandIcon = "omp" | "crush" | "kilo-code" | "droid" | "openclaude" | "continue" | "prime-agent" | "jcode" | "abacus" | "antigravity" | "codebuddy" | "commandcode" | "groq" | "kilo" | "kiro" | "anythingllm" | "azure" | "bedrock" | "claude" | "claude-science" | "cline" | "codex" | "copilot" | "deepseek-harness" | "gemini" | "goose" | "grok" | "grok-build" | "hermes" | "kimi" | "mimocode" | "minimax-code" | "mistral-vibe" | "omniroute" | "open-design" | "open-interpreter" | "openclaw" | "opencode" | "openscience" | "octop" | "pi" | "qoder" | "qwen" | "raven" | "reasonix" | "t3-code" | "toonflow" | "trae" | "trae-work" | "vibe-trading" | "vscode" | "workbuddy" | "zcode";
 
 export type CopyField =
   | "base-url"
@@ -99,10 +99,11 @@ export type CopyField =
   | "guide-image-usage"
   | "guide-video-usage"
   | "guide-speech-usage"
-  | `guide-prompt-${"discover" | "generate" | "edit" | "video" | "speech" | "music"}`
+  | `guide-prompt-${"discover" | "generate" | "edit" | "video" | "speech" | "music" | "resume" | "byTitle" | "partialTitle" | "recent" | "search" | "handoff" | "webSearch"}`
   | "guide-models";
 
-export type DevRequestRoute = "auto" | "platform_only" | "local_only";
+
+export type BuiltinSkill = "media" | "session" | "search";
 
 export type ClientConfig = {
   config_version: number;
@@ -127,11 +128,17 @@ export type ClientConfig = {
   registry_public_keys: string[];
   registry_version: number;
   development_endpoint: string;
-  development_request_route?: DevRequestRoute;
-  allow_model_equivalence: boolean;
+  allow_model_substitution: boolean;
+  max_input_price_usd_per_1m: number | null;
+  platform_priority?: number;
+  platform_supply_enabled?: boolean;
   protect_outgoing_secrets: boolean;
   configure_image_skill: boolean;
   media_skill_tools: string[];
+  configure_session_skill: boolean;
+  session_skill_tools: string[];
+  configure_search_skill: boolean;
+  search_skill_tools: string[];
   prefer_local_supply: boolean;
   tool_model_injection?: import("./toolModelInjection").ToolModelInjectionSettings;
   /** Legacy persisted field; runtime routing now always permits custom fallback. */

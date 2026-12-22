@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "const-api-local"
-version = "0.1.72"
+version = "0.1.73"
 dependencies = [
  "aes 0.9.4",
  "anyhow",
@@ -825,6 +825,7 @@ dependencies = [
  "crc32fast",
  "dbus",
  "dirs 7.0.0",
+ "dom_query",
  "ed25519-dalek",
  "flate2",
  "flexi_logger",

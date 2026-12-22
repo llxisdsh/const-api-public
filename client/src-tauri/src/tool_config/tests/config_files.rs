@@ -86,7 +86,7 @@
     fn claude_offline_check_distinguishes_native_and_explicit_million_windows() {
         with_temp_home(|_| {
             let mut cfg = crate::default_config();
-            cfg.allow_model_equivalence = false;
+            cfg.allow_model_substitution = false;
             let models = crate::tool_model_metadata::tool_models_from_response(
                 &serde_json::json!({"data":[
                     {"id":"claude-sonnet-4-6","const_api":{"context_tokens":1_000_000,"output_tokens":128_000}}
@@ -1523,7 +1523,7 @@
                 fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
                 if with_skill {
                     let mut setup = ToolApplyBuilder::default().finish("workbuddy");
-                    sync_tool_image_skill(&mut setup, true).unwrap();
+                    sync_builtin_skill(BuiltinSkill::Media, &mut setup, true).unwrap();
                     assert!(!setup.files.is_empty());
                 }
                 remove_workbuddy_config("workbuddy", TOOL_CONFIG_OPENAI_BASE_URL, "sk-test")
@@ -1935,7 +1935,7 @@
     fn claude_tools_use_detected_capacity_and_restore_original_configuration() {
         with_temp_home(|home| {
             let mut cfg = crate::default_config();
-            cfg.allow_model_equivalence = false;
+            cfg.allow_model_substitution = false;
             let models = crate::tool_model_metadata::tool_models_from_response(
                 &serde_json::json!({"data":[
                     {"id":"claude-sonnet-4-6","const_api":{"context_tokens":1000000,"output_tokens":128000}},
@@ -2021,7 +2021,7 @@
     #[test]
     fn claude_code_external_roles_select_wire_models_and_keep_unmapped_catalog_choices() {
         let mut cfg = crate::default_config();
-        cfg.allow_model_equivalence = false;
+        cfg.allow_model_substitution = false;
         let models = crate::tool_model_metadata::tool_models_from_response(&serde_json::json!({
             "data": [
                 {"id":"gemini-4-neon","const_api":{"context_tokens":1048576}},
@@ -2090,7 +2090,7 @@
             apply_claude_desktop_config_with_models(
                 TOOL_CONFIG_ANTHROPIC_BASE_URL,
                 "sk-test",
-                &["gpt-5.6-sol".to_string()],
+                &["claude-sonnet-5-5".to_string()],
             )
             .expect("apply Claude Desktop with a non-empty model catalog");
             let profile_path = claude_desktop_paths().profile_path;
@@ -2205,7 +2205,7 @@
             fs::create_dir_all(paths.profile_path.parent().unwrap()).unwrap();
             fs::write(&paths.profile_path, r#"{"inferenceCustomHeaders":{"x-tenant":"fixture"}}"#).unwrap();
             let mut cfg = crate::default_config();
-            cfg.allow_model_equivalence = false;
+            cfg.allow_model_substitution = false;
             let models = ["claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-neon", "gpt-6.2-astra"]
                 .map(|id| ToolModelInfo { id: id.into(), supports_1m: id == "gemini-4-neon",
                     context_tokens: Some(if id == "gemini-4-neon" { 1_048_576 } else { 200_000 }), ..Default::default() });
@@ -3594,6 +3594,10 @@
                 None,
             ),
             (
+                "model_catalog_url = \"http://127.0.0.1:38788/v1/codex/models\"\n",
+                None,
+            ),
+            (
                 "model_catalog_url = \"https://gateway.example/codex/models\"\n",
                 Some("https://gateway.example/codex/models"),
             ),
@@ -4675,7 +4679,19 @@
                     &serde_json::Value::Null,
                 )
                 .unwrap();
-                apply_test_codex_catalog(CodexModelSource::Const, Some(&catalog)).unwrap();
+                apply_test_codex_catalog(&catalog).unwrap();
+                // Simulate an older peer CONST build that still wrote `web_search = "disabled"`
+                // so peer-receipt removal continues cleaning up legacy installs cleanly.
+                {
+                    let mut legacy = fs::read_to_string(&config)
+                        .unwrap()
+                        .parse::<DocumentMut>()
+                        .unwrap();
+                    legacy["web_search"] = toml_value("disabled");
+                    let mut builder = ToolApplyBuilder::default();
+                    write_text_with_backup(&config, &legacy.to_string(), "codex", &mut builder)
+                        .unwrap();
+                }
                 let dev = move_test_receipt_to_dev(home);
                 let receipt_before = fs::read(&dev).unwrap();
                 let mut doc = fs::read_to_string(&config)
@@ -4741,7 +4757,7 @@
                     personal["web_search"] = toml_value("disabled");
                     fs::write(&config, personal.to_string()).unwrap();
                     assert!(!tool_has_owned_config_files("codex").unwrap());
-                    apply_test_codex_catalog(CodexModelSource::Codex, None).unwrap();
+                    apply_test_codex_catalog(&catalog).unwrap();
                     remove_codex_config(TOOL_CONFIG_OPENAI_BASE_URL, "test").unwrap();
                     let after = fs::read_to_string(&config).unwrap().parse::<DocumentMut>().unwrap();
                     assert_eq!(after["web_search"].as_str(), Some("disabled"));
@@ -4754,13 +4770,14 @@
     fn native_codex_remove_detaches_a_locally_edited_catalog_without_rewriting_it() {
         with_temp_home(|_| {
             let catalog = build_codex_model_catalog(&[catalog_test_model("custom")], &serde_json::Value::Null).unwrap();
-            apply_test_codex_catalog(CodexModelSource::Const, Some(&catalog)).unwrap();
+            apply_test_codex_catalog(&catalog).unwrap();
             let path = codex_managed_catalog_path();
             let personal = b"unfinished catalog edit";
             fs::write(&path, personal).unwrap();
             remove_tool_config_by_name("codex", TOOL_CONFIG_OPENAI_BASE_URL, TOOL_CONFIG_ROOT_URL, "test").unwrap();
             assert_eq!(fs::read(path).unwrap(), personal);
-            assert_eq!(current_codex_model_source().unwrap(), CodexModelSource::Codex);
+            let config = read_text_or_empty(&codex_home().join("config.toml")).unwrap();
+            assert!(!config.contains("model_catalog_json"));
         });
     }
 
@@ -5653,6 +5670,7 @@
             );
         }
         for tool in [
+            "codex",
             "claude-desktop",
             "cline",
             "deepseek-harness",
@@ -5679,6 +5697,14 @@
             "toonflow",
             "antigravity-cli",
             "t3-code",
+            "omp",
+            "crush",
+            "kilo",
+            "droid",
+            "openclaude",
+            "continue",
+            "prime-agent",
+            "jcode",
             "zcode",
         ] {
             assert_eq!(
@@ -5687,7 +5713,7 @@
                 "tool={tool}"
             );
         }
-        for tool in ["codex", "claude", "claude-science", "gemini", "hermes"] {
+        for tool in ["claude", "claude-science", "gemini", "hermes"] {
             assert_eq!(
                 tool_model_sync_policy(tool),
                 ToolModelSyncPolicy::None,
@@ -5699,7 +5725,7 @@
     #[test]
     fn tool_profiles_are_unique_and_self_consistent() {
         let mut ids = std::collections::BTreeSet::new();
-        assert_eq!(TOOL_PROFILES.len(), 42);
+        assert_eq!(TOOL_PROFILES.len(), 50);
         for profile in TOOL_PROFILES {
             assert!(ids.insert(profile.id), "duplicate tool={}", profile.id);
             assert!(

@@ -529,24 +529,60 @@
     "accessAndRouting": "访问与路由",
     "allowLan": "允许局域网访问",
     "allowLanHint": "开启后，同一局域网内的其他设备可使用本机 IP、当前端口和 API Key 连接。",
-    "preferLocal": "优先使用本机供应",
-    "devRequestRoute": "测试请求路径（Dev）",
-    "devRouteAuto": "跟随常规设置",
-    "devRoutePlatform": "仅平台",
-    "devRouteLocal": "仅本机",
-    "devRouteHint": "指定路径后，新请求只使用该来源。测试已有长连接的工具时，请重新连接。",
-    "preferLocalHint": "登录后开启此项，会先使用本机模型渠道；本机没有可用渠道时，再使用模型市场。未登录或平台不可用时，无论是否开启，都只使用本机模型渠道。",
     "dataRedaction": "数据脱敏",
     "dataRedactionHint": "发送到上游前，替换文本中可识别的访问密钥、PEM 私钥和明确标注的联系邮箱。附件不参与检查。",
-    "toolImageSkill": "添加媒体生成技能",
-    "toolImageSkillHint": "指导所选工具在对话中查找并调用 CONST 的媒体模型。更改后请重新配置工具，再开新对话，或按工具提示在已有对话中调用技能。关闭后仍可使用工具原有的生成和模型发现功能。",
+    "toolImageSkill": "媒体生成",
+    "builtinSkills": "内置技能",
+    "builtinSkillsHint": "开关只控制技能的安装和移除。修改后请重新配置工具，再开新对话。其他工具可在「适用工具」中手动接入。",
+    "toolImageSkillHint": "在对话中用 CONST 生成图片、视频、语音和音乐。",
+    "toolSessionSkill": "跨工具对话接续",
+    "toolSessionSkillHint": "在这台电脑上打开原来的项目，按标题或关键词找到其他工具里的对话，接着聊。",
+    "toolSearchSkill": "联网搜索",
+    "toolSearchSkillHint": "工具自带的联网搜索不可用时，用 CONST 继续搜索。",
+    "searchSources": {
+      "title": "搜索源",
+      "hint": "无需密钥。模型会自动选择搜索源，你也可以指定网站。参与搜索的供应方和搜索服务可以看到搜索词。",
+      "web": "网页",
+      "tech": "技术与社区",
+      "reference": "百科与论文",
+      "chineseEngines": "百度 · 搜狗",
+      "chineseSites": "掘金 · 知乎",
+      "keys": "可选服务",
+      "privacy": "密钥只保存在本机。模型选用对应服务时才会使用，可能产生费用。请为 GitHub Code 使用仅能读取公开仓库的令牌。",
+      "token": "公开仓库只读令牌",
+      "replace": "已配置，输入新密钥可替换",
+      "removing": "保存后移除",
+      "readFailed": "无法读取本机搜索密钥。请检查文件权限和格式。",
+      "saveFailed": "保存失败。请检查密钥格式和文件写入权限。"
+    },
+    "searchSkillToolsHint": "勾选要安装技能的工具。部分工具即使没装技能，也能在搜索失败时自动改用 CONST。",
     "mediaSkillTools": "适用工具",
-    "mediaSkillToolsHint": "首次按各工具的默认值勾选，无需先安装或定位。保存后，下次配置对应工具时生效。",
-    "mediaSkillOtherTools": "CONST 暂未适配技能安装的工具",
+    "skillExamples": "使用示例",
+    "mediaSkillToolsHint": "勾选要安装技能的工具，下次配置时生效。",
+    "sessionSkillToolsHint": "勾选接手任务的工具。这里的选择不限制对话来源。",
+    "sessionSources": "可读取哪些工具的对话（{{total}}）",
+    "sessionSourcesHint": "只查当前项目目录下的本机对话。没有标题时，用第一句提问代替。重名时可按工具和时间选择。接着聊时，当前模型可能会看到所选对话的内容。",
+    "sourceSeparator": "、",
+    "manualSkillAntigravity": "Antigravity 桌面版请保存到 ~/.gemini/config/skills/{{folder}}/SKILL.md。~ 代表用户主目录。",
+    "manualSkillSession": "不装技能也能用 CONST 的 session 命令查找本机对话。支持 Windows、macOS 和 Linux，记录不会跨设备同步。换电脑或读不到记录时，把下面的提问发到原对话，检查摘要后再贴到新工具。",
+    "manualSkill": "手动接入其他工具",
+    "manualSkillHint": "复制 SKILL.md，在工具的个人技能目录中保存为 {{folder}}/SKILL.md，再开新对话。没有技能目录但能执行本机命令，也可以直接把内容贴到新对话。手动安装的文件需自行更新或删除。",
+    "copyHandoffPrompt": "复制交接提问",
+    "handoffPrompt": "我要换个工具或电脑继续。请简要写下目标和限制、已定方案、已完成的工作和相关文件、验证结果、遗留问题和下一步。标明推测，省略密钥和个人信息。只写摘要，不执行操作。",
+    "copySkill": "复制 SKILL.md",
+    "mediaSkillOtherTools": "需要手动接入或暂不支持技能的工具",
     "compatibleFallback": "兼容模型替代",
     "compatibleFallbackHint": "无论是否开启，同名模型始终优先。开启后，只有找不到可用的同名模型时，才会按兼容目录改用同能力档位或更高档位的模型；关闭后不会替代，找不到同名模型时可能返回模型不可用。使用日志会显示实际使用的模型。",
     "customizeModels": "兼容模型",
-    "restoreDefaults": "恢复默认 URL 和 Key",
+    "maxInputPrice": "输入单价上限",
+    "maxInputPricePlaceholder": "不限制",
+    "maxInputPriceUnitCny": "元 / 百万输入 Token",
+    "maxInputPriceUnitUsd": "美元 / 百万输入 Token",
+    "maxInputPriceClear": "清除",
+    "maxInputPriceInvalid": "请输入 0 到 {{max}} 元之间的有效数字，或留空表示不限制。",
+    "maxInputPriceHint": "留空不限制。请求仍按你的渠道顺序自动避开已知超价的渠道；全部超价时会停止请求，并提示当前最低可选单价。",
+    "maxInputPriceHintDetails": "模型市场、兼容替代与本机渠道均适用（本机无论是否共享，均按参考输入价 × 渠道倍率估算）；查不到价格的渠道不会被拦截，填 0 仍可能产生费用。",
+    "restoreDefaults": "恢复默认监听地址，生成新的 API Key，并关闭局域网访问。保存后生效。",
     "messages": {
       "autoStartFailed": "本地接入自动启动失败：{{error}}",
       "supplierAutoRestoreFailed": "供应自动恢复失败：{{error}}",
@@ -592,30 +628,26 @@
       "more": "更多",
       "protocol": "协议"
     },
-    "codexModels": {
-      "title": "模型列表",
-      "default": "Codex 默认模型列表",
-      "inject": "注入 CONST 可用模型",
-      "hint": "重新配置或启动后生效。",
-      "injectHint": "重新配置后生效；原生联网搜索关闭，MCP 不受影响。"
-    },
     "claudeModels": {
+      "search": "搜索模型",
+      "noMatches": "没有匹配的模型",
       "title": "模型设置",
-      "main": "主模型",
+      "main": "Main",
       "auto": "不指定",
       "mainAria": "选择 Claude Code 主模型",
-      "roles": "角色模型",
+      "unspecifiedHint": "「不指定」的角色沿用原设置，可能用到更贵的模型。",
+      "unmappedHint": "「不映射」的角色仍用原模型，可能比主模型更贵。",
       "unavailableModel": "{{model}}（当前不可用）",
       "mappingTitle": "模型映射",
       "noMapping": "不映射",
       "desktopMainAria": "选择 Claude Desktop 主模型",
-      "mappingHint": "重新配置后，主模型排在 Desktop 菜单首位。各角色可以和主模型选同一型号，选「不映射」则保留原入口。",
+      "mappingHint": "重新配置后，主模型排在 Desktop 菜单首位。",
       "roleAria": "选择 {{role}} 模型",
       "loading": "正在读取当前可用模型…",
       "unconfirmed": "暂时无法确认完整的模型列表，已保留当前选择。",
       "repairMapping": "当前版本无法读取已保存的模型映射。选择要使用的型号后点「重新配置」，留空可清除旧映射。",
       "empty": "当前未发现可用模型。",
-      "settingsHint": "重新配置后，从终端直接启动 Claude Code 也会读取这些设置。角色选「不指定」时沿用原设置。"
+      "settingsHint": "重新配置后，从终端启动 Claude Code 也会使用这些设置。"
     },
     "guide": {
       "rootTitle": "运行入口",
@@ -647,8 +679,6 @@
       "modelCopied": "模型 {{model}} 已复制",
       "mediaTitle": "媒体生成",
       "mediaChatTitle": "在工具对话中使用",
-      "mediaHint": "工具的媒体功能已接入 CONST 时，可直接提要求，也可复制下方示例。",
-      "mediaSkillHelp": "工具找不到 CONST 的生成功能？",
       "mediaSkillSettings": "查看「{{setting}}」设置",
       "mediaApiTitle": "手动接入（API / 命令行）",
       "mediaApiHint": "从脚本或其他应用调用以下接口时，使用上方的 OpenAI Base URL 和本地 API Key。本机命令会自动读取连接配置。",
@@ -659,15 +689,28 @@
         "edit": "修改图片",
         "video": "生成视频",
         "speech": "文字配音",
-        "music": "生成配乐"
+        "music": "生成配乐",
+        "resume": "继续任务",
+        "byTitle": "指定标题",
+        "partialTitle": "只记得几个字",
+        "recent": "先看列表",
+        "search": "按内容找",
+        "handoff": "发给原工具",
+        "webSearch": "搜索网页"
       },
       "prompts": {
         "discover": "按生图、改图、视频、配音和配乐列出 CONST 当前可用的模型及接口。只查目录，不生成。",
         "generate": "用 CONST 生成一张横版的写实海边灯塔图，保存为 PNG。先告诉我选用的模型和参考价，等我确认后再生成。",
         "edit": "用 CONST 把附件照片改成黄昏场景，保留人物和构图，另存为新图。",
         "video": "用 CONST 生成约 5 秒的海浪视频。选支持该时长的模型，只提交一次，完成后把视频文件发给我。",
-        "speech": "用 CONST 把「欢迎来到海边」读成自然的普通话旁白，保存为 MP3。",
-        "music": "用 CONST 为海浪画面配一段无人声钢琴曲。先告诉我可选模型、时长和参考价，等我确认后再生成。"
+        "speech": "用 CONST 把\"欢迎来到海边\"读成自然的普通话旁白，保存为 MP3。",
+        "music": "用 CONST 为海浪画面配一段无人声钢琴曲。先告诉我可选模型、时长和参考价，等我确认后再生成。",
+        "resume": "继续刚才在 WorkBuddy 里的任务。",
+        "byTitle": "接着 Claude Code 里叫\"登录优化\"的对话做。如果有重名，先让我选。",
+        "partialTitle": "找出 Codex 里标题含\"登录\"的对话，列出标题和时间，先别继续。",
+        "recent": "把这个项目最近的对话编号列出来，只显示工具、标题和时间，等我选。",
+        "search": "我忘了用的是哪个工具。找出聊过\"输入单价\"的对话，告诉我当时怎么定的。",
+        "webSearch": "用 CONST 联网搜索 Python 最新稳定版，给我官方发布链接。"
       },
       "mediaImages": "生图与改图",
       "imageCopy": "复制图片 API 用法",
@@ -826,6 +869,22 @@
     "noChannels": "还没有模型渠道。添加并启用后，即可在本机使用。",
     "channel": "渠道",
     "localPriority": "优先级",
+    "platformMarket": {
+      "title": "CONST 模型市场",
+      "subtitle": "云端共享渠道 · 按用量计费",
+      "statusEnabled": "在线",
+      "statusDisabled": "已停用",
+      "statusOffline": "离线",
+      "statusChecking": "连接中",
+      "priorityLabel": "当前优先级",
+      "sectionTitle": "云端消费控制",
+      "sectionHint": "停用后仅使用本机渠道，不消耗账户余额。",
+      "enableAction": "启用",
+      "disableAction": "停用",
+      "viewModelsAction": "可用模型",
+      "disableNote": "停用后，本机 API 与工具请求将仅使用你添加的本机渠道，不会调用云端模型市场；不影响账号登录，也不影响已开启共享的本机渠道继续对外服务。",
+      "priorityNote": "拖动数字调整调用顺序。自己的共享渠道排在市场后面时，也可能被市场选中，照常计费。输入单价上限对市场和本机都生效。"
+    },
     "priority": {
       "dragChannel": "{{channel}} 的优先级 {{priority}}，拖动调整",
       "keyboardHint": "上下键预览优先级，Enter 保存，Esc 取消"
@@ -946,7 +1005,7 @@
     "stopMarketSharing": "停止共享",
     "sharingRequested": "已开启市场共享，上架状态以平台确认为准。",
     "sharingStopped": "已停止市场共享，本机仍可使用。",
-    "shareConfirmation": "其他用户的调用将消耗「{{name}}」的额度，成功调用可获得收益。供应倍率 {{ratio}}×。提交 {{count}} 个检测到的模型（{{models}}），实际开放以上架结果为准。",
+    "shareConfirmation": "其他用户的调用将消耗「{{name}}」的额度，成功调用可获得收益。供应倍率 {{ratio}}×。提交 {{count}} 个检测到的模型（{{models}}），实际开放以上架结果为准。共享期间，其他用户也可通过本机网络搜索公开信息，不会使用你的搜索密钥。",
     "enableAndStart": "启用渠道",
     "disableChannel": "停止渠道",
     "unsavedChanges": "请先保存或取消当前修改",
@@ -989,7 +1048,7 @@
     },
     "defaultModelHint": "单独测试使用这里选定的型号。完整检查按组优先选择报价较低的型号，无报价时优先选择兼容列表的低档型号，同档从后往前选。",
     "bedrockModelHint": "推荐使用 bedrock-mantle 的 OpenAI-compatible 模型名；能力以上线检测结果为准。",
-    "priceRatioHintDetailed": "适用于本渠道所有供应模型，各模型按各自的平台参考价计算。0 表示免费，0.1 表示参考价的 10%，1 为参考价，最高 {{max}} 倍。同一渠道优先级内，报价越低越容易成交。",
+    "priceRatioHintDetailed": "各模型的供应报价为平台参考价 × 倍率。0 表示免费，0.1 表示参考价的 10%，1 为参考价，最高 {{max}} 倍。同一优先级内，报价越低越容易成交。本机限价也使用此倍率估算输入单价，未上线也生效。实际费用以上游账单为准。",
     "testRunning": "测试中",
     "testComplete": "完成",
     "testAwaitingResponse": "请求已发出，正在等待上游响应…",
@@ -1931,7 +1990,7 @@
       "working": "处理中",
       "removeConfiguration": "取消配置",
       "locateProgram": "定位程序",
-      "hide": "隐藏",
+      "hide": "隐藏工具",
       "add": "添加",
       "addTool": "显示更多工具",
       "searchPlaceholder": "搜索隐藏的工具",
@@ -1940,7 +1999,6 @@
       "noSearchResults": "没有匹配的工具",
       "showTool": "显示 {{tool}}",
       "resetOrder": "恢复默认顺序",
-      "collapsePanel": "收起{{panel}}",
       "collapse": "收起",
       "operation": {
         "save": "保存",
@@ -1988,7 +2046,7 @@
     "recentRecordsHint": "这里只显示最近获取的调用记录，不代表全部历史。",
     "historyRemovedHint": "已显示当前保留的调用记录；较早明细已移出在线记录。",
     "usageTitle": "我的使用日志",
-    "usageSubtitle": "仅记录近期平台调用与路由结果，不包含本机模型渠道调用。",
+    "usageSubtitle": "显示近期市场调用，包括市场选中的自有渠道。本机直连记录请看“我的渠道日志”。",
     "supplyTitle": "我的渠道日志",
     "records": "调用记录",
     "otherDeviceChannel": "其他设备的渠道",
@@ -2076,8 +2134,8 @@
       "localSupplier": "本机供应执行"
     },
     "routes": {
-      "platformMatch": "平台路由命中",
-      "localMatch": "本机短路命中",
+      "platformMatch": "市场派发",
+      "localMatch": "本机直连",
       "supplyExecution": "供应执行",
       "supplierNode": "供应节点",
       "platformProvider": "平台上游",
@@ -2126,7 +2184,7 @@
       "description": "TraeWork 是 TRAE 的旧版办公与内容交付工作台，曾覆盖研究、文档和任务执行；如果你看到这个入口，通常应优先迁移到新版 TRAE。"
     },
     "opencode": {
-      "description": "OpenCode 是开源 AI 编码代理，可在终端、桌面或 IDE 中工作，并连接你偏好的模型供应商；适合希望自由选择模型、又不想被单一平台绑定的开发者。"
+      "description": "OpenCode 1 和 2 共用模型配置。同时安装了 opencode 和 opencode2 时，可在“定位程序”中选择要启动的版本。"
     },
     "openclaw": {
       "description": "OpenClaw 是开源个人 AI 助手，可在本机和聊天渠道中代办任务；它强调自托管、跨平台和数据由你掌握，适合想把助手真正放进自己工作环境的人。"
@@ -2192,6 +2250,30 @@
     "antigravity-cli": {
       "description": "从 CONST 启动官方 agy CLI 后可在终端中选模型。使用 AGY Lab 桌面版时，在「账号与模型连接」中填入 CONST 接入说明里的 OpenAI 地址和本地 API Key。"
     },
+    "omp": {
+      "description": "Oh My Pi（OMP）是支持多角色的终端编程助手，可在模型选择器中为规划、编程和审查分别选择 CONST 模型。"
+    },
+    "crush": {
+      "description": "Charm 推出的终端编程助手，可在模型选择器中为主任务和轻量任务分别选择 CONST 模型。"
+    },
+    "kilo": {
+      "description": "为 Kilo CLI 添加独立的 CONST 模型供应商。此入口启动命令行版，不安装或修改编辑器扩展。"
+    },
+    "droid": {
+      "description": "在 Droid CLI 的 /model 菜单中从自定义模型选择 CONST。Factory 桌面版也可读取同一份个人模型设置。"
+    },
+    "openclaude": {
+      "description": "通过 OpenClaude 的独立配置连接 CONST，在工具内切换模型。不会改动 Claude Code 的配置。"
+    },
+    "continue": {
+      "description": "通过本地 YAML 配置为 Continue CLI（cn）添加 CONST 模型。编辑器扩展选择本地配置后也能使用这些模型。"
+    },
+    "prime-agent": {
+      "description": "在 Prime Intellect 的终端助手中用 CONST 模型编程和研究。接入后可在模型选择器中选择 CONST。"
+    },
+    "jcode": {
+      "description": "使用独立的 CONST 供应商配置和模型列表启动 jcode，保留已有账号的登录信息。"
+    },
     "t3-code": {
       "description": "在 T3 Code 中通过 Claude Code 驱动选择 CONST 模型。运行 T3 的电脑需要安装 Claude Code。"
     },
@@ -2229,7 +2311,7 @@
   },
   "toolModelInjection": {
     "allModels": "注入全部模型",
-    "hint": "关闭后，仅注入推荐列表中的模型，减少选择干扰。Claude、使用原生模型列表的 Codex，以及自行获取模型的工具不受影响。",
+    "hint": "关闭后，Codex 等工具仅注入后台推荐和你追加的可用模型。Claude 和自行获取模型的工具不受影响。",
     "editList": "推荐模型",
     "title": "工具推荐模型",
     "editorHint": "后台推荐在前，你的追加项在后。支持模型名或末尾 * 前缀。",
@@ -2583,6 +2665,8 @@
     "targetProvider": "目标 Provider：{{provider}}。",
     "alreadyConfigured": "{{tool}} 已完成配置。",
     "traeImageInputLimited": "Trae 未启用以下模型的图片输入，文本配置可用：{{models}}。",
+    "searchSkillUserManaged": "已保留工具中已有的同名联网搜索技能。",
+    "sessionSkillUserManaged": "已保留工具中已有的同名对话接续技能。",
     "imageSkillUserManaged": "已保留工具中已有的同名媒体技能。",
     "configured": "{{tool}} 配置完成：更新 {{changed}}/{{checked}} 个文件，创建 {{backups}} 个备份。",
     "restoreHint": "如需清理 CONST API 接入，右键该工具选择“{{action}}”即可。",
@@ -3136,6 +3220,9 @@
       "tool_config_launch_unverified": "已发出启动命令，但未能确认程序的运行状态。请先查看程序窗口。",
       "tool_config_start_precheck_failed": "启动前无法确认程序状态。",
       "tool_config_write_failed": "无法写入配置。",
+      "tool_config_opencode_provider_conflict": "{{path}} 中已有 OpenCode 2 的 providers.CONST_API，可能覆盖共享配置。请先为已有供应商更换 ID，再重新配置。",
+      "tool_config_agent_row_conflict": "{{path}} 中有重名的模型或重复的配置 ID。请先修改冲突的名称或 ID，再重试。",
+      "tool_config_continue_legacy": "{{path}} 中仍有旧版 Continue 配置。请先迁移到 config.yaml，以免已有配置被遮蔽。",
       "tool_config_file_failed": "{{stage}}失败（{{path}}）：{{detail}}。",
       "gemini_auth_type_enforced": "Gemini CLI 的 settings.json 通过 security.auth.enforcedType 强制了其它登录方式。恢复 Google 个人登录前，请先确认这条策略允许更改。",
       "tool_config_trae_http_failed": "Trae 模型配置服务返回 HTTP {{status}}，配置未完成，请稍后重试。",

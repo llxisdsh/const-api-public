@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { TOOL_CATALOG } from "../toolCatalog";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Circle } from "lucide-react";
@@ -57,13 +58,12 @@ describe("ClaudeModelSettingsPanel", () => {
       />
     );
     const { rerender } = render(panel("idle", []));
-    fireEvent.click(screen.getByText("角色模型"));
-    const main = screen.getByRole("button", { name: "选择 Claude Code 主模型" });
-    const opus = screen.getByRole("button", { name: "选择 Opus 模型" });
+    const main = screen.getByRole("combobox", { name: "选择 Claude Code 主模型" });
+    const opus = screen.getByRole("combobox", { name: "选择 Opus 模型" });
     for (const state of ["idle", "loading", "error"] as const) {
       rerender(panel(state, []));
-      expect(main).toHaveTextContent(/^gemini-4-neon$/);
-      expect(opus).toHaveTextContent(/^gpt-6\.2-astra$/);
+      expect(main).toHaveValue("gemini-4-neon");
+      expect(opus).toHaveValue("gpt-6.2-astra");
       expect(screen.queryByText("当前未发现可用模型。")).not.toBeInTheDocument();
     }
     // A local policy can load successfully even when its platform model list did not.
@@ -73,23 +73,86 @@ describe("ClaudeModelSettingsPanel", () => {
       claudeModelListStatus({ ...localOnly, localModelReadinessPending: true }, false),
     ]) {
       rerender(panel(incomplete, []));
-      expect(main).toHaveTextContent(/^gemini-4-neon$/);
+      expect(main).toHaveValue("gemini-4-neon");
       expect(incomplete).toBe("loading");
     }
     for (const policy of [localOnly, { status: "ready", syncError: "offline" } as const]) {
       rerender(panel(claudeModelListStatus(policy, true), ["local-model"]));
-      expect(main).toHaveTextContent(/^gemini-4-neon$/);
-      expect(opus).toHaveTextContent(/^gpt-6\.2-astra$/);
+      expect(main).toHaveValue("gemini-4-neon");
+      expect(opus).toHaveValue("gpt-6.2-astra");
       expect(screen.getByText("暂时无法确认完整的模型列表，已保留当前选择。")).toBeInTheDocument();
     }
     rerender(panel(claudeModelListStatus(localOnly, false), []));
-    expect(main).toHaveTextContent("gemini-4-neon（当前不可用）");
+    expect(main).toHaveValue("gemini-4-neon（当前不可用）");
     expect(screen.getByText("当前未发现可用模型。")).toBeInTheDocument();
     rerender(panel("ready", ["Gemini-4-Neon"]));
-    expect(main).toHaveTextContent(/^Gemini-4-Neon$/);
-    expect(opus).toHaveTextContent("gpt-6.2-astra（当前不可用）");
+    expect(main).toHaveValue("Gemini-4-Neon");
+    expect(opus).toHaveValue("gpt-6.2-astra（当前不可用）");
     expect(onWatchModels).toHaveBeenCalledOnce();
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  test("filters desktop models without overwriting a mapping on refresh, blur, or Escape", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    const onEscape = vi.fn();
+    const settings = { ...DEFAULT_CLAUDE_MODEL_SETTINGS, main: "old-model" };
+    const panel = (models: string[]) => (
+      <div onKeyDown={(event) => { if (event.key === "Escape") onEscape(); }}>
+        <ClaudeModelSettingsPanel desktop settings={settings} models={models}
+          onWatchModels={() => () => {}} modelStatus="ready" changed={false}
+          disabled={false} onChange={onChange} />
+      </div>
+    );
+    const { rerender } = render(panel(["other"]));
+    expect(screen.getAllByRole("combobox")).toHaveLength(5);
+    expect(screen.getByText("Main")).toBeInTheDocument();
+    expect(screen.getByText(/「不映射」.*更贵/)).toBeInTheDocument();
+    const main = screen.getByRole("combobox", { name: "选择 Claude Desktop 主模型" });
+    await user.click(main);
+    expect(main).toHaveAttribute("placeholder", "搜索模型");
+    expect(screen.getByRole("option", { name: "old-model（当前不可用）" })).toBeDisabled();
+    await user.keyboard("old{Enter}");
+    expect(onChange).not.toHaveBeenCalled();
+    await user.clear(main);
+    await user.keyboard("NEON{Enter}");
+    expect(screen.getByRole("status")).toHaveTextContent("没有匹配的模型");
+    rerender(panel(["other", "gemini-4-neon-fast", "Gemini-4-Neon"]));
+    expect(main).toHaveValue("NEON");
+    expect(screen.getAllByRole("option")).toHaveLength(2);
+    await user.keyboard("{Escape}");
+    expect(onEscape).not.toHaveBeenCalled();
+    expect(main).toHaveValue("old-model（当前不可用）");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    await user.click(main);
+    await user.keyboard("other{Tab}");
+    expect(main).toHaveValue("old-model（当前不可用）");
+    expect(onChange).not.toHaveBeenCalled();
+    await user.type(main, "gemini-4-neon{Enter}");
+    expect(onChange).toHaveBeenLastCalledWith({ ...settings, main: "Gemini-4-Neon" });
+    await user.type(main, "NeOn");
+    await user.click(screen.getByRole("option", { name: "gemini-4-neon-fast" }));
+    expect(onChange).toHaveBeenLastCalledWith({ ...settings, main: "gemini-4-neon-fast" });
+    await user.click(main);
+    await user.click(screen.getByRole("option", { name: "不映射" }));
+    expect(onChange).toHaveBeenLastCalledWith(DEFAULT_CLAUDE_MODEL_SETTINGS);
+  });
+
+  test("keeps focus while filtering a role and confirms only an enabled model after IME composition", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<ClaudeModelSettingsPanel settings={DEFAULT_CLAUDE_MODEL_SETTINGS}
+      models={["other", "gemini-4-carbon", "Gemini-4-Neon"]}
+      onWatchModels={() => () => {}} modelStatus="ready" changed={false} disabled={false} onChange={onChange} />);
+    const opus = screen.getByRole("combobox", { name: "选择 Opus 模型" });
+    await user.type(opus, "mini-4{ArrowDown}");
+    expect(opus).toHaveFocus();
+    expect(opus).toHaveAttribute("aria-activedescendant", screen.getByRole("option", { name: "Gemini-4-Neon" }).id);
+    fireEvent.keyDown(opus, { key: "Enter", isComposing: true });
+    expect(onChange).not.toHaveBeenCalled();
+    await user.keyboard("{Enter}");
+    expect(onChange).toHaveBeenCalledWith({ ...DEFAULT_CLAUDE_MODEL_SETTINGS, opus: "Gemini-4-Neon" });
+    expect(screen.queryByRole("listbox")).toBeNull();
   });
 
   test("edits the main model and each role independently", async () => {
@@ -110,12 +173,13 @@ describe("ClaudeModelSettingsPanel", () => {
       );
     }
     render(<Panel />);
-    await user.click(screen.getByText("角色模型"));
-    const main = screen.getByRole("button", { name: "选择 Claude Code 主模型" });
-    const opus = screen.getByRole("button", { name: "选择 Opus 模型" });
-    const fable = screen.getByRole("button", { name: "选择 Fable 模型" });
-    const sonnet = screen.getByRole("button", { name: "选择 Sonnet 模型" });
-    const haiku = screen.getByRole("button", { name: "选择 Haiku 模型" });
+    expect(screen.getAllByRole("combobox")).toHaveLength(5);
+    expect(screen.getByText(/「不指定」.*更贵/)).toBeInTheDocument();
+    const main = screen.getByRole("combobox", { name: "选择 Claude Code 主模型" });
+    const opus = screen.getByRole("combobox", { name: "选择 Opus 模型" });
+    const fable = screen.getByRole("combobox", { name: "选择 Fable 模型" });
+    const sonnet = screen.getByRole("combobox", { name: "选择 Sonnet 模型" });
+    const haiku = screen.getByRole("combobox", { name: "选择 Haiku 模型" });
     const choose = async (field: HTMLElement, name: string) => {
       await user.click(field);
       await user.click(screen.getByRole("option", { name }));
@@ -123,22 +187,22 @@ describe("ClaudeModelSettingsPanel", () => {
 
     await choose(fable, "claude-fable-5-2");
     expect(screen.getByText("待配置")).toBeInTheDocument();
-    expect(main).toHaveTextContent("不指定");
+    expect(main).toHaveValue("不指定");
     await choose(fable, "不指定");
     expect(screen.queryByText("待配置")).toBeNull();
     await choose(main, "gemini-4-neon");
-    for (const role of [opus, fable, sonnet, haiku]) expect(role).toHaveTextContent("不指定");
+    for (const role of [opus, fable, sonnet, haiku]) expect(role).toHaveValue("不指定");
     await choose(sonnet, "gemini-4-neon");
     await choose(fable, "claude-fable-5-2");
     await choose(main, "gemini-4-carbon");
-    expect(sonnet).toHaveTextContent("gemini-4-neon");
-    expect(fable).toHaveTextContent("claude-fable-5-2");
-    expect(opus).toHaveTextContent("不指定");
-    expect(haiku).toHaveTextContent("不指定");
+    expect(sonnet).toHaveValue("gemini-4-neon");
+    expect(fable).toHaveValue("claude-fable-5-2");
+    expect(opus).toHaveValue("不指定");
+    expect(haiku).toHaveValue("不指定");
     await choose(main, "不指定");
-    expect(sonnet).toHaveTextContent("gemini-4-neon");
+    expect(sonnet).toHaveValue("gemini-4-neon");
     await choose(sonnet, "不指定");
-    expect(sonnet).toHaveTextContent("不指定");
+    expect(sonnet).toHaveValue("不指定");
   });
 
   test("reads missing and legacy follow-main roles as unspecified and keeps explicit model IDs", () => {
@@ -172,6 +236,7 @@ describe("ClaudeModelSettingsPanel", () => {
     );
 
     expect(screen.getByText("待配置")).toBeInTheDocument();
+    expect(screen.queryByText(/更贵/)).toBeNull();
     expect(screen.queryByRole("button", { name: "应用并重启 Claude Code" })).toBeNull();
     expect(onWatchModels).toHaveBeenCalledOnce();
     unmount();
@@ -354,6 +419,20 @@ describe("BlockingConfirmDialog", () => {
 });
 
 describe("QuickCard", () => {
+  test.each(["jcode", "prime-agent", "continue", "openclaude", "droid", "kilo-code", "omp", "crush"] as const)(
+    "uses a standalone vector mark for %s without a raster or background tile",
+    async (icon) => {
+      const asset = await import(`../assets/tool-icons/${icon}.svg`);
+      const source = await import(`../assets/tool-icons/${icon}.svg?raw`);
+      expect(customBrandIconUrl(icon)).toBe(asset.default);
+
+      const svg = new DOMParser().parseFromString(source.default, "image/svg+xml");
+      expect(svg.querySelector("parsererror, image")).toBeNull();
+      const [, , width, height] = svg.documentElement.getAttribute("viewBox")!.split(/\s+/);
+      expect(svg.querySelector(`rect[width="${width}"][height="${height}"], rect[width="100%"][height="100%"]`)).toBeNull();
+    },
+  );
+
   test("renders the MiniMax mascot as a color vector without an opaque tile", () => {
     const svg = new DOMParser().parseFromString(miniMaxCodeIconSource, "image/svg+xml");
     expect(svg.querySelector("parsererror, image")).toBeNull();
@@ -520,6 +599,7 @@ describe("QuickCard", () => {
     const onAction = vi.fn();
     const onConfigure = vi.fn();
     const onHide = vi.fn();
+    const onLocate = vi.fn();
     const { container } = render(
       <ToolDockMenuProvider>
         <QuickCard
@@ -535,7 +615,7 @@ describe("QuickCard", () => {
           onAction={onAction}
           onConfigure={onConfigure}
           onRemoveConfig={vi.fn()}
-          onLocate={vi.fn()}
+          onLocate={onLocate}
           onHide={onHide}
         />
       </ToolDockMenuProvider>,
@@ -575,8 +655,18 @@ describe("QuickCard", () => {
     expect(onAction).toHaveBeenCalledTimes(1);
 
     fireEvent.contextMenu(logo, { button: 2 });
-    fireEvent.click(screen.getByRole("button", { name: "隐藏" }));
+    const locate = screen.getByRole("button", { name: "定位程序" });
+    const hide = screen.getByRole("button", { name: "隐藏工具" });
+    expect(hide).toHaveAttribute("title", "隐藏工具");
+    expect(hide.closest(".tool-dock-menu-header")).toBeInTheDocument();
+    expect(hide).not.toHaveTextContent("隐藏");
+    fireEvent.click(locate);
+    expect(onLocate).toHaveBeenCalledTimes(1);
+    expect(onHide).not.toHaveBeenCalled();
+    fireEvent.contextMenu(logo, { button: 2 });
+    fireEvent.click(screen.getByRole("button", { name: "隐藏工具" }));
     expect(onHide).toHaveBeenCalledTimes(1);
+    expect(onLocate).toHaveBeenCalledTimes(1);
   });
 
   test("keeps the active tool or add menu stable while the pointer crosses other icons", () => {
@@ -712,12 +802,17 @@ describe("QuickCard", () => {
 
       const dock = container.querySelector(".tool-dock") as Element;
       fireEvent.contextMenu(screen.getByRole("button", { name: "VS Code" }), { button: 2 });
-      fireEvent.click(screen.getByRole("button", { name: "VS Code 更多" }));
+      const more = screen.getByRole("button", { name: "VS Code 更多" });
+      more.focus();
+      fireEvent.click(more);
 
       expect(container.querySelector(".tool-dock-menu-title-status.ready")).toBeInTheDocument();
       expect(container.querySelector(".primary-menu-action .tool-dock-menu-status-dot")).toBeNull();
       expect(container.querySelector(".tool-dock-context-status")).toBeNull();
-      expect(container.querySelector(".tool-dock-menu-actions > .tool-dock-context-toggle")).toBeInTheDocument();
+      expect(screen.queryByText("更多")).not.toBeInTheDocument();
+      expect(more).not.toBeInTheDocument();
+      expect(container.querySelector(".tool-dock-context-toggle")).toBeNull();
+      expect(screen.getByRole("group", { name: "VS Code 更多" })).toHaveFocus();
       expect(container.querySelector(".tool-dock-context-header")).toBeNull();
       expect(container.querySelector(".quick-card-status")).toBeNull();
 
@@ -738,6 +833,7 @@ describe("QuickCard", () => {
 
       fireEvent.contextMenu(screen.getByRole("button", { name: "VS Code" }), { button: 2 });
       expect(container.querySelector(".tool-dock-context")).toBeNull();
+      expect(screen.getByRole("button", { name: "VS Code 更多" })).toBeInTheDocument();
     } finally {
       act(() => vi.runOnlyPendingTimers());
       vi.useRealTimers();
@@ -844,7 +940,7 @@ describe("QuickCard", () => {
     expect(screen.queryByRole("menu")).toBeNull();
   });
 
-  test("filters hidden tools by title or tool id and keeps order recovery available", () => {
+  test("filters hidden tools by title, tool id or CLI alias and keeps order recovery available", () => {
     const onShow = vi.fn();
     const onResetOrder = vi.fn();
     render(
@@ -852,6 +948,7 @@ describe("QuickCard", () => {
         <HiddenToolMenu
           cards={[
             { tool: "raven", title: "Raven", icon: null, fallback: Circle, tone: "#0153e5" },
+            { ...TOOL_CATALOG.opencode, icon: null, fallback: Circle, tone: "#0153e5" },
             { tool: "kimicode", title: "Kimi Code", icon: null, fallback: Circle, tone: "#0153e5" },
           ]}
           onShow={onShow}
@@ -862,6 +959,8 @@ describe("QuickCard", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "显示更多工具" }));
     const search = screen.getByRole("searchbox", { name: "搜索隐藏的工具" });
+    fireEvent.change(search, { target: { value: "OpenCode2" } });
+    expect(screen.getByRole("menuitem", { name: "显示 OpenCode" })).toBeInTheDocument();
     fireEvent.change(search, { target: { value: "kimicode" } });
     expect(screen.queryByRole("menuitem", { name: "显示 Raven" })).toBeNull();
     const kimi = screen.getByRole("menuitem", { name: "显示 Kimi Code" });

@@ -142,7 +142,7 @@ pub(crate) fn development_profile_active() -> bool {
 }
 
 // The Local edition exports this capability as false even in a Dev build.
-pub(crate) fn dev_request_route_available() -> bool { false }
+pub(crate) fn dev_agy_forward_system_available() -> bool { false }
 
 fn client_data_root_from(home: PathBuf, override_path: Option<PathBuf>) -> PathBuf {
     override_path.unwrap_or_else(|| home.join(".const-api"))
@@ -155,6 +155,24 @@ fn config_path_from(data_root: PathBuf, override_path: Option<PathBuf>) -> PathB
 }
 
 pub(crate) fn default_config_path() -> PathBuf { client_data_root().join("client.json") }
+
+/// Require an initialized local profile without loading credentials, migrating
+/// settings, or treating a tool's skill installation preferences as permissions.
+pub(crate) fn check_cli_profile(path: &std::path::Path) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Profile {
+        listen: String,
+    }
+
+    let file = fs::File::open(path).context("Open CONST first to initialize your local profile")?;
+    let profile: Profile = serde_json::from_reader(std::io::BufReader::new(file))
+        .context("Invalid local CONST profile")?;
+    anyhow::ensure!(
+        !profile.listen.trim().is_empty(),
+        "Missing CONST listening address"
+    );
+    Ok(())
+}
 
 fn local_proxy_listen_for_profile(development: bool) -> &'static str {
     if development {
@@ -195,12 +213,18 @@ pub(crate) fn default_config() -> ClientConfig { let mut exported_config = (|| {
         registry_public_keys: Vec::new(),
         registry_version: 0,
         development_endpoint: default_development_endpoint(),
-        development_request_route: DevRequestRoute::Auto,
-        allow_model_equivalence: default_allow_model_equivalence(),
+        allow_model_substitution: false,
+        max_input_price_usd_per_1m: None,
+        platform_priority: None,
+        platform_supply_enabled: true,
         prefer_local_supply: true,
         protect_outgoing_secrets: default_true(),
         configure_image_skill: true,
         media_skill_tools: crate::tool_config::default_media_skill_tools(),
+        configure_session_skill: true,
+        session_skill_tools: crate::tool_config::default_session_skill_tools(),
+        configure_search_skill: true,
+        search_skill_tools: crate::tool_config::default_search_skill_tools(),
         tool_model_injection: Default::default(),
         allow_unverified_platform_routes: true,
         model_aliases: default_model_aliases(),
@@ -402,10 +426,6 @@ pub(crate) fn default_true() -> bool {
     true
 }
 
-pub(crate) fn default_allow_model_equivalence() -> bool {
-    true
-}
-
 pub(crate) fn default_model_aliases() -> std::collections::HashMap<String, String> {
     std::collections::HashMap::new()
 }
@@ -462,7 +482,7 @@ pub(crate) fn load_config_from_path(path: &PathBuf) -> Result<ClientConfig> {
     // The former Dev switch covered every Antigravity channel then on disk.
     // Only fill missing preferences. The next save emits channel settings only.
     #[cfg(debug_assertions)]
-    if metadata.dev_agy_forward_system && dev_request_route_available() {
+    if metadata.dev_agy_forward_system && dev_agy_forward_system_available() {
         for channel in &mut cfg.channels {
             if channel.source_driver() == crate::source_driver::SourceDriverId::GeminiSubscription {
                 channel.subscription.agy_forward_system.get_or_insert(true);
@@ -697,12 +717,18 @@ fn migrate_client_config_v4(value: ClientConfigV4Read) -> ClientConfig {
         registry_public_keys: value.registry_public_keys,
         registry_version: value.registry_version,
         development_endpoint: default_development_endpoint(),
-        development_request_route: DevRequestRoute::Auto,
-        allow_model_equivalence: value.allow_model_equivalence,
+        allow_model_substitution: false,
+        max_input_price_usd_per_1m: None,
+        platform_priority: None,
+        platform_supply_enabled: true,
         prefer_local_supply: value.prefer_local_supply,
         protect_outgoing_secrets: default_true(),
         configure_image_skill: true,
         media_skill_tools: crate::tool_config::default_media_skill_tools(),
+        configure_session_skill: true,
+        session_skill_tools: crate::tool_config::default_session_skill_tools(),
+        configure_search_skill: true,
+        search_skill_tools: crate::tool_config::default_search_skill_tools(),
         tool_model_injection: Default::default(),
         allow_unverified_platform_routes: value.allow_unverified_platform_routes,
         model_aliases: value.model_aliases,
@@ -892,6 +918,10 @@ pub(crate) fn normalize_config(mut cfg: ClientConfig) -> ClientConfig { let mut 
     // Retain the wire field for old clients, but the retired opt-in must not
     // suppress custom fallback after loading or saving an older configuration.
     cfg.allow_unverified_platform_routes = true;
+    cfg.max_input_price_usd_per_1m =
+        crate::local_pricing::normalize_max_input_price_usd(cfg.max_input_price_usd_per_1m)
+            .unwrap_or(None);
+    cfg.platform_priority = cfg.platform_priority.filter(|&priority| priority >= 1);
     let original_version = cfg.config_version;
     if cfg.api_key.trim().is_empty() {
         cfg.api_key = generate_local_api_key();
@@ -925,9 +955,6 @@ pub(crate) fn normalize_config(mut cfg: ClientConfig) -> ClientConfig { let mut 
         cfg.registry_sources = default_config().registry_sources;
     }
     cfg.development_endpoint = normalize_development_endpoint(&cfg.development_endpoint);
-    if !dev_request_route_available() {
-        cfg.development_request_route = DevRequestRoute::Auto;
-    }
     cfg.model_aliases.clear();
     cfg.model_compatibility_profiles = cfg
         .model_compatibility_profiles
@@ -994,7 +1021,7 @@ pub(crate) fn normalize_config(mut cfg: ClientConfig) -> ClientConfig { let mut 
             )
         })
         .collect();
-    materialize_local_channel_priorities(&mut cfg.channels);
+    materialize_local_channel_priorities_with_platform(&mut cfg.channels, cfg.platform_priority);
     cfg.lan_share.shared_models = dedupe_models(cfg.lan_share.shared_models);
     cfg.lan_share.preferred_connect_ip = cfg.lan_share.preferred_connect_ip.trim().to_string();
     cfg.supplier_auto_start = cfg
@@ -1016,10 +1043,23 @@ pub(crate) fn normalize_config(mut cfg: ClientConfig) -> ClientConfig { let mut 
     cfg
 })(); crate::local_policy::enforce(&mut exported_config); exported_config }
 
+#[cfg(test)]
 pub(crate) fn materialize_local_channel_priorities(channels: &mut [ChannelConfig]) {
+    materialize_local_channel_priorities_with_platform(channels, None);
+}
+
+pub(crate) fn materialize_local_channel_priorities_with_platform(
+    channels: &mut [ChannelConfig],
+    platform_priority: Option<u32>,
+) {
     let mut last = channels
         .iter()
         .filter_map(|channel| channel.v2.local_priority)
+        .chain(
+            platform_priority
+                .into_iter()
+                .filter(|&priority| priority >= 1),
+        )
         .max()
         .unwrap_or(0);
     for channel in channels {
@@ -1912,7 +1952,7 @@ mod tests {
             );
             for enabled in [false, true] {
                 let mut config = default_config();
-                config.allow_model_equivalence = enabled;
+                config.allow_model_substitution = enabled;
                 let alternatives =
                     crate::model_compatibility::model_compatibility_candidates(&config, requested);
                 assert!(enabled || alternatives.is_empty());
@@ -2243,6 +2283,7 @@ mod tests {
         write_json(&path, &value);
 
         let loaded = load_config_from_path(&path).expect("migrate legacy custom channel");
+        assert!(loaded.configure_session_skill);
         let channel = &loaded.channels[0];
 
         assert_eq!(loaded.config_version, CURRENT_CLIENT_CONFIG_VERSION);
@@ -3531,34 +3572,22 @@ mod tests {
     }
 
     #[test]
-    fn dev_request_route_is_profile_scoped_on_save_and_reload() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        let mut cfg = default_config();
-        let mut legacy = serde_json::to_value(&cfg).unwrap();
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("development_request_route");
-        let legacy: ClientConfig = serde_json::from_value(legacy).unwrap();
-        assert_eq!(legacy.development_request_route, DevRequestRoute::Auto);
-
-        cfg.prefer_local_supply = false;
-        for route in [
-            DevRequestRoute::LocalOnly,
-            DevRequestRoute::PlatformOnly,
-            DevRequestRoute::Auto,
-        ] {
-            cfg.development_request_route = route;
-            write_config_to_path(&path, &cfg).unwrap();
-            let loaded = load_config_from_path(&path).unwrap();
-            let expected = if dev_request_route_available() {
-                route
-            } else {
-                DevRequestRoute::Auto
-            };
-            assert_eq!(loaded.development_request_route, expected);
-            assert!(!loaded.prefer_local_supply);
+    fn retired_routing_settings_cannot_override_market_order_or_substitution() {
+        for mode in ["platform_only", "local_only"] {
+            let mut legacy = serde_json::to_value(default_config()).unwrap();
+            legacy["development_request_route"] = mode.into();
+            legacy["allow_model_equivalence"] = true.into();
+            legacy
+                .as_object_mut()
+                .unwrap()
+                .remove("allow_model_substitution");
+            legacy["platform_priority"] = 2.into();
+            let config: ClientConfig = serde_json::from_value(legacy).unwrap();
+            assert!(!config.allow_model_substitution);
+            assert_eq!(config.platform_priority, Some(2));
+            let saved = serde_json::to_value(config).unwrap();
+            assert!(saved.get("development_request_route").is_none());
+            assert!(saved.get("allow_model_equivalence").is_none());
         }
     }
 

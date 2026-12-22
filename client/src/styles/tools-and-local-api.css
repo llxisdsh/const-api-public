@@ -121,6 +121,11 @@
   grid-template-columns: minmax(0, 1fr);
 }
 
+.local-access-key-field {
+  display: grid;
+  gap: 6px;
+}
+
 .access-settings-drawer .advanced-routing-options .model-equivalence-toggle {
   grid-template-columns: minmax(0, 1fr);
   gap: 6px;
@@ -135,18 +140,6 @@
   font-size: 11.5px;
   font-weight: 400;
   line-height: 1.4;
-}
-
-.dev-request-route {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 10px;
-  margin-top: 6px;
-}
-
-.dev-request-route select {
-  width: auto;
 }
 
 .inline-text-link {
@@ -1265,8 +1258,26 @@ button.lan-share-member-disclosure:focus-visible {
   --tool-menu-shadow: 0 4px 14px rgba(0, 0, 0, 0.13);
 }
 
+.tool-dock-menu:not(.tool-hidden-menu) {
+  scroll-margin-block: 12px;
+}
+
+/* The menu can be the last element in the scrolling page. Leave room for
+   the bottom corners and shadow even when it extends past the last tool. */
+.tool-dock-menu:not(.tool-hidden-menu)::after {
+  content: "";
+  position: absolute;
+  top: 100%;
+  left: 0;
+  width: 1px;
+  height: 12px;
+  pointer-events: none;
+}
+
 .tool-dock-menu.has-context {
-  display: block;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  max-height: calc(100vh - 24px);
   width: min(var(--tool-menu-expanded-width), calc(100vw - 40px));
   max-width: min(var(--tool-menu-expanded-width), calc(100vw - 40px));
   overflow: visible;
@@ -1284,11 +1295,13 @@ button.lan-share-member-disclosure:focus-visible {
 }
 
 .tool-dock-menu-main {
+  position: relative;
   min-width: 0;
   padding: 4px;
 }
 
 .tool-dock-menu-header {
+  position: relative;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -1331,17 +1344,20 @@ button.lan-share-member-disclosure:focus-visible {
   color: var(--text);
   font-size: 12px;
   line-height: 1.25;
-  overflow-wrap: anywhere;
-  white-space: normal;
-  text-wrap: balance;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tool-dock-context {
   --tool-detail-label-width: 54px;
   --tool-detail-column-gap: 6px;
+  --tool-detail-value-inset: 8px;
+  display: grid;
+  min-height: 0;
+  margin-inline: 5px;
   align-self: stretch;
   min-width: 0;
-  border: 0;
   border-radius: 0;
   background: transparent;
   box-shadow: none;
@@ -1379,20 +1395,22 @@ button.lan-share-member-disclosure:focus-visible {
 }
 
 .tool-dock-context-body {
-  max-height: min(420px, calc(100vh - 120px));
+  min-height: 0;
   overflow: auto;
-  padding: 0 13px 10px;
+  padding: 1px 8px 9px;
 }
 
 .tool-dock-combined-panel {
   display: grid;
-  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
 }
 
 .tool-model-settings {
   display: grid;
   min-width: 0;
-  gap: 7px;
+  gap: 5px;
+  padding-top: 3px;
 }
 
 .claude-model-settings-heading {
@@ -1443,7 +1461,7 @@ button.lan-share-member-disclosure:focus-visible {
 .tool-menu-choice .compact-choice-trigger {
   height: 26px;
   min-height: 26px;
-  padding: 0 23px 0 8px;
+  padding: 0 23px 0 var(--tool-detail-value-inset, 8px);
   border: 0;
   background: transparent;
   font-size: 12px;
@@ -1457,76 +1475,15 @@ button.lan-share-member-disclosure:focus-visible {
   overscroll-behavior: contain;
 }
 
-.claude-role-models {
-  min-width: 0;
-  border-radius: var(--radius-control);
-  background: var(--panel-muted);
-}
-
-.claude-role-models > summary {
-  display: flex;
-  min-height: 30px;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 8px;
-  color: var(--text);
-  cursor: pointer;
-  list-style: none;
-}
-
-.claude-role-models > summary::-webkit-details-marker {
-  display: none;
-}
-
-.claude-role-models > summary::before {
-  content: "›";
-  flex: 0 0 auto;
-  color: var(--muted);
-  font-size: 16px;
-  line-height: 1;
-  transform: rotate(0deg);
-}
-
-.claude-role-models[open] > summary::before {
-  transform: rotate(90deg);
-}
-
-.claude-role-models > summary > span {
-  margin-right: auto;
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.claude-role-models > summary > small {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--muted);
-  font-size: 10.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.claude-role-model-fields {
-  display: grid;
-  gap: 6px;
-  padding: 2px 8px 8px;
-}
-
-.claude-role-model-field {
-  grid-template-columns: 46px minmax(0, 1fr);
-}
-
-.claude-role-model-field .compact-choice-list {
-  top: auto;
-  bottom: calc(100% + 4px);
-}
-
 .claude-model-settings-hint {
   margin: 0;
   color: var(--muted);
   font-size: 10.5px;
   line-height: 1.45;
+}
+
+.claude-model-settings-hint:lang(en) {
+  min-height: 2lh;
 }
 
 .tool-dock-protocol-field {
@@ -1539,7 +1496,8 @@ button.lan-share-member-disclosure:focus-visible {
 }
 
 .tool-dock-protocol-field > strong {
-  padding-top: 5px;
+  display: block;
+  line-height: 26px;
   color: var(--text);
   font-size: 12px;
   font-weight: 500;
@@ -1559,10 +1517,7 @@ button.lan-share-member-disclosure:focus-visible {
 .tool-dock-context-body .tool-truth-panel .tool-truth-row > strong,
 .tool-extension-linkage-detail,
 .tool-config-file-copy {
-  position: relative;
-  z-index: 1;
   min-width: 0;
-  background: var(--panel);
 }
 
 .tool-dock-menu-actions {
@@ -1588,18 +1543,23 @@ button.lan-share-member-disclosure:focus-visible {
 
 .tool-dock-menu-actions > .tool-dock-context-toggle {
   justify-content: space-between;
-  margin-top: 2px;
   color: var(--muted);
 }
 
-.tool-dock-menu-actions > .tool-dock-context-toggle:hover,
-.tool-dock-menu-actions > .tool-dock-context-toggle.active {
-  background: var(--active-bg);
-  color: var(--text);
+.tool-dock-menu-header .tool-dock-hide-action {
+  position: absolute;
+  right: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  min-height: 28px;
+  padding: 0;
+  color: var(--muted);
 }
 
-.tool-dock-menu-actions > .tool-dock-context-toggle.active svg {
-  transform: rotate(180deg);
+.tool-dock-menu-header:has(.tool-dock-hide-action) .tool-dock-menu-title-copy {
+  padding-right: 23px;
 }
 
 .tool-protocol-panel {
@@ -1646,8 +1606,45 @@ button.lan-share-member-disclosure:focus-visible {
   transform: translateY(-50%);
 }
 
-.compact-choice-trigger[aria-expanded="true"] > svg {
+.compact-choice.is-open > .compact-choice-trigger > svg {
   transform: translateY(-50%) rotate(180deg);
+}
+
+.compact-choice-search {
+  cursor: text;
+}
+
+.compact-choice-search:focus-within {
+  background: var(--panel-muted);
+  outline: 1px solid var(--blue);
+}
+
+.compact-choice-search input {
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-overflow: ellipsis;
+}
+
+.compact-choice-search input:focus {
+  outline: none;
+  box-shadow: none;
+}
+
+.compact-choice-search input:disabled {
+  color: var(--subtle);
+}
+
+.compact-choice-empty {
+  padding: 5px 7px;
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .compact-choice-list {
@@ -1698,7 +1695,8 @@ button.lan-share-member-disclosure:focus-visible {
 }
 
 .compact-choice-list .compact-choice-option:hover,
-.compact-choice-list .compact-choice-option:focus-visible {
+.compact-choice-list .compact-choice-option:focus-visible,
+.compact-choice-list .compact-choice-option.is-highlighted {
   background: var(--active-bg);
 }
 
@@ -1770,16 +1768,15 @@ button.lan-share-member-disclosure:focus-visible {
 .tool-extension-linkage {
   display: grid;
   min-width: 0;
-  gap: 2px;
-  margin-top: 4px;
-  padding-top: 3px;
+  gap: 5px;
+  margin-top: 5px;
 }
 
 .tool-extension-linkage-row {
   display: grid;
   grid-template-columns: var(--tool-detail-label-width) minmax(0, 1fr);
   min-width: 0;
-  min-height: 19px;
+  min-height: 26px;
   gap: var(--tool-detail-column-gap);
   align-items: center;
 }
@@ -1799,8 +1796,13 @@ button.lan-share-member-disclosure:focus-visible {
   display: grid;
   grid-template-columns: 6px minmax(0, 1fr);
   min-width: 0;
-  gap: 5px;
+  padding-left: var(--tool-detail-value-inset);
+  gap: 6px;
   align-items: center;
+}
+
+.tool-extension-linkage-row.ready .tool-extension-linkage-detail > span:last-child {
+  color: var(--text);
 }
 
 .tool-extension-linkage-dot {
@@ -1820,17 +1822,16 @@ button.lan-share-member-disclosure:focus-visible {
 
 .tool-extension-linkage-detail > span:last-child {
   min-width: 0;
-  overflow: hidden;
   color: var(--muted);
   font-size: 11.5px;
   font-weight: 500;
   line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .tool-config-file-row {
   display: grid;
+  min-height: 26px;
   grid-template-columns: var(--tool-detail-label-width) minmax(0, 1fr);
   gap: var(--tool-detail-column-gap);
   align-items: center;
@@ -1844,18 +1845,20 @@ button.lan-share-member-disclosure:focus-visible {
 
 .tool-config-file-copy {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 22px;
+  grid-template-columns: minmax(0, 1fr) 26px;
+  padding-left: var(--tool-detail-value-inset);
   min-width: 0;
   align-items: center;
   gap: 4px;
 }
 
 .tool-config-file-path {
-  display: flex;
-  align-items: center;
+  display: block;
+  /* Keep the file name visible when the full path does not fit. */
+  direction: rtl;
+  text-align: left;
   width: 100%;
   min-width: 0;
-  min-height: 22px;
   overflow: hidden;
   color: var(--text);
   font-size: 12px;
@@ -1863,11 +1866,11 @@ button.lan-share-member-disclosure:focus-visible {
   white-space: nowrap;
 }
 
-.tool-config-file-copy button {
+.tool-config-file-row .tool-config-file-copy button {
   display: inline-flex;
-  width: 22px;
-  height: 22px;
-  min-height: 22px;
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
   align-items: center;
   justify-content: center;
   padding: 0;
@@ -2018,4 +2021,67 @@ button.modal-close-button:focus-visible {
 
 .tool-locator-modal .section-title-row {
   margin-bottom: 12px;
+}
+
+.input-price-limit-body {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.input-price-limit-body label {
+  margin: 0;
+}
+
+.input-price-limit-body label strong {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 560;
+  line-height: 1.35;
+}
+
+.input-price-limit-unit {
+  color: var(--subtle);
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.supplier-market-control-row.input-price-limit-row {
+  margin-top: 2px;
+}
+
+.supplier-market-control-row.input-price-limit-row.input-price-limit-row-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.input-price-limit-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.access-field-action {
+  height: var(--control-height);
+  margin: 0;
+  white-space: nowrap;
+  width: auto;
+}
+
+.input-price-limit-hints {
+  display: grid;
+  gap: 4px;
+}
+
+.input-price-limit-hint {
+  color: var(--subtle);
+  font-size: 11.5px;
+  font-weight: 400;
+  line-height: 1.5;
+}
+
+.input-price-limit-error {
+  color: var(--danger-text);
+  font-size: 11.5px;
+  line-height: 1.5;
 }

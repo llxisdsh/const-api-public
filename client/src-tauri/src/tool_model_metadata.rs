@@ -442,6 +442,40 @@ pub(crate) fn catalog_output_modalities(id: &str) -> Vec<String> {
     })
 }
 
+/// Descriptive vendor check used for Codex implicit `web_search` compatibility.
+/// Catalog vendor wins when known; unlisted models fall back to OpenAI naming prefixes.
+pub(crate) fn catalog_model_is_openai(id: &str) -> bool {
+    let key = model_identity_key(id);
+    if key.is_empty() {
+        return false;
+    }
+    let catalog_vendor = with_document(|document| {
+        let canonical = identity_aliases(document)
+            .get(key.as_ref())
+            .map(String::as_str)
+            .unwrap_or(&key);
+        document
+            .catalog_models
+            .iter()
+            .find(|model| model.id == canonical)
+            .map(|model| model.vendor.trim().to_ascii_lowercase())
+    });
+    if let Some(vendor) = catalog_vendor.filter(|vendor| !vendor.is_empty()) {
+        return vendor == "openai";
+    }
+    if key.starts_with("openai/") || key.starts_with("openai:") {
+        return true;
+    }
+    let bare = key.as_ref();
+    bare.starts_with("gpt-")
+        || bare.starts_with("chatgpt-")
+        || bare.starts_with("codex-")
+        || matches!(bare, "o1" | "o3" | "o4")
+        || bare.starts_with("o1-")
+        || bare.starts_with("o3-")
+        || bare.starts_with("o4-")
+}
+
 pub(crate) fn catalog_model_token_limits(id: &str) -> ModelTokenLimits {
     with_document(|document| {
         document
@@ -555,7 +589,7 @@ pub(crate) fn available_route_token_limits(
 ) -> Option<(ModelTokenLimits, bool)> {
     let id = crate::config::public_model_name(id);
     let mut candidates = vec![id.clone()];
-    if config.allow_model_equivalence {
+    if config.allow_model_substitution {
         candidates.extend(crate::model_compatibility::model_compatibility_candidates(
             config, &id,
         ));
@@ -838,6 +872,7 @@ fn embedded_document() -> &'static ToolModelMetadataDocument {
 }
 
 struct ActiveToolModelMetadata {
+    pricing: Option<std::sync::Arc<crate::local_pricing::InputPriceCatalog>>,
     document: Option<ToolModelMetadataDocument>,
     version: ModelCatalogVersionInfo,
 }
@@ -869,6 +904,7 @@ fn active_metadata() -> &'static RwLock<ActiveToolModelMetadata> {
         );
         RwLock::new(ActiveToolModelMetadata {
             document: None,
+            pricing: None,
             version,
         })
     })
@@ -955,24 +991,42 @@ pub(crate) fn parse_tool_model_metadata(
     Ok(document)
 }
 
+pub(crate) fn active_input_prices()
+-> Option<std::sync::Arc<crate::local_pricing::InputPriceCatalog>> {
+    let guard = active_metadata()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.document.is_some() {
+        // A previous release may have cached only the online model metadata.
+        // Do not fill holes in an active online catalog with older bundled rules.
+        return guard.pricing.clone();
+    }
+    drop(guard);
+    Some(crate::local_pricing::embedded_catalog())
+}
+
+#[cfg(test)]
 pub(crate) fn install_tool_model_metadata(
     raw: &[u8],
     expected_compatibility_version: &str,
     version: ModelCatalogVersionInfo,
 ) -> Result<()> {
-    let document = parse_tool_model_metadata(raw, Some(expected_compatibility_version))?;
-    install_tool_model_metadata_document(document, version)
+    install_catalog_release(raw, expected_compatibility_version, version, None)
 }
 
-pub(crate) fn install_tool_model_metadata_document(
-    document: ToolModelMetadataDocument,
+pub(crate) fn install_catalog_release(
+    raw: &[u8],
+    expected_compatibility_version: &str,
     version: ModelCatalogVersionInfo,
+    pricing: Option<std::sync::Arc<crate::local_pricing::InputPriceCatalog>>,
 ) -> Result<()> {
+    let document = parse_tool_model_metadata(raw, Some(expected_compatibility_version))?;
     validate_model_catalog_version(&version, &document.compatibility_version_id)?;
     let mut guard = active_metadata()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.document = Some(document);
+    guard.pricing = pricing;
     guard.version = version;
     Ok(())
 }
@@ -982,6 +1036,7 @@ pub(crate) fn restore_embedded_tool_model_metadata() {
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.document = None;
+    guard.pricing = None;
     guard.version = packaged_model_catalog_version();
 }
 
@@ -1376,12 +1431,12 @@ mod tests {
                 ..Default::default()
             },
         );
-        cfg.allow_model_equivalence = false;
+        cfg.allow_model_substitution = false;
         assert_eq!(
             route_token_limits(&cfg, "claude-sonnet-4-6", &models).0,
             Some(1000000)
         );
-        cfg.allow_model_equivalence = true;
+        cfg.allow_model_substitution = true;
         assert_eq!(
             route_token_limits(&cfg, "claude-sonnet-4-6", &models).0,
             Some(200000)
@@ -1469,7 +1524,7 @@ mod tests {
             None
         );
         let mut cfg = crate::default_config();
-        cfg.allow_model_equivalence = false;
+        cfg.allow_model_substitution = false;
         assert!(route_token_limits(&cfg, "claude-sonnet-4-6", &models).2);
         let mut duplicates = vec![sonnet.clone(), sonnet.clone()];
         duplicates[1].context_tokens = Some(200000);

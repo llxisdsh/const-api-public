@@ -616,6 +616,7 @@ textarea:focus-visible,
   opacity: 0.96;
 }
 
+:root[data-theme="dark"] .brand-badge-openclaude img,
 :root[data-theme="dark"] .brand-badge-open-design img {
   filter: brightness(0.9) saturate(0.92);
 }
@@ -629,6 +630,12 @@ textarea:focus-visible,
   filter: brightness(0.88) saturate(0.92);
 }
 
+:root[data-theme="light"] .brand-badge-kilo-code img {
+  filter: brightness(0.18) saturate(0.5);
+}
+
+:root[data-theme="dark"] .brand-badge-crush img,
+:root[data-theme="dark"] .brand-badge-kilo-code img,
 :root[data-theme="dark"] .brand-badge-raven img,
 :root[data-theme="dark"] .brand-badge-minimax-code img {
   filter: brightness(0.86) saturate(0.92);
@@ -647,6 +654,10 @@ textarea:focus-visible,
   filter: brightness(0.78) saturate(0.88);
 }
 
+:root[data-theme="dark"] .brand-badge-jcode img,
+:root[data-theme="dark"] .brand-badge-prime-agent img,
+:root[data-theme="dark"] .brand-badge-continue img,
+:root[data-theme="dark"] .brand-badge-droid img,
 :root[data-theme="dark"] .brand-badge-t3-code img,
 :root[data-theme="dark"] .brand-badge-toonflow img {
   filter: invert(1) brightness(0.84);
@@ -660,6 +671,7 @@ textarea:focus-visible,
 #deepseek-harness-tool-button,
 #goose-tool-button,
 #anythingllm-tool-button,
+#droid-tool-button,
 #grok-build-tool-button {
   --tool-dock-icon-size: 31px;
 }
@@ -678,6 +690,8 @@ textarea:focus-visible,
 #mistral-vibe-tool-button,
 #minimax-code-tool-button,
 #openscience-tool-button,
+#jcode-tool-button,
+#continue-tool-button,
 #open-design-tool-button {
   --tool-dock-icon-size: 30px;
 }
@@ -695,6 +709,8 @@ textarea:focus-visible,
 #workbuddy-ai-tool-button,
 #copilot-tool-button,
 #copilot-desktop-tool-button,
+#omp-tool-button,
+#crush-tool-button,
 #zcode-tool-button {
   --tool-dock-icon-size: 28px;
 }
@@ -705,10 +721,12 @@ textarea:focus-visible,
   --tool-dock-icon-size: 28px;
 }
 
+#kilo-tool-button,
 #opencode-tool-button {
   --tool-dock-icon-size: 27px;
 }
 
+#openclaude-tool-button,
 #pi-tool-button {
   --tool-dock-icon-size: 26px;
 }
@@ -770,7 +788,7 @@ textarea:focus-visible,
 
 .tool-dock-menu-header {
   min-height: 34px;
-  padding: 4px 5px 7px;
+  padding: 4px 1px 7px 5px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -802,8 +820,8 @@ textarea:focus-visible,
 }
 
 .tool-dock-menu-actions button {
-  min-height: 33px;
-  padding: 6px 8px;
+  min-height: 29px;
+  padding: 4px 8px;
   border: 0;
   border-radius: 2px;
   background: transparent;
@@ -840,17 +858,10 @@ textarea:focus-visible,
 }
 
 .tool-dock-menu-actions button:hover:not(:disabled),
-.tool-dock-menu-actions button:focus-visible:not(:disabled),
-.tool-dock-menu-actions > .tool-dock-context-toggle.active {
+.tool-dock-menu-actions button:focus-visible:not(:disabled) {
   border-color: transparent;
   background: var(--panel-muted);
   color: var(--text);
-}
-
-.tool-dock-menu-actions .tool-dock-hide-action {
-  margin-top: 2px;
-  border-radius: 0;
-  color: var(--muted);
 }
 
 .tool-dock-add .tool-dock-button > svg {

@@ -4,12 +4,11 @@ fn should_use_platform_native(
     shared: &ProxyShared,
     config: &ClientConfig,
     headers: &warp::http::HeaderMap,
-    local_ready: bool,
+    local_channel: Option<&ChannelConfig>,
 ) -> bool {
-    platform_responses_websocket_allowed(shared, config.development_request_route, headers)
-        && (config.development_request_route.skips_local(headers)
-            || !config.prefer_local_supply
-            || !local_ready)
+    platform_responses_websocket_allowed(shared, config, headers)
+        && (request_skips_local(headers)
+            || !local_channel.is_some_and(|channel| local_channel_beats_platform(config, channel)))
 }
 
 fn platform_native_error_allows_fallback(text: &str) -> bool {

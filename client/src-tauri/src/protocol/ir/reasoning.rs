@@ -85,3 +85,24 @@ pub(crate) struct ReasoningBlock {
     #[serde(default)]
     pub(crate) metadata: BlockMetadata,
 }
+
+impl ReasoningBlock {
+    /// Returns raw reasoning text when present, otherwise joins public summary
+    /// parts for protocols that expose only a single reasoning text field.
+    pub(crate) fn display_text(&self) -> Option<String> {
+        if let Some(text) = self.text.as_deref().filter(|text| !text.is_empty()) {
+            return Some(text.to_string());
+        }
+        let summary = self
+            .summary
+            .iter()
+            .map(|part| part.text.as_str())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !summary.is_empty() {
+            return Some(summary);
+        }
+        self.text.clone()
+    }
+}

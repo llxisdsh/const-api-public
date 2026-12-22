@@ -7,7 +7,7 @@ import {
 } from "./toolCatalog";
 
 export type ToolConfigTone = "ready" | "pending" | "error" | "missing" | "unknown";
-export type CodexModelSource = "codex" | "const";
+export const TOOL_PROTOCOL_SELECTIONS_STORAGE_KEY = "const-api:tool-protocol-selections:v1";
 
 const nativeResetNotes: Partial<Record<string, string>> = {
   codex: "toolOperations.cleanup.codex",
@@ -25,9 +25,6 @@ export function toolRemovalCopy(tool?: string) {
   };
 }
 
-export function codexModelSourceFromStatus(status: ToolConfigStatusLike | null | undefined): CodexModelSource {
-  return status?.details?.codex_model_source === "const" ? "const" : "codex";
-}
 export type { ToolModelSyncPolicy, ToolProtocolId } from "./toolCatalog";
 
 export const TOOL_PROTOCOL_OPTIONS: Record<ToolProtocolId, { label: string; surface: string }> = {
@@ -48,6 +45,42 @@ export function toolProtocolId(value: string | undefined): ToolProtocolId | null
     return value as ToolProtocolId;
   }
   return null;
+}
+
+export function readToolProtocolSelections(): Record<string, ToolProtocolId> {
+  const selections: Record<string, ToolProtocolId> = { ...DEFAULT_TOOL_PROTOCOLS };
+  if (typeof window === "undefined") return selections;
+  try {
+    const raw = window.localStorage.getItem(TOOL_PROTOCOL_SELECTIONS_STORAGE_KEY);
+    if (!raw) return selections;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return selections;
+    for (const [tool, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const protocol = typeof value === "string" ? toolProtocolId(value) : null;
+      if (protocol && TOOL_PROTOCOLS_BY_TOOL[tool]?.includes(protocol)) {
+        selections[tool] = protocol;
+      }
+    }
+  } catch {
+    // Fall back to catalog defaults on malformed preference storage.
+  }
+  return selections;
+}
+
+export function writeToolProtocolSelections(selections: Record<string, ToolProtocolId>) {
+  if (typeof window === "undefined") return;
+  try {
+    const normalized: Record<string, ToolProtocolId> = {};
+    for (const [tool, value] of Object.entries(selections)) {
+      const protocol = toolProtocolId(value);
+      if (protocol && TOOL_PROTOCOLS_BY_TOOL[tool]?.includes(protocol)) {
+        normalized[tool] = protocol;
+      }
+    }
+    window.localStorage.setItem(TOOL_PROTOCOL_SELECTIONS_STORAGE_KEY, JSON.stringify(normalized));
+  } catch {
+    // UI preferences are best-effort; tool configuration remains authoritative.
+  }
 }
 
 export function toolProtocolMenuState(
@@ -98,7 +131,12 @@ export function toolHasManagedConfig(status: ToolConfigStatusLike | null | undef
 }
 
 export function toolConfigCapabilityWarning(status: ToolConfigStatusLike | null | undefined): string | undefined {
-  if (status?.details?.image_skill === "user_managed") return tr("toolOperations.imageSkillUserManaged");
+  const skills = [
+    status?.details?.image_skill === "user_managed" && tr("toolOperations.imageSkillUserManaged"),
+    status?.details?.session_skill === "user_managed" && tr("toolOperations.sessionSkillUserManaged"),
+    status?.details?.search_skill === "user_managed" && tr("toolOperations.searchSkillUserManaged"),
+  ].filter(Boolean);
+  if (skills.length) return skills.join(" ");
   const models = status?.details?.trae_image_input_limited?.trim();
   return models ? tr("toolOperations.traeImageInputLimited", { models }) : undefined;
 }

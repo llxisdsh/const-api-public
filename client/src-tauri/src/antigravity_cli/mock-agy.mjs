@@ -79,7 +79,7 @@ if (args[0] === "--version") {
     if (method === "initialize") {
       assert.equal(params.clientInfo.name,"const-api");
       assert.equal(params.clientCapabilities.terminal,false);
-      reply({protocolVersion:1,agentInfo:{name:"agy",version:"1.5.19"},
+      reply({protocolVersion:1,agentInfo:{name:"agy",version: "1.5.19"},
         agentCapabilities:{promptCapabilities:{image:true},mcpCapabilities:{http:true},sessionCapabilities:{resume:{},
           ...(fs.existsSync(process.env.CONST_AGY_FIXTURE_TRACE + ".no-list") ? {} : {list:{}})}}});
     } else if (method === "session/list") {
@@ -116,6 +116,7 @@ if (args[0] === "--version") {
       assert(rules.includes("Only use the caller's tools from consttools."));
       const hooks = JSON.parse(fs.readFileSync(path.join(params.cwd,".agents","hooks.json")));
       assert.equal(hooks["const-api"].PreToolUse[0].matcher,"*");
+      assert.equal(hooks["const-api"].PostToolUse, undefined);
       bridge = params.mcpServers[0];
       if (bridge) {
         assert(args.includes("--process-per-session"));
@@ -246,6 +247,8 @@ if (args[0] === "--version") {
           const args = name === "Read" ? {file_path:"caller/file.txt"} : {command:"echo fixture"};
           assert.deepEqual(definition.inputSchema.required, Object.keys(args));
           clientCall = {name:advertised.name, arguments:{name, arguments_json:JSON.stringify(args)}};
+        } else if (advertised.name === "WebSearch") {
+          clientCall = {name:"WebSearch", arguments:{query:"example search"}};
         } else {
           assert.equal(advertised.name, "weather");
           clientCall = {name:"weather", arguments:{city:"York"}};

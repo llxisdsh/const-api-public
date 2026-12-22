@@ -437,11 +437,27 @@
             let address = listener.local_addr().unwrap();
             let (tx, rx) = tokio::sync::oneshot::channel();
             let upstream_task = tokio::spawn(async move {
+                if driver == crate::source_driver::SourceDriverId::OpenAiApi {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let rejected = tokio_tungstenite::accept_hdr_async(stream, |_: &tokio_tungstenite::tungstenite::handshake::server::Request, _| {
+                        Err(http::Response::builder().status(429).body(None).unwrap())
+                    }).await;
+                    assert!(rejected.is_err());
+                }
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
                 let mut frames = Vec::new();
                 for turn in 0..2 {
-                    frames.push(socket.next().await.unwrap().unwrap().into_text().unwrap().to_string());
+                    let original = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                    let rejected = if turn == 0 {
+                        r#"{"type":"error","error":{"type":"service_unavailable_error","code":"server_is_overloaded","message":"Selected model is at capacity. Please try a different model."}}"#
+                    } else {
+                        r#"{"type":"response.failed","response":{"status":"failed","output":[],"error":{"code":"rate_limit_exceeded"}}}"#
+                    };
+                    socket.send(Message::Text(rejected.into())).await.unwrap();
+                    let replay = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                    assert_eq!(original, replay);
+                    frames.push(replay.to_string());
                     socket.send(Message::Text(format!(r#"{{"type":"response.completed","response":{{"id":"resp-wire-{turn}","output":[]}}}}"#).into())).await.unwrap();
                 }
                 let _ = tx.send(frames);
@@ -461,7 +477,7 @@
             config.api_key = "mock-local-key".into();
             config.account_device_api_key.clear();
             config.prefer_local_supply = true;
-            config.allow_model_equivalence = false;
+            config.allow_model_substitution = false;
             config.channels = vec![channel];
             let shared = Arc::new(ProxyShared::from_config(normalize_config(config), Client::new()));
             let frames = [
@@ -807,6 +823,7 @@
             ("tagged", "context_length_exceeded", true),
             ("wrapped_budget", "budget_reached", true),
             ("wrapped_capacity", "policy_capacity_unavailable", true),
+            ("wrapped_overload", "server_is_overloaded", true),
             ("control", "platform_duplex_not_found", false),
             ("wrong_turn", "upstream_read_error", false),
             ("untagged_output", "upstream_read_error", false),
@@ -926,13 +943,14 @@
     async fn responses_websocket_http_bridge_requires_pre_execution_confirmation() {
         use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WsMessage};
 
-        for (safe, output_started, error_code) in [
-            (true, false, "websocket_unavailable"),
-            (true, false, "no_supplier_duplex_route"),
-            (false, false, "first_frame_timeout"),
-            (true, true, "websocket_unavailable"),
+        for (safe, output_started, error_code, codex_search) in [
+            (true, false, "websocket_unavailable", false),
+            (true, false, "no_supplier_duplex_route", true),
+            (true, false, "no_supplier_duplex_route", false),
+            (false, false, "first_frame_timeout", false),
+            (true, true, "websocket_unavailable", false),
         ] {
-            let compatible_local = error_code == "no_supplier_duplex_route" || !safe || output_started;
+            let compatible_local = !codex_search && (error_code == "no_supplier_duplex_route" || !safe || output_started);
             let requests = Arc::new(StdMutex::new(Vec::new()));
             let captured = requests.clone();
             let http = warp::path::full().and(warp::post())
@@ -978,7 +996,9 @@
                 let open: SupplierMessage = serde_json::from_str(
                     &socket.next().await.unwrap().unwrap().into_text().unwrap(),
                 ).unwrap();
-                if compatible_local {
+                // Either local compatibility or optional Codex search leaves
+                // another exact-model path to try before substitution.
+                if compatible_local || codex_search {
                     assert_eq!(open.payload["request"]["headers"][PLATFORM_MODEL_ROUTE_MODE_HEADER][0], "exact-only");
                 }
                 socket.send(WsMessage::Text(serde_json::json!({
@@ -1015,6 +1035,7 @@
             config.api_key = "sk-local-first-frame".into();
             config.account_device_api_key = "sk-device-test".into();
             config.channels.clear();
+            config.allow_model_substitution = codex_search;
             if compatible_local {
                 config.prefer_local_supply = true;
                 let mut local = verified_openai_channel("local-compatible", &["model-b"], &format!("http://{http_address}/compatible/v1"));
@@ -1035,8 +1056,12 @@
             let proxy_task = tokio::spawn(server);
             let mut request = format!("ws://{address}/v1/responses").into_client_request().unwrap();
             request.headers_mut().insert("authorization", "Bearer sk-local-first-frame".parse().unwrap());
+            if codex_search {
+                request.headers_mut().insert("originator", "Codex Desktop".parse().unwrap());
+                request.headers_mut().insert("user-agent", "Codex Desktop/0.177.1".parse().unwrap());
+            }
             let (mut client, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-            let create = serde_json::json!({
+            let mut create = serde_json::json!({
                 "type":"response.create","model":"platform-model","stream":true,"store":false,
                 "instructions":"Review the code and preserve the conversation.",
                 "reasoning":{"effort":"high"},"future":{"keep":true},
@@ -1048,6 +1073,10 @@
                     {"type":"function_call_output","call_id":"call-1","output":"source code"}
                 ]
             });
+            if codex_search {
+                create["model"] = "gpt-5.4".into();
+                create["tools"].as_array_mut().unwrap().push(serde_json::json!({"type":"web_search"}));
+            }
             client.send(WsMessage::Text(create.to_string().into())).await.unwrap();
             let event = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -3348,4 +3377,147 @@
             error.to_string(),
             "channel has no verified matching openai surface for opaque operation"
         );
+    }
+
+    #[tokio::test]
+    async fn responses_websocket_strips_codex_implicit_web_search_for_non_openai_models() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let upstream_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("upstream websocket listener");
+        let upstream_address = upstream_listener.local_addr().expect("upstream address");
+        let received_frames = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+        let received_filter = received_frames.clone();
+        let upstream_task = tokio::spawn(async move {
+            let (stream, _) = upstream_listener.accept().await.expect("upstream accept");
+            let mut websocket = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("upstream websocket handshake");
+            for turn in 1..=2 {
+                let text = websocket
+                    .next()
+                    .await
+                    .expect("upstream frame")
+                    .expect("upstream msg")
+                    .into_text()
+                    .expect("upstream text");
+                let frame: serde_json::Value = serde_json::from_str(&text).expect("frame json");
+                received_filter.lock().unwrap().push(frame);
+                let resp_id = format!("resp_ws_strip_{turn}");
+                for event_type in ["response.created", "response.completed"] {
+                    websocket
+                        .send(tokio_tungstenite::tungstenite::Message::Text(
+                            serde_json::json!({
+                                "type": event_type,
+                                "response": {
+                                    "id": resp_id,
+                                    "model": "claude-opus-5-5",
+                                    "output": []
+                                }
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .expect("send event");
+                }
+            }
+            let _ = websocket.send(tokio_tungstenite::tungstenite::Message::Close(None)).await;
+        });
+
+        let mut config = default_config();
+        config.api_key = "sk-local-ws-strip".to_string();
+        config.account_device_api_key.clear();
+        config.prefer_local_supply = true;
+        let mut channel = openai_api_channel(
+            "ws-claude-channel",
+            "claude-opus-5-5",
+            &format!("http://{upstream_address}/v1"),
+        );
+        channel.upstream_api_key = "sk-upstream".to_string();
+        channel.detection_checks.push(ChannelDetectionCheck {
+            name: "responses_operation".to_string(),
+            capability: "openai.responses_websocket".to_string(),
+            status: "verified".to_string(),
+            ..Default::default()
+        });
+        config.channels = vec![channel];
+        let shared = Arc::new(ProxyShared::from_config(
+            normalize_config(config),
+            Client::new(),
+        ));
+        let routes = crate::proxy_routes(shared);
+        let (proxy_address, proxy_server) =
+            crate::bind_ephemeral!(routes, ([127, 0, 0, 1], 0));
+        let proxy_task = tokio::spawn(proxy_server);
+
+        let mut request = format!("ws://{proxy_address}/v1/responses")
+            .into_client_request()
+            .expect("client websocket request");
+        request.headers_mut().insert(
+            "authorization",
+            "Bearer sk-local-ws-strip".parse().unwrap(),
+        );
+        request.headers_mut().insert("originator", "Codex Desktop".parse().unwrap());
+        request.headers_mut().insert(
+            "user-agent",
+            "Codex Desktop/0.177.1 (Windows 11; x86_64) unknown".parse().unwrap(),
+        );
+        let (mut client, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("connect websocket");
+
+        // Turn 1 with explicit non-OpenAI model and implicit web_search.
+        client
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "type": "response.create",
+                    "model": "claude-opus-5-5",
+                    "store": false,
+                    "input": [],
+                    "tools": [
+                        {"type": "function", "name": "shell"},
+                        {"type": "web_search", "external_web_access": true}
+                    ],
+                    "include": ["web_search_call.action.sources"]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send turn 1");
+        for _ in 0..2 {
+            client.next().await.expect("turn 1 event").expect("ws ok");
+        }
+
+        // Turn 2 inherits bound non-OpenAI model and also strips implicit web_search.
+        client
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::json!({
+                    "type": "response.create",
+                    "previous_response_id": "resp_ws_strip_1",
+                    "input": [],
+                    "tools": [
+                        {"type": "function", "name": "shell"},
+                        {"type": "web_search"}
+                    ]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .expect("send turn 2");
+        for _ in 0..2 {
+            client.next().await.expect("turn 2 event").expect("ws ok");
+        }
+
+        upstream_task.await.expect("upstream task");
+        proxy_task.abort();
+
+        let frames = received_frames.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["tools"], serde_json::json!([{"type": "function", "name": "shell"}]));
+        assert!(frames[0].get("include").is_none());
+        assert_eq!(frames[1]["tools"], serde_json::json!([{"type": "function", "name": "shell"}]));
     }

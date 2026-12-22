@@ -127,7 +127,7 @@ mod tests {
     ) {
         config.account_platform_id = "platform-1".to_string();
         config.account_user_id = "user-1".to_string();
-        config.allow_model_equivalence = true;
+        config.allow_model_substitution = true;
         config.model_compatibility_profiles.insert(
             model_compatibility_profile_key("platform-1", "user-1").expect("profile key"),
             LocalModelCompatibilityProfile {

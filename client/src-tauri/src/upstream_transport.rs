@@ -217,6 +217,7 @@ mod probe_budget_tests {
     }
 }
 
+pub(crate) mod capacity_retry;
 mod http3;
 pub(crate) use http3::send_for_channel;
 

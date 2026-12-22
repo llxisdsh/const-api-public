@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Copy, ExternalLink, LoaderCircle, RefreshCw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
@@ -7,12 +7,11 @@ import { DialogBackdrop } from "../DialogBackdrop";
 import { ModalCloseButton } from "../ModalCloseButton";
 import { publicModelId } from "../modelPresentation";
 import type { RefreshOptions } from "../refreshPolicy";
+import { GuideCopyButton, type GuideCopyProps } from "./GuideCopyButton";
 
-type GuideModelListProps = {
+type GuideModelListProps = GuideCopyProps & {
   availableModels: string[];
   modelStatus: ModelCompatibilityPolicyState["status"];
-  copiedField: CopyField | null;
-  onCopy: (field: CopyField, label: string, value: string) => void;
   onRefreshModels: (options?: RefreshOptions) => void | Promise<void>;
 };
 
@@ -65,23 +64,6 @@ export function ConnectionGuideModal({
   useEffect(() => {
     if (modelsRequested) void onRefreshModels();
   }, [modelsRequested, onRefreshModels]);
-
-  function copyIconButton(field: CopyField, label: string, value: string, actionLabel: string) {
-    const copied = copiedField === field;
-    const title = copied ? t("common.copied") : actionLabel;
-    return (
-      <button
-        type="button"
-        className={`guide-copy-button copy-feedback-button${copied ? " copied" : ""}`}
-        disabled={!value}
-        title={title}
-        aria-label={title}
-        onClick={() => onCopy(field, label, value)}
-      >
-        {copied ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
-      </button>
-    );
-  }
 
   function mediaApiCopyButton(kind: "image" | "video" | "speech") {
     const field = `guide-${kind}-usage` as const;
@@ -200,7 +182,8 @@ export function ConnectionGuideModal({
                 <small>{t("access.guide.apiKeyHint")}</small>
               </div>
               <code>{apiKey || t("access.notSet")}</code>
-              {copyIconButton("api-key", t("access.localApiKey"), apiKey, t("access.copyApiKey"))}
+              <GuideCopyButton copiedField={copiedField} onCopy={onCopy} field="api-key"
+                label={t("access.localApiKey")} value={apiKey} actionLabel={t("access.copyApiKey")} />
             </div>
           </div>
           {protocols.map((protocol) => (
@@ -220,7 +203,8 @@ export function ConnectionGuideModal({
                     <div className="guide-surface-row" key={address.field}>
                       <span>{address.label}</span>
                       <code title={address.url}>{address.url || t("access.notSet")}</code>
-                      {copyIconButton(address.field, label, address.url, t("access.copyConnectionValue", { value: label }))}
+                      <GuideCopyButton copiedField={copiedField} onCopy={onCopy} field={address.field}
+                        label={label} value={address.url} actionLabel={t("access.copyConnectionValue", { value: label })} />
                     </div>
                   );
                 })}
@@ -268,29 +252,9 @@ export function ConnectionGuideModal({
           </summary>
           <div className="guide-media-body">
             <h4>{t("access.guide.mediaChatTitle")}</h4>
-            <p>{t("access.guide.mediaHint")}</p>
-            <dl className="guide-media-prompts">
-              {(["discover", "generate", "edit", "video", "speech", "music"] as const).map((kind) => {
-                const prompt = t(`access.guide.prompts.${kind}`);
-                const label = t(`access.guide.promptLabels.${kind}`);
-                const field = `guide-prompt-${kind}` as const;
-                return (
-                  <Fragment key={kind}>
-                    <dt>{label}</dt>
-                    <dd>
-                      <span>{prompt}</span>
-                      {copyIconButton(field, label, prompt, t("access.guide.copyPrompt", { label }))}
-                    </dd>
-                  </Fragment>
-                );
-              })}
-            </dl>
-            <p className="guide-media-skill-help">
-              {t("access.guide.mediaSkillHelp")}{" "}
-              <button type="button" className="inline-text-link" aria-haspopup="dialog" onClick={onOpenMediaSkillSettings}>
-                {t("access.guide.mediaSkillSettings", { setting: t("access.toolImageSkill") })}
-              </button>
-            </p>
+            <button type="button" className="inline-text-link" aria-haspopup="dialog" onClick={onOpenMediaSkillSettings}>
+              {t("access.guide.mediaSkillSettings", { setting: t("access.toolImageSkill") })}
+            </button>
             <details className="guide-media-api">
               <summary>{t("access.guide.mediaApiTitle")}</summary>
               <p>{t("access.guide.mediaApiHint")}</p>

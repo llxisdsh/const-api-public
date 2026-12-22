@@ -264,7 +264,6 @@ mod tests {
                     scope: [0; 32],
                     history: [0; 32],
                     turns: 1,
-                    anthropic: false,
                 },
                 reply: AssistantReply::default(),
                 claim,

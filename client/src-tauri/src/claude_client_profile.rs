@@ -7,13 +7,13 @@
 //! Keep the values below together so a future compatibility update cannot
 //! accidentally mix several Claude Code releases in one request.
 
-// Version pinned by the official Claude Agent SDK 0.2.168 (_cli_version.py).
-pub(crate) const CLAUDE_CODE_VERSION: &str = "2.1.302";
-pub(crate) const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.302 (external, sdk-cli)";
-pub(crate) const CLAUDE_CODE_CONTROL_USER_AGENT: &str = "claude-code/2.1.302";
+// Version pinned by the official Claude Agent SDK 0.2.202 (_cli_version.py).
+pub(crate) const CLAUDE_CODE_VERSION: &str = "2.1.355";
+pub(crate) const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.355 (external, sdk-cli)";
+pub(crate) const CLAUDE_CODE_CONTROL_USER_AGENT: &str = "claude-code/2.1.355";
 pub(crate) const CLAUDE_CODE_ENTRYPOINT: &str = "sdk-cli";
-pub(crate) const CLAUDE_CODE_STAINLESS_PACKAGE_VERSION: &str = "0.112.1";
-pub(crate) const CLAUDE_CODE_STAINLESS_RUNTIME_VERSION: &str = "v26.3.0";
+pub(crate) const CLAUDE_CODE_STAINLESS_PACKAGE_VERSION: &str = "0.128.0";
+pub(crate) const CLAUDE_CODE_STAINLESS_RUNTIME_VERSION: &str = "v26.12.1";
 pub(crate) const CLAUDE_OAUTH_AXIOS_USER_AGENT: &str = "axios/1.15.2";
 pub(crate) const CLAUDE_DIRECT_BROWSER_ACCESS: &str = "true";
 
@@ -26,13 +26,12 @@ pub(crate) fn uses_bun_transport(url: &reqwest::Url) -> bool {
         && matches!(url.path(), "/v1/messages" | "/v1/messages/count_tokens")
 }
 
-// Captured from the official Claude Code 2.1.258 Agent SDK request. The
-// fallback-credit beta is intentionally omitted: the official client retries
-// without it when the upstream rejects that optional capability.
-pub(crate) const CLAUDE_CODE_BETA_HEADER: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24,extended-cache-ttl-2025-04-11";
+// Messages and /context use different defaults in the 2.1.355 SDK CLI.
+// Explicit caller betas are merged separately by the subscription adapter.
+pub(crate) const CLAUDE_CODE_BETA_HEADER: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,extended-cache-ttl-2025-04-11";
 pub(crate) const CLAUDE_SERVER_SIDE_COMPACTION_BETA: &str = "compact-2026-01-12";
 pub(crate) const CLAUDE_CATALOG_BETA_HEADER: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14";
-pub(crate) const CLAUDE_COUNT_TOKENS_BETA_HEADER: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-system-2026-04-07,effort-2025-11-24,extended-cache-ttl-2025-04-11,token-counting-2024-11-01";
+pub(crate) const CLAUDE_COUNT_TOKENS_BETA_HEADER: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,token-counting-2024-11-01";
 
 pub(crate) const CLAUDE_CODE_IDENTITY_PROMPT: &str =
     "You are a Claude agent, built on Anthropic's Claude Agent SDK.";

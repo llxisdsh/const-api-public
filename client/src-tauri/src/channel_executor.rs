@@ -476,7 +476,6 @@ pub(crate) async fn execute_channel_request(
             }
         }
     }
-    let body_text = std::str::from_utf8(&request.body).ok();
     if !opaque
         && channel.source_driver() == crate::source_driver::SourceDriverId::AnthropicApi
         && target.surface == crate::surface::ApiSurface::Anthropic
@@ -493,6 +492,23 @@ pub(crate) async fn execute_channel_request(
             || crate::protocol::openai_compatibility::ToolRequest::from_body(&request.body),
         )?;
     }
+    // Adapt only this candidate, after resolving its actual wire protocol.
+    // A Chat-only local channel should not lose its place to the market just
+    // because Codex advertised optional search. Forced search stays required.
+    if route.operation == ApiOperation::Responses
+        && !crate::protocol::capability::protocol_wire_supports(
+            target.protocol,
+            crate::protocol::capability::Feature::HostedWebSearch,
+        )
+        && let Some(stripped) = crate::proxy::maybe_strip_codex_implicit_web_search_body(
+            &request.headers,
+            &request.body,
+            false,
+        )
+    {
+        request.body = stripped;
+    }
+    let body_text = std::str::from_utf8(&request.body).ok();
     let inbound_stream_requested = request.stream_requested.unwrap_or_else(|| {
         (route.operation == crate::surface::ApiOperation::AudioSpeech
             && crate::supplier::top_level_json_string(&routing_body, "stream_format").as_deref()
@@ -803,16 +819,16 @@ pub(crate) async fn execute_channel_request(
     {
         upstream_path.truncate(upstream_path.len() - "?alt=sse".len());
     }
-    let opencode_free_inference = !opaque
+    let chat_inference = matches!(
+        route.operation,
+        ApiOperation::ChatCompletions
+            | ApiOperation::Responses
+            | ApiOperation::Messages
+            | ApiOperation::GenerateContent
+            | ApiOperation::StreamGenerateContent
+    );
+    let opencode_free_inference = chat_inference
         && channel.source_driver() == crate::source_driver::SourceDriverId::OpencodeConsole
-        && matches!(
-            route.operation,
-            ApiOperation::ChatCompletions
-                | ApiOperation::Responses
-                | ApiOperation::Messages
-                | ApiOperation::GenerateContent
-                | ApiOperation::StreamGenerateContent
-        )
         && crate::opencode_client::is_free_model(channel, &upstream_model);
     if opencode_free_inference {
         // Console free models require environment, streaming and bash/read declarations.
@@ -1005,15 +1021,19 @@ pub(crate) async fn execute_channel_request(
         };
         execution_error_with_source(code, error)
     };
+    let mut capacity =
+        crate::upstream_transport::capacity_retry::CapacityRetry::for_inference(chat_inference);
     let (response, copilot_generation) = if use_opencode_free_transport {
         (
-            Box::pin(crate::opencode_client::transport::send(
-                request.method,
-                Url::parse(&url).expect("target URL was validated"),
-                headers,
-                upstream_body.clone(),
-                channel.v2.use_system_proxy,
-            ))
+            Box::pin(capacity.run(|| {
+                crate::opencode_client::transport::send(
+                    request.method.clone(),
+                    Url::parse(&url).expect("target URL was validated"),
+                    headers.clone(),
+                    upstream_body.clone(),
+                    channel.v2.use_system_proxy,
+                )
+            }))
             .await
             .map_err(map_transport_error),
             None,
@@ -1026,7 +1046,7 @@ pub(crate) async fn execute_channel_request(
         // Token-endpoint network/5xx failures are not invalid credentials.
         match crate::copilot::prepare_request_with_generation(channel, request).await {
             Ok((request, generation)) => {
-                let response = crate::upstream_transport::send_for_channel(request, channel)
+                let response = Box::pin(capacity.send(request, Some(channel)))
                     .await
                     .map_err(map_transport_error);
                 (response, generation)
@@ -1653,6 +1673,15 @@ pub(crate) fn strip_http_request_headers(headers: &mut HeaderMap) {
         USE_LOCAL_SHORT_CIRCUIT_HEADER,
         crate::lan_share::LAN_SHARE_PATH_HEADER,
         crate::lan_share::LAN_SHARE_INTERNAL_PATH_HEADER,
+        crate::local_pricing::MAX_INPUT_PRICE_USD_HEADER,
+        crate::proxy::MARKET_OWN_UNITS_HEADER,
+        crate::proxy::MARKET_TRIED_UNITS_HEADER,
+        "x-const-search",
+        crate::proxy::agent_search::PUBLIC_SEARCH_MISS,
+        "x-const-api-allow-model-substitution",
+        "x-const-api-allow-model-equivalence",
+        "x-const-api-model-route-mode",
+        "x-const-api-upstream-attempt-budget",
     ] {
         headers.remove(name);
     }
@@ -1674,6 +1703,10 @@ fn strip_http_request_headers_for_channel(headers: &mut HeaderMap, channel: &Cha
 }
 
 pub(crate) fn strip_http_response_headers(headers: &mut HeaderMap) {
+    headers.remove("x-const-search");
+    headers.remove(crate::proxy::agent_search::PUBLIC_SEARCH_MISS);
+    headers.remove(crate::proxy::MARKET_OWN_UNITS_HEADER);
+    headers.remove(crate::proxy::MARKET_TRIED_UNITS_HEADER);
     strip_http_hop_by_hop_headers(headers);
     for name in [
         "authorization",
@@ -5478,13 +5511,28 @@ mod tests {
 
     #[tokio::test]
     async fn stable_execution_error_codes_classify_upstream_http_rejections() {
-        for (status, expected) in [(401, "authentication_failed"), (429, "upstream_rejected")] {
-            let response = format!(
-                "HTTP/1.1 {status} Rejected\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
-            )
-            .into_bytes();
-            let (base_url, receiver, server) = capture_server_with_response(response).await;
-            let channel = channel_for_surface(&base_url, ApiSurface::OpenAi, "verified");
+        use warp::Filter;
+
+        for (status, expected, attempts) in [
+            (401, "authentication_failed", 1),
+            (429, "upstream_rejected", 2),
+        ] {
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = calls.clone();
+            let route = warp::post()
+                .and(warp::body::bytes())
+                .map(move |body: Bytes| {
+                    let mut requests = seen.lock().unwrap();
+                    requests.push(body);
+                    warp::reply::with_status(
+                        warp::reply::json(&serde_json::json!({"attempt": requests.len()})),
+                        http::StatusCode::from_u16(status).unwrap(),
+                    )
+                });
+            let (address, server) = crate::bind_ephemeral!(route, ([127, 0, 0, 1], 0));
+            let task = tokio::spawn(server);
+            let channel =
+                channel_for_surface(&format!("http://{address}"), ApiSurface::OpenAi, "verified");
             let execution = execute_channel_request(
                 &Client::new(),
                 &channel,
@@ -5497,13 +5545,23 @@ mod tests {
             )
             .await
             .expect("HTTP rejection remains a relayable response");
-            receiver.await.expect("captured rejection request");
-            server.await.expect("rejection server");
-
             assert_eq!(
                 execution.error_code().map(|code| code.as_str()),
                 Some(expected)
             );
+            assert_eq!(execution.response.status().as_u16(), status);
+            assert_eq!(
+                execution
+                    .response
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap()["attempt"],
+                attempts
+            );
+            let requests = calls.lock().unwrap();
+            assert_eq!(requests.len(), attempts);
+            assert!(requests.iter().all(|request| request == &requests[0]));
+            task.abort();
         }
     }
 

@@ -85,19 +85,18 @@ fn disabled_thought_choice(info: &Value) -> Option<(String, bool)> {
 impl Session {
     pub(crate) async fn choose_model(
         &mut self,
-        requested: &str,
-        body: &str,
+        request: &crate::antigravity_models::AcpModelRequest<'_>,
     ) -> Result<SelectedModel> {
-        let (model, effort, hide_thoughts) =
-            crate::antigravity_models::requested_acp_model(requested, body);
+        let model = request.id;
+        let effort = request.effort.as_deref();
         let ids = offered(&self.info)?;
         let mut target = model.to_owned();
-        let mut level = effort.as_deref().filter(|level| *level != "auto");
+        let mut level = effort.filter(|level| *level != "auto");
         let mut disable_adjustment = None;
         // If the CLI exposes a specific depth as a model ID prefer that exact
         // route. Otherwise select the family and consult its refreshed effort menu.
-        if requested.trim() != model && ids.contains_key(requested.trim()) {
-            target = requested.trim().to_owned();
+        if request.selector != model && ids.contains_key(request.selector) {
+            target = request.selector.to_owned();
             level = None;
         } else if let Some(effort) = level
             && ids.contains_key(&format!("{model}-{effort}"))
@@ -175,14 +174,16 @@ impl Session {
         } else if let Some(level) = level {
             self.set_option("thought_level", level).await?;
         }
-        if hide_thoughts && let Some(pinned) = effort.as_deref().filter(|e| *e != "disabled") {
+        if request.disabled
+            && let Some(pinned) = effort.filter(|e| *e != "disabled")
+        {
             disable_adjustment = Some(format!(
                 "the explicit model selector keeps {pinned} reasoning; thought summaries are omitted"
             ));
         }
         Ok(SelectedModel {
             id: target,
-            hide_thoughts,
+            hide_thoughts: request.disabled || request.omit_thoughts,
             disable_adjustment,
         })
     }

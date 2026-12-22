@@ -68,8 +68,12 @@ include!("proxy/supplier_voice_call.rs");
 include!("proxy/responses_ws_pool.rs");
 include!("proxy/streaming_upload.rs");
 include!("proxy/request_conversion.rs");
+#[path = "proxy/agent_search.rs"]
+pub(crate) mod agent_search;
 #[path = "proxy/grok_responses.rs"]
 mod grok_responses;
+#[path = "proxy/search_route.rs"]
+mod search_route;
 include!("proxy/sse.rs");
 include!("proxy/response_conversion.rs");
 include!("proxy/http.rs");

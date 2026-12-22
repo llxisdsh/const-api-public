@@ -401,7 +401,7 @@ mod tests {
     fn desktop_mapping_directory_and_profile_use_visible_routable_targets() {
         use serde_json::{Value, json};
         let mut config = crate::default_config();
-        config.allow_model_equivalence = false;
+        config.allow_model_substitution = false;
         let inventory = json!({
             "data":[{"id":"gemini-4-neon","const_api":{"max_context_tokens":1048576,"supports_1m":true}},
                 {"id":"claude-sonnet-5-5"},{"id":"gpt-5.6-sol"},{"id":"gpt-6.2-astra"}],
@@ -453,7 +453,7 @@ mod tests {
         let inventory = json!({"data":[{"id":"fixture-supply"}]});
         let target = ModelMap::from([("opus".into(), "fixture-target".into())]);
         assert!(directory_rows(&config, &inventory, &target).is_empty());
-        config.allow_model_equivalence = true;
+        config.allow_model_substitution = true;
         assert!(
             directory_rows(&config, &inventory, &target)
                 .iter()

@@ -329,7 +329,7 @@ pub(crate) fn prepare_with_models(
                             json!({"type":"tool-call", "toolCallId":call.id, "toolName":call.name, "args":arguments})
                         }
                         ContentBlock::Reasoning(r) if !r.encrypted => {
-                            json!({"type":"reasoning", "text":r.text.as_deref().unwrap_or("")})
+                            json!({"type":"reasoning", "text":r.display_text().unwrap_or_default()})
                         }
                         _ => anyhow::bail!(
                             "capability_mismatch: Cursor cannot preserve this assistant artifact"

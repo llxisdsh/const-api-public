@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "source_revision": "b126e5fb2aeeecefa11aeaf90cbac4831ff711c7",
-  "compatibility_version_id": "compat-v36-2026-12-12",
+  "source_revision": "78d274dd5034f81d175c7e98adf9bec086c86f74",
+  "compatibility_version_id": "compat-v37-2026-12-22",
   "compatibility_groups": [
     {
       "id": "apex",
@@ -13,19 +13,22 @@
         "t0"
       ],
       "models": [
-        "claude-opus-5-5",
-        "claude-fable-5-2",
+        "claude-opus-5-6",
         "gpt-6.3-astra",
+        "claude-fable-5-2",
+        "gemini-4-neon",
+        "claude-opus-5-5",
         "gpt-6.2-astra",
-        "gpt-6-astra",
-        "gemini-4-carbon"
+        "gpt-6-astra"
       ],
       "match_models": [
+        "claude-opus-5.6",
+        "anthropic/claude-opus-5.6",
+        "claude-fable-5.2",
+        "gemini/gemini-4-neon",
         "anthropic/claude-opus-5.5",
         "claude-opus-5.5",
-        "claude-fable-5.2",
         "openai/gpt-6-astra",
-        "gemini/gemini-4-carbon",
         "claude-fable-5-1",
         "anthropic/claude-fable-5.1",
         "claude-fable-5.1"
@@ -40,21 +43,29 @@
         "t1"
       ],
       "models": [
+        "claude-sonnet-5-6",
+        "gemini-4-carbon",
         "gpt-6.2-sol",
+        "gemini-helium",
         "gpt-6.1-sol",
         "claude-sonnet-5-5",
         "muse-wonder-full-1.0",
-        "gemini-4-neon",
         "gpt-6-sol",
         "gpt-5.6-sol",
         "grok-4.7",
         "muse-wonder-1.0"
       ],
       "match_models": [
+        "claude-sonnet-5.6",
+        "anthropic/claude-sonnet-5.6",
+        "gemini/gemini-4-carbon",
+        "gemini/gemini-helium",
+        "gemini-4-helium",
+        "gemini/gemini-4-helium",
+        "google/gemini-helium",
         "claude-sonnet-5.5",
         "anthropic/claude-sonnet-5.5",
         "muse-wonder-full",
-        "gemini/gemini-4-neon",
         "openai/gpt-6-sol",
         "openai/gpt-5.6-sol",
         "xai/grok-4.7",
@@ -83,8 +94,7 @@
         "kimi-k3",
         "gpt-5.6-terra",
         "muse-spark-1.3",
-        "gpt-5.5",
-        "gemini-4-hydrogen"
+        "gpt-5.5"
       ],
       "match_models": [
         "moonshot/kimi-k3.1-pro",
@@ -95,8 +105,7 @@
         "k3",
         "openai/gpt-5.6-terra",
         "meta/muse-spark-1.3",
-        "openai/gpt-5.5",
-        "gemini/gemini-4-hydrogen"
+        "openai/gpt-5.5"
       ]
     },
     {
@@ -108,6 +117,7 @@
         "t3"
       ],
       "models": [
+        "gemini-4-hydrogen",
         "deepseek-v4.1-flash",
         "claude-haiku-5-5",
         "gpt-6-luna",
@@ -116,6 +126,7 @@
         "minimax-m3.1-flash"
       ],
       "match_models": [
+        "gemini/gemini-4-hydrogen",
         "deepseek/deepseek-v4.1-flash",
         "deepseek-flash",
         "deepseek/deepseek-flash",
@@ -123,6 +134,8 @@
         "deepseek/deepseek-v4.1-flash-1017",
         "deepseek-ai/DeepSeek-V4.1-Flash-1017",
         "accounts/fireworks/models/deepseek-v4p1-flash-1017",
+        "deepseek-v4.1-flash-1214",
+        "deepseek/deepseek-v4.1-flash-1214",
         "claude-haiku-5.5",
         "openai/gpt-6-luna",
         "openai/gpt-5.6-luna",
@@ -445,6 +458,11 @@
       "vendor": "anthropic"
     },
     {
+      "id": "claude-opus-5-6",
+      "display_name": "claude-opus-5-6",
+      "vendor": "anthropic"
+    },
+    {
       "id": "claude-sonnet-4",
       "display_name": "claude-sonnet-4",
       "vendor": "anthropic"
@@ -467,6 +485,11 @@
     {
       "id": "claude-sonnet-5-5",
       "display_name": "claude-sonnet-5-5",
+      "vendor": "anthropic"
+    },
+    {
+      "id": "claude-sonnet-5-6",
+      "display_name": "claude-sonnet-5-6",
       "vendor": "anthropic"
     },
     {
@@ -1195,6 +1218,16 @@
       "vendor": "google"
     },
     {
+      "id": "gemini-helium",
+      "display_name": "gemini-helium",
+      "vendor": "google"
+    },
+    {
+      "id": "gemini-live-1",
+      "display_name": "gemini-live-1",
+      "vendor": "google"
+    },
+    {
       "id": "gemini-live-2.5-flash-preview-native-audio-09-2025",
       "display_name": "gemini-live-2.5-flash-preview-native-audio-09-2025",
       "vendor": "google"
@@ -1825,6 +1858,11 @@
       "vendor": "openai"
     },
     {
+      "id": "gpt-6-luna-healthcare",
+      "display_name": "gpt-6-luna-healthcare",
+      "vendor": "openai"
+    },
+    {
       "id": "gpt-6-luna-pro",
       "display_name": "gpt-6-luna-pro",
       "vendor": "openai"
@@ -1865,6 +1903,11 @@
       "vendor": "openai"
     },
     {
+      "id": "gpt-6.1-terra-healthcare",
+      "display_name": "gpt-6.1-terra-healthcare",
+      "vendor": "openai"
+    },
+    {
       "id": "gpt-6.2-astra",
       "display_name": "gpt-6.2-astra",
       "vendor": "openai"
@@ -1880,6 +1923,11 @@
       "vendor": "openai"
     },
     {
+      "id": "gpt-6.2-cyber",
+      "display_name": "gpt-6.2-cyber",
+      "vendor": "openai"
+    },
+    {
       "id": "gpt-6.2-sol",
       "display_name": "gpt-6.2-sol",
       "vendor": "openai"
@@ -1892,6 +1940,16 @@
     {
       "id": "gpt-6.3-astra",
       "display_name": "gpt-6.3-astra",
+      "vendor": "openai"
+    },
+    {
+      "id": "gpt-6.3-astra-healthcare",
+      "display_name": "gpt-6.3-astra-healthcare",
+      "vendor": "openai"
+    },
+    {
+      "id": "gpt-6.3-astra-law",
+      "display_name": "gpt-6.3-astra-law",
       "vendor": "openai"
     },
     {
@@ -2735,6 +2793,11 @@
       "vendor": "google"
     },
     {
+      "id": "lyria-4",
+      "display_name": "lyria-4",
+      "vendor": "google"
+    },
+    {
       "id": "magistral-medium-latest",
       "display_name": "magistral-medium-latest",
       "vendor": "mistral"
@@ -2932,6 +2995,16 @@
     {
       "id": "ministral-8b-latest",
       "display_name": "ministral-8b-latest",
+      "vendor": "mistral"
+    },
+    {
+      "id": "mistral-5-flash",
+      "display_name": "mistral-5-flash",
+      "vendor": "mistral"
+    },
+    {
+      "id": "mistral-5-nano",
+      "display_name": "mistral-5-nano",
       "vendor": "mistral"
     },
     {
@@ -3140,6 +3213,11 @@
       "vendor": "meta"
     },
     {
+      "id": "muse-ember-1.1",
+      "display_name": "muse-ember-1.1",
+      "vendor": "meta"
+    },
+    {
       "id": "muse-glimmer-30b",
       "display_name": "muse-glimmer-30b",
       "vendor": "meta"
@@ -3147,6 +3225,11 @@
     {
       "id": "muse-image-1.0",
       "display_name": "muse-image-1.0",
+      "vendor": "meta"
+    },
+    {
+      "id": "muse-image-2.0",
+      "display_name": "muse-image-2.0",
       "vendor": "meta"
     },
     {
@@ -3172,6 +3255,11 @@
     {
       "id": "muse-spark-1.3-contributor",
       "display_name": "muse-spark-1.3-contributor",
+      "vendor": "meta"
+    },
+    {
+      "id": "muse-video-2",
+      "display_name": "muse-video-2",
       "vendor": "meta"
     },
     {
@@ -4365,6 +4453,11 @@
       "vendor": "mistral"
     },
     {
+      "id": "voxtral-mini-transcribe-3-1",
+      "display_name": "voxtral-mini-transcribe-3-1",
+      "vendor": "mistral"
+    },
+    {
       "id": "voxtral-mini-transcribe-latest",
       "display_name": "voxtral-mini-transcribe-latest",
       "vendor": "mistral"
@@ -4385,6 +4478,11 @@
       "vendor": "mistral"
     },
     {
+      "id": "voxtral-mini-transcribe-realtime-3-1",
+      "display_name": "voxtral-mini-transcribe-realtime-3-1",
+      "vendor": "mistral"
+    },
+    {
       "id": "voxtral-mini-transcribe-realtime-latest",
       "display_name": "voxtral-mini-transcribe-realtime-latest",
       "vendor": "mistral"
@@ -4402,6 +4500,11 @@
     {
       "id": "voxtral-mini-tts-3-0",
       "display_name": "voxtral-mini-tts-3-0",
+      "vendor": "mistral"
+    },
+    {
+      "id": "voxtral-mini-tts-3-1",
+      "display_name": "voxtral-mini-tts-3-1",
       "vendor": "mistral"
     },
     {
@@ -4427,6 +4530,11 @@
     {
       "id": "voxtral-small-transcribe-3-0",
       "display_name": "voxtral-small-transcribe-3-0",
+      "vendor": "mistral"
+    },
+    {
+      "id": "voxtral-small-transcribe-3-1",
+      "display_name": "voxtral-small-transcribe-3-1",
       "vendor": "mistral"
     },
     {
@@ -5217,6 +5325,31 @@
       "tool_call": true,
       "source_key": "provider-registry/claude/claude-opus-5-5"
     },
+    "claude-opus-5-6": {
+      "display_name": "claude-opus-5-6",
+      "context_tokens": 1000000,
+      "max_context_tokens": 1000000,
+      "input_tokens": 1000000,
+      "output_tokens": 128000,
+      "input_modalities": [
+        "image",
+        "pdf",
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tool_call": true,
+      "source_key": "claude-opus-5-6"
+    },
     "claude-sonnet-4": {
       "display_name": "claude-sonnet-4",
       "context_tokens": 200000,
@@ -5326,6 +5459,31 @@
       ],
       "tool_call": true,
       "source_key": "provider-registry/claude/claude-sonnet-5-5"
+    },
+    "claude-sonnet-5-6": {
+      "display_name": "claude-sonnet-5-6",
+      "context_tokens": 1000000,
+      "max_context_tokens": 1000000,
+      "input_tokens": 1000000,
+      "output_tokens": 128000,
+      "input_modalities": [
+        "image",
+        "pdf",
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tool_call": true,
+      "source_key": "claude-sonnet-5-6"
     },
     "codestral-2508": {
       "display_name": "codestral-2508",
@@ -7470,6 +7628,58 @@
       ],
       "tool_call": true,
       "source_key": "gemini/gemini-gemma-2-9b-it"
+    },
+    "gemini-helium": {
+      "display_name": "gemini-helium",
+      "context_tokens": 1048576,
+      "max_context_tokens": 1048576,
+      "input_tokens": 1048576,
+      "output_tokens": 65536,
+      "input_modalities": [
+        "audio",
+        "image",
+        "pdf",
+        "text",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "tool_call": true,
+      "source_key": "gemini/gemini-helium"
+    },
+    "gemini-live-1": {
+      "display_name": "gemini-live-1",
+      "context_tokens": 131072,
+      "input_tokens": 131072,
+      "output_tokens": 65536,
+      "input_modalities": [
+        "audio",
+        "image",
+        "text",
+        "video"
+      ],
+      "output_modalities": [
+        "audio",
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high"
+      ],
+      "tool_call": true,
+      "source_key": "gemini/gemini-live-1"
     },
     "gemini-live-2.5-flash-preview-native-audio-09-2025": {
       "display_name": "gemini-live-2.5-flash-preview-native-audio-09-2025",
@@ -9763,6 +9973,32 @@
       "tool_call": true,
       "source_key": "codex-client/gpt-6-luna"
     },
+    "gpt-6-luna-healthcare": {
+      "display_name": "gpt-6-luna-healthcare",
+      "context_tokens": 922000,
+      "max_context_tokens": 1050000,
+      "input_tokens": 922000,
+      "output_tokens": 128000,
+      "input_modalities": [
+        "image",
+        "pdf",
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tool_call": true,
+      "source_key": "gpt-6-luna-healthcare"
+    },
     "gpt-6-luna-pro": {
       "display_name": "gpt-6-luna-pro",
       "context_tokens": 1050000,
@@ -9937,6 +10173,32 @@
       "tool_call": true,
       "source_key": "codex-client/gpt-6.1-terra"
     },
+    "gpt-6.1-terra-healthcare": {
+      "display_name": "gpt-6.1-terra-healthcare",
+      "context_tokens": 922000,
+      "max_context_tokens": 1050000,
+      "input_tokens": 922000,
+      "output_tokens": 128000,
+      "input_modalities": [
+        "image",
+        "pdf",
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tool_call": true,
+      "source_key": "gpt-6.1-terra-healthcare"
+    },
     "gpt-6.2-astra": {
       "display_name": "GPT-6.2-Astra",
       "context_tokens": 272000,
@@ -10011,6 +10273,21 @@
       "tool_call": true,
       "source_key": "gpt-6.2-astra-law"
     },
+    "gpt-6.2-cyber": {
+      "display_name": "gpt-6.2-cyber",
+      "context_tokens": 922000,
+      "max_context_tokens": 1050000,
+      "input_tokens": 922000,
+      "output_tokens": 128000,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "source_key": "gpt-6.2-cyber"
+    },
     "gpt-6.2-sol": {
       "display_name": "GPT-6.2-Sol",
       "context_tokens": 500000,
@@ -10072,7 +10349,8 @@
         "audio",
         "image",
         "pdf",
-        "text"
+        "text",
+        "video"
       ],
       "output_modalities": [
         "text"
@@ -10087,6 +10365,59 @@
       ],
       "tool_call": true,
       "source_key": "gpt-6.3-astra"
+    },
+    "gpt-6.3-astra-healthcare": {
+      "display_name": "gpt-6.3-astra-healthcare",
+      "context_tokens": 922000,
+      "max_context_tokens": 1050000,
+      "input_tokens": 922000,
+      "output_tokens": 128000,
+      "input_modalities": [
+        "audio",
+        "image",
+        "pdf",
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tool_call": true,
+      "source_key": "gpt-6.3-astra-healthcare"
+    },
+    "gpt-6.3-astra-law": {
+      "display_name": "gpt-6.3-astra-law",
+      "context_tokens": 922000,
+      "max_context_tokens": 1050000,
+      "input_tokens": 922000,
+      "output_tokens": 128000,
+      "input_modalities": [
+        "audio",
+        "image",
+        "pdf",
+        "text",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tool_call": true,
+      "source_key": "gpt-6.3-astra-law"
     },
     "gpt-audio": {
       "display_name": "gpt-audio",
@@ -12513,6 +12844,21 @@
       ],
       "source_key": "gemini/lyria-3.5"
     },
+    "lyria-4": {
+      "display_name": "lyria-4",
+      "context_tokens": 1048576,
+      "input_tokens": 1048576,
+      "output_tokens": 65536,
+      "input_modalities": [
+        "audio",
+        "text"
+      ],
+      "output_modalities": [
+        "audio",
+        "text"
+      ],
+      "source_key": "gemini/lyria-4"
+    },
     "magistral-medium-latest": {
       "display_name": "magistral-medium-latest",
       "context_tokens": 262144,
@@ -13083,6 +13429,48 @@
       ],
       "tool_call": true,
       "source_key": "mistral/ministral-8b-latest"
+    },
+    "mistral-5-flash": {
+      "display_name": "mistral-5-flash",
+      "context_tokens": 1048576,
+      "input_tokens": 1048576,
+      "output_tokens": 256000,
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "tool_call": true,
+      "source_key": "mistral/mistral-5-flash"
+    },
+    "mistral-5-nano": {
+      "display_name": "mistral-5-nano",
+      "context_tokens": 1048576,
+      "input_tokens": 1048576,
+      "output_tokens": 256000,
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "tool_call": true,
+      "source_key": "mistral/mistral-5-nano"
     },
     "mistral-code-agent-latest": {
       "display_name": "mistral-code-agent-latest",
@@ -13765,6 +14153,33 @@
       "tool_call": true,
       "source_key": "provider-registry/meta/muse-ember-1.0"
     },
+    "muse-ember-1.1": {
+      "display_name": "muse-ember-1.1",
+      "context_tokens": 1048576,
+      "input_tokens": 1048576,
+      "output_tokens": 524288,
+      "input_modalities": [
+        "audio",
+        "image",
+        "pdf",
+        "text",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "reasoning": true,
+      "reasoning_efforts": [
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "tool_call": true,
+      "source_key": "meta/muse-ember-1.1"
+    },
     "muse-glimmer-30b": {
       "display_name": "muse-glimmer-30b",
       "context_tokens": 131072,
@@ -13790,6 +14205,17 @@
         "image"
       ],
       "source_key": "meta/muse-image-1.0"
+    },
+    "muse-image-2.0": {
+      "display_name": "muse-image-2.0",
+      "input_modalities": [
+        "image",
+        "text"
+      ],
+      "output_modalities": [
+        "image"
+      ],
+      "source_key": "meta/muse-image-2.0"
     },
     "muse-spark-1.1": {
       "display_name": "Muse Spark 1.1",
@@ -13925,6 +14351,18 @@
       ],
       "tool_call": true,
       "source_key": "provider-registry/meta/muse-spark-1.3-contributor"
+    },
+    "muse-video-2": {
+      "display_name": "muse-video-2",
+      "input_modalities": [
+        "audio",
+        "image",
+        "text",
+        "video"
+      ],
+      "output_modalities": [
+        "video"
+      ]
     },
     "muse-voice-transcribe-1.0": {
       "display_name": "muse-voice-transcribe-1.0",
@@ -16756,6 +17194,18 @@
       ],
       "source_key": "mistral/voxtral-mini-transcribe-3-0"
     },
+    "voxtral-mini-transcribe-3-1": {
+      "display_name": "voxtral-mini-transcribe-3-1",
+      "context_tokens": 65536,
+      "input_tokens": 65536,
+      "input_modalities": [
+        "audio"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "source_key": "mistral/voxtral-mini-transcribe-3-1"
+    },
     "voxtral-mini-transcribe-latest": {
       "display_name": "voxtral-mini-transcribe-latest",
       "input_modalities": [
@@ -16797,6 +17247,18 @@
       ],
       "source_key": "mistral/voxtral-mini-transcribe-realtime-3-0"
     },
+    "voxtral-mini-transcribe-realtime-3-1": {
+      "display_name": "voxtral-mini-transcribe-realtime-3-1",
+      "context_tokens": 65536,
+      "input_tokens": 65536,
+      "input_modalities": [
+        "audio"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "source_key": "mistral/voxtral-mini-transcribe-realtime-3-1"
+    },
     "voxtral-mini-transcribe-realtime-latest": {
       "display_name": "voxtral-mini-transcribe-realtime-latest",
       "input_modalities": [
@@ -16837,6 +17299,18 @@
         "audio"
       ],
       "source_key": "mistral/voxtral-mini-tts-3-0"
+    },
+    "voxtral-mini-tts-3-1": {
+      "display_name": "voxtral-mini-tts-3-1",
+      "context_tokens": 4096,
+      "input_tokens": 4096,
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "audio"
+      ],
+      "source_key": "mistral/voxtral-mini-tts-3-1"
     },
     "voxtral-mini-tts-latest": {
       "display_name": "voxtral-mini-tts-latest",
@@ -16897,6 +17371,18 @@
         "text"
       ],
       "source_key": "mistral/voxtral-small-transcribe-3-0"
+    },
+    "voxtral-small-transcribe-3-1": {
+      "display_name": "voxtral-small-transcribe-3-1",
+      "context_tokens": 65536,
+      "input_tokens": 65536,
+      "input_modalities": [
+        "audio"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "source_key": "mistral/voxtral-small-transcribe-3-1"
     },
     "voxtral-small-transcribe-latest": {
       "display_name": "voxtral-small-transcribe-latest",
@@ -17297,11 +17783,13 @@
     "anthropic/claude-opus-4.8": "claude-opus-4-8",
     "anthropic/claude-opus-5": "claude-opus-5",
     "anthropic/claude-opus-5.5": "claude-opus-5-5",
+    "anthropic/claude-opus-5.6": "claude-opus-5-6",
     "anthropic/claude-sonnet-4": "claude-sonnet-4",
     "anthropic/claude-sonnet-4.5": "claude-sonnet-4-5",
     "anthropic/claude-sonnet-4.6": "claude-sonnet-4-6",
     "anthropic/claude-sonnet-5": "claude-sonnet-5",
     "anthropic/claude-sonnet-5.5": "claude-sonnet-5-5",
+    "anthropic/claude-sonnet-5.6": "claude-sonnet-5-6",
     "arcee-ai/trinity-large-thinking": "trinity-large-thinking",
     "assemblyai/assemblyai-stt-3-7": "assemblyai-stt-3-7",
     "assemblyai/assemblyai-stt-3-7-realtime": "assemblyai-stt-3-7-realtime",
@@ -17340,10 +17828,12 @@
     "claude-opus-4.7": "claude-opus-4-7",
     "claude-opus-4.8": "claude-opus-4-8",
     "claude-opus-5.5": "claude-opus-5-5",
+    "claude-opus-5.6": "claude-opus-5-6",
     "claude-sonnet-4-5-20250929": "claude-sonnet-4-5",
     "claude-sonnet-4.5": "claude-sonnet-4-5",
     "claude-sonnet-4.6": "claude-sonnet-4-6",
     "claude-sonnet-5.5": "claude-sonnet-5-5",
+    "claude-sonnet-5.6": "claude-sonnet-5-6",
     "cognitivecomputations/dolphin-mistral-24b-venice-edition": "dolphin-mistral-24b-venice-edition",
     "cohere/command-a": "command-a",
     "cohere/command-r-08-2024": "command-r-08-2024",
@@ -17419,6 +17909,7 @@
     "deepseek-v4-flash-0731": "deepseek-v4-flash",
     "deepseek-v4-pro:0813": "deepseek-v4-pro-0813",
     "deepseek-v4.1-flash-1017": "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1214": "deepseek-v4.1-flash",
     "deepseek/deepseek-chat-v3-0324": "deepseek-chat-v3-0324",
     "deepseek/deepseek-chat-v3.1": "deepseek-chat-v3.1",
     "deepseek/deepseek-coder": "deepseek-coder",
@@ -17437,6 +17928,7 @@
     "deepseek/deepseek-v4-pro-0813": "deepseek-v4-pro-0813",
     "deepseek/deepseek-v4.1-flash": "deepseek-v4.1-flash",
     "deepseek/deepseek-v4.1-flash-1017": "deepseek-v4.1-flash",
+    "deepseek/deepseek-v4.1-flash-1214": "deepseek-v4.1-flash",
     "elevenlabs/eleven_flash_v2": "eleven_flash_v2",
     "elevenlabs/eleven_flash_v2_5": "eleven_flash_v2_5",
     "elevenlabs/eleven_multilingual_v2": "eleven_multilingual_v2",
@@ -17454,6 +17946,7 @@
     "gemini-3-flash": "gemini-3-flash-preview",
     "gemini-3.1-pro": "gemini-3.1-pro-preview",
     "gemini-3.1-pro-preview-customtools": "gemini-3.1-pro-preview",
+    "gemini-4-helium": "gemini-helium",
     "gemini/deep-research-max-preview-04-2026": "deep-research-max-preview-04-2026",
     "gemini/deep-research-preview-04-2026": "deep-research-preview-04-2026",
     "gemini/deep-research-pro-preview-12-2025": "deep-research-pro-preview-12-2025",
@@ -17474,6 +17967,7 @@
     "gemini/gemini-3.8-live-extended-thinking": "gemini-3.8-live-extended-thinking",
     "gemini/gemini-4-argon": "gemini-4-argon",
     "gemini/gemini-4-carbon": "gemini-4-carbon",
+    "gemini/gemini-4-helium": "gemini-helium",
     "gemini/gemini-4-hydrogen": "gemini-4-hydrogen",
     "gemini/gemini-4-live": "gemini-4-live",
     "gemini/gemini-4-live-translate": "gemini-4-live-translate",
@@ -17482,6 +17976,8 @@
     "gemini/gemini-embedding-2": "gemini-embedding-2",
     "gemini/gemini-gemma-2-27b-it": "gemini-gemma-2-27b-it",
     "gemini/gemini-gemma-2-9b-it": "gemini-gemma-2-9b-it",
+    "gemini/gemini-helium": "gemini-helium",
+    "gemini/gemini-live-1": "gemini-live-1",
     "gemini/gemini-live-2.5-flash-preview-native-audio-09-2025": "gemini-live-2.5-flash-preview-native-audio-09-2025",
     "gemini/gemini-nano-banana-2.1": "gemini-nano-banana-2.1",
     "gemini/gemini-nano-banana-3": "gemini-nano-banana-3",
@@ -17493,6 +17989,7 @@
     "gemini/imagen-3.0-fast-generate-001": "imagen-3.0-fast-generate-001",
     "gemini/imagen-3.0-generate-001": "imagen-3.0-generate-001",
     "gemini/lyria-3.5": "lyria-3.5",
+    "gemini/lyria-4": "lyria-4",
     "gemini/nano-banana-pro-preview": "nano-banana-pro-preview",
     "gemini/veo-3.1-fast-generate-001": "veo-3.1-fast-generate-001",
     "gemini/veo-3.1-generate-001": "veo-3.1-generate-001",
@@ -17515,12 +18012,14 @@
     "google/gemini-3.6-flash": "gemini-3.6-flash",
     "google/gemini-3.7-flash": "gemini-3.7-flash",
     "google/gemini-3.8-flash": "gemini-3.8-flash",
+    "google/gemini-helium": "gemini-helium",
     "google/gemma-2-27b-it": "gemma-2-27b-it",
     "google/gemma-3-12b-it": "gemma-3-12b-it",
     "google/gemma-3-27b-it": "gemma-3-27b-it",
     "google/gemma-3-4b-it": "gemma-3-4b-it",
     "google/gemma-4-26b-a4b-it": "gemma-4-26b-a4b-it",
     "google/gemma-4-31b-it": "gemma-4-31b-it",
+    "google/lyria-4": "lyria-4",
     "gpt-5.2-2025-12-11": "gpt-5.2",
     "gpt-oss:120b": "gpt-oss-120b",
     "gpt-oss:20b": "gpt-oss-20b",
@@ -17549,13 +18048,16 @@
     "meta-llama/llama-4-scout": "llama-4-scout",
     "meta-llama/llama-guard-4-12b": "llama-guard-4-12b",
     "meta/muse-ember-1.0": "muse-ember-1.0",
+    "meta/muse-ember-1.1": "muse-ember-1.1",
     "meta/muse-glimmer-30b": "muse-glimmer-30b",
     "meta/muse-image-1.0": "muse-image-1.0",
+    "meta/muse-image-2.0": "muse-image-2.0",
     "meta/muse-spark-1.1": "muse-spark-1.1",
     "meta/muse-spark-1.2": "muse-spark-1.2",
     "meta/muse-spark-1.2-contributor": "muse-spark-1.2-contributor",
     "meta/muse-spark-1.3": "muse-spark-1.3",
     "meta/muse-spark-1.3-contributor": "muse-spark-1.3-contributor",
+    "meta/muse-video-2": "muse-video-2",
     "meta/muse-voice-transcribe-1.0": "muse-voice-transcribe-1.0",
     "meta/muse-wonder": "muse-wonder-1.0",
     "meta/muse-wonder-1.0": "muse-wonder-1.0",
@@ -17581,6 +18083,8 @@
     "minimax/speech-02-turbo": "speech-02-turbo",
     "minimax/speech-2.6-hd": "speech-2.6-hd",
     "minimax/speech-2.6-turbo": "speech-2.6-turbo",
+    "mistral-5-0-flash": "mistral-5-flash",
+    "mistral-5-0-nano": "mistral-5-nano",
     "mistral-large-4-0": "mistral-large-4",
     "mistral/codestral-embed": "codestral-embed",
     "mistral/codestral-embed-2505": "codestral-embed-2505",
@@ -17597,6 +18101,10 @@
     "mistral/ministral-3-8b-2512": "ministral-3-8b-2512",
     "mistral/ministral-3b-latest": "ministral-3b-latest",
     "mistral/ministral-8b-latest": "ministral-8b-latest",
+    "mistral/mistral-5-0-flash": "mistral-5-flash",
+    "mistral/mistral-5-0-nano": "mistral-5-nano",
+    "mistral/mistral-5-flash": "mistral-5-flash",
+    "mistral/mistral-5-nano": "mistral-5-nano",
     "mistral/mistral-code-agent-latest": "mistral-code-agent-latest",
     "mistral/mistral-code-fim-latest": "mistral-code-fim-latest",
     "mistral/mistral-code-latest": "mistral-code-latest",
@@ -17619,17 +18127,21 @@
     "mistral/voxtral-mini-realtime-latest": "voxtral-mini-realtime-latest",
     "mistral/voxtral-mini-transcribe-3": "voxtral-mini-transcribe-3",
     "mistral/voxtral-mini-transcribe-3-0": "voxtral-mini-transcribe-3-0",
+    "mistral/voxtral-mini-transcribe-3-1": "voxtral-mini-transcribe-3-1",
     "mistral/voxtral-mini-transcribe-latest": "voxtral-mini-transcribe-latest",
     "mistral/voxtral-mini-transcribe-realtime-3": "voxtral-mini-transcribe-realtime-3",
     "mistral/voxtral-mini-transcribe-realtime-3-0": "voxtral-mini-transcribe-realtime-3-0",
+    "mistral/voxtral-mini-transcribe-realtime-3-1": "voxtral-mini-transcribe-realtime-3-1",
     "mistral/voxtral-mini-transcribe-realtime-latest": "voxtral-mini-transcribe-realtime-latest",
     "mistral/voxtral-mini-tts-3": "voxtral-mini-tts-3",
     "mistral/voxtral-mini-tts-3-0": "voxtral-mini-tts-3-0",
+    "mistral/voxtral-mini-tts-3-1": "voxtral-mini-tts-3-1",
     "mistral/voxtral-mini-tts-latest": "voxtral-mini-tts-latest",
     "mistral/voxtral-small-2507": "voxtral-small-2507",
     "mistral/voxtral-small-latest": "voxtral-small-latest",
     "mistral/voxtral-small-transcribe-3": "voxtral-small-transcribe-3",
     "mistral/voxtral-small-transcribe-3-0": "voxtral-small-transcribe-3-0",
+    "mistral/voxtral-small-transcribe-3-1": "voxtral-small-transcribe-3-1",
     "mistral/voxtral-small-transcribe-latest": "voxtral-small-transcribe-latest",
     "mistralai/codestral-2508": "codestral-2508",
     "mistralai/devstral-2512": "devstral-2512",
