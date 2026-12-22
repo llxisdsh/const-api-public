@@ -2123,10 +2123,14 @@ mod tests {
         config.allow_model_substitution = true;
         for (model, first) in [
             ("gpt-5.5", "gpt-6.1-terra"),
-            ("deepseek-v4.1-flash-1017", "claude-haiku-5-5"),
-            ("deepseek-flash", "claude-haiku-5-5"),
-            ("codex-auto-review", "deepseek-v4.1-flash"),
-            ("gpt-5.4", "deepseek-v4.1-flash"),
+            ("gemini-4-neon", "claude-opus-5-6"),
+            ("gemini-4-carbon", "claude-sonnet-5-6"),
+            ("gemini-4-hydrogen", "deepseek-v4.1-flash"),
+            ("deepseek-v4.1-flash-1214", "gemini-4-hydrogen"),
+            ("deepseek-v4.1-flash-1017", "gemini-4-hydrogen"),
+            ("deepseek-flash", "gemini-4-hydrogen"),
+            ("codex-auto-review", "gemini-4-hydrogen"),
+            ("gpt-5.4", "gemini-4-hydrogen"),
             ("gpt-5.3-codex", "gemini-3.8-flash"),
             ("gemini-3-pro-preview", "gemini-3.8-flash"),
             ("gemini-3.1-pro-preview", "gemini-3.8-flash"),
@@ -2695,8 +2699,9 @@ mod tests {
         // candidate. Its T3 fallback floor excludes lower-tier Gemini Flash/Spark.
         let review_candidates = model_compatibility_candidates(&config, "codex-auto-review");
         assert_eq!(
-            &review_candidates[..5],
+            &review_candidates[..6],
             [
+                "gemini-4-hydrogen",
                 "deepseek-v4.1-flash",
                 "claude-haiku-5-5",
                 "gpt-6-luna",
@@ -2763,7 +2768,7 @@ mod tests {
 
         assert_eq!(
             routes.iter().map(String::as_str).collect::<Vec<_>>(),
-            vec!["claude-sonnet-5-5", "claude-haiku-5-5",]
+            vec!["claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"]
         );
     }
 
@@ -2774,7 +2779,10 @@ mod tests {
         assert!(anthropic_model_routes(&config, &[]).is_empty());
 
         let routes = anthropic_model_routes(&config, &["gpt-5.6-sol".to_string()]);
-        assert_eq!(routes, vec!["claude-sonnet-5-5", "claude-haiku-5-5",]);
+        assert_eq!(
+            routes,
+            vec!["claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"]
+        );
     }
 
     #[test]

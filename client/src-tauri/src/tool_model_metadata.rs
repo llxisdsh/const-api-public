@@ -1842,6 +1842,8 @@ mod tests {
             "deepseek-flash",
             "deepseek-v4.1-flash-1017",
             "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1214",
+            "deepseek/deepseek-v4.1-flash-1214",
         ] {
             assert_eq!(
                 aliases.get(alias).map(String::as_str),
@@ -1861,8 +1863,11 @@ mod tests {
             .find(|group| group.id == "expert")
             .unwrap();
         assert_eq!(
-            tier.models.first().map(String::as_str),
-            Some("deepseek-v4.1-flash")
+            tier.models
+                .iter()
+                .filter(|id| *id == "deepseek-v4.1-flash")
+                .count(),
+            1
         );
         assert!(
             tier.match_models

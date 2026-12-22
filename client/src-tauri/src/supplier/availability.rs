@@ -2588,7 +2588,8 @@ mod tests {
         channel
             .models
             .retain(|model| !model.starts_with("gemini-4-hydrogen"));
-        assert_eq!(google(&channel), "gemini-4-neon");
+        // Without quotes the lower tier is the cheaper probe estimate.
+        assert_eq!(google(&channel), "gemini-4-carbon");
         channel.models.push("gemini-3.8-flash".into());
         assert_eq!(google(&channel), "gemini-3.8-flash");
 
