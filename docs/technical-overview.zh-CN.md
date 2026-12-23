@@ -487,6 +487,6 @@ Local 版支持上游连接、协议转换、工具管理和局域网共享。�
 - 不让没有工具、视觉或实时能力的模型凭转换获得这些能力。
 - 不保证任意厂商私有状态能够跨协议、跨账号回放。
 - 不保证固定缓存命中率、连接复用率、延迟或收益。
-- 不把开源许可等同于上游服务访问权；第三方许可和商标权仍然有效。
+- [项目许可](../LICENSE)不授予上游服务访问权。第三方许可和商标权仍然有效。
 
 代码与进一步阅读：[协议测试](../client/src-tauri/src/protocol/tests/)、[工具配置测试](../client/src-tauri/src/tool_config/tests/)、[Local 边界测试](../client/src-tauri/src/local_policy.rs)、[源码范围](../SOURCE.zh-CN.md)、[第三方声明](../THIRD_PARTY_NOTICES.md)。

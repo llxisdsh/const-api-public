@@ -487,6 +487,6 @@ A source boundary does not authenticate arbitrary modified programs. Local still
 - Giving a model tools, vision, or realtime abilities it lacks.
 - Replaying arbitrary private provider state across protocols or accounts.
 - Fixed cache-hit rates, connection reuse, latency, or financial returns.
-- Upstream service access through an open-source license; third-party licenses and trademark rights still apply.
+- Access to upstream services through the [project license](../LICENSE). Third-party licenses and trademark rights still apply.
 
 Code and further reading: [protocol tests](../client/src-tauri/src/protocol/tests/), [tool configuration tests](../client/src-tauri/src/tool_config/tests/), [Local boundary tests](../client/src-tauri/src/local_policy.rs), [source scope](../SOURCE.md), [third-party notices](../THIRD_PARTY_NOTICES.md).

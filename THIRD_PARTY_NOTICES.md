@@ -1,8 +1,9 @@
 # Third-party notices
 
-The root MIT license applies to original exported CONST API source. It does not
-relicense dependencies, vendor assets, or the additional private modules in
-official release binaries. Dependency versions are pinned in
+The original CONST API Local code and documentation in this snapshot are
+licensed under [MITNC-1.0](LICENSE). Earlier copies distributed under MIT
+retain their original license. Dependencies, third-party assets and private
+modules in the official app have separate terms. Dependency versions are pinned in
 `client/package-lock.json` and `client/src-tauri/Cargo.lock`.
 
 Most declared dependencies use MIT, Apache-2.0, BSD or ISC terms. Some transitive
@@ -14,12 +15,11 @@ distribution audit; check the dependencies and native libraries for the target O
 ## Assets and model metadata
 
 Tool logos in `client/src/assets/tool-icons/` identify compatible third-party
-products and remain the property of their respective owners; the root MIT
-license does not relicense these marks. The OmniRoute icon has its accompanying
-MIT notice in `client/src/assets/tool-icons/omniroute.LICENSE.txt`.
-Product names identify compatible third-party tools. MIT does not grant
-trademark rights or establish endorsement. Upstream services retain their own
-service terms; this project's license does not grant access to them.
+products and remain the property of their respective owners. The MIT notices
+for [LobeHub](client/src/assets/tool-icons/lobehub.LICENSE.txt) and
+[OmniRoute](client/src/assets/tool-icons/omniroute.LICENSE.txt) accompany the icons.
+Use of product names and logos does not imply endorsement or grant trademark
+rights. Access to upstream services is subject to each provider's own terms.
 
 Bundled model metadata incorporates public catalog data from
 [LiteLLM](https://github.com/BerriAI/litellm). Its MIT notice is retained below.

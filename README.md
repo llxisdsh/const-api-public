@@ -44,4 +44,8 @@
 
 本机 API 支持 OpenAI Responses、Chat Completions、Anthropic Messages 和 Gemini，优先沿用原协议，按需转换。
 
-[接入自己的程序](docs/usage.zh-CN.md#api) · [技术说明](docs/technical-overview.zh-CN.md) · [反馈问题](https://github.com/llxisdsh/const-api-public/issues) · [MIT 许可](LICENSE) · [第三方声明](THIRD_PARTY_NOTICES.md)
+[接入自己的程序](docs/usage.zh-CN.md#api) · [技术说明](docs/technical-overview.zh-CN.md) · [反馈问题](https://github.com/llxisdsh/const-api-public/issues)
+
+## 许可
+
+CONST API Local 的原创代码和文档采用 [MITNC-1.0](LICENSE)。除第 2 条列明的 Anthropic 等主体外，个人和企业可按条款使用、修改和商用。再分发时须保留许可声明和相关限制。[第三方声明](THIRD_PARTY_NOTICES.md)

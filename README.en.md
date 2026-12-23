@@ -44,4 +44,8 @@ When you sign in, eligible channels are shared by default. You earn credit for s
 
 The local API supports OpenAI Responses, Chat Completions, Anthropic Messages and Gemini. The gateway translates between protocols only when needed.
 
-[Connect your app](docs/usage.md#api) · [Technical overview](docs/technical-overview.md) · [Report an issue](https://github.com/llxisdsh/const-api-public/issues) · [MIT license](LICENSE) · [Third-party notices](THIRD_PARTY_NOTICES.md)
+[Connect your app](docs/usage.md#api) · [Technical overview](docs/technical-overview.md) · [Report an issue](https://github.com/llxisdsh/const-api-public/issues)
+
+## License
+
+[MITNC-1.0](LICENSE) covers the original code and documentation in CONST API Local. It permits use, modification and commercial use except by Anthropic and the other parties listed in Section 2. Keep the notices and restrictions when redistributing. [Third-party notices](THIRD_PARTY_NOTICES.md)
