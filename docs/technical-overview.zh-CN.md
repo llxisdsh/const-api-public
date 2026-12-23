@@ -1,10 +1,10 @@
 # 技术架构与特性
 
-[English](technical-overview.md) · [返回 README](../README.zh-CN.md) · [使用指南](usage.zh-CN.md) · [源码构建](../SOURCE.zh-CN.md)
+[English](technical-overview.md) · [返回 README](../README.md) · [使用指南](usage.zh-CN.md) · [源码构建](../SOURCE.zh-CN.md)
 
-CONST API 是一个桌面 AI 网关：工具连接本地入口，网关选择渠道，把请求交给上游，再按工具理解的格式返回结果。它不运行大模型，也不代替 Codex、Claude Code 等工具执行代码。
+CONST API 在本机接收请求，选择可用的渠道，再用工具支持的格式返回结果。模型推理由所选渠道提供，代码仍由 Codex、Claude Code 等工具执行。
 
-本文面向想了解实现原理、评估接入或参与开发的读者。内容按本仓库的源码整理，每章附有代码入口。**没有特别标注时，介绍的是公开的 CONST API Local。** 官方平台专属的目录发布、动态价格、远程供应等会单独说明；这些服务端实现不包含在本仓库中。
+本文介绍公开源码构建的 CONST API Local，各节都附有代码入口。文中单独标注的官方客户端功能依赖平台服务。
 
 ## 目录
 
@@ -34,7 +34,7 @@ CONST API 是一个桌面 AI 网关：工具连接本地入口，网关选择渠
 
 ### Tauri 连接界面与运行时
 
-界面使用 React / TypeScript，通过 Tauri 命令读取状态和执行配置操作。桌面窗口使用系统 WebView。因此，准确说法是 **Rust 网关核心 + Tauri 桌面应用**，不是整个项目及依赖“纯 Rust”。
+桌面界面由 React 和 TypeScript 编写，使用系统 WebView 显示。界面通过 Tauri 命令读取状态并修改配置。
 
 ### 一条共用的本机调用链
 
@@ -73,7 +73,7 @@ Codex / Claude / 其他工具 / LAN 成员
 | `/v1` | `/v1/responses` | OpenAI Responses |
 | `/v1` | `/v1/chat/completions` | OpenAI Chat Completions |
 | `/anthropic` | `/anthropic/v1/messages` | Anthropic Messages |
-| `/gemini` | `/gemini/v1beta/models/{model}:generateContent` | Gemini 原生协议 |
+| `/gemini` | `/gemini/v1/models/{model}:generateContent` | Gemini 原生协议 |
 
 这避免要求所有工具改用 Chat Completions。支持 Responses 的工具可以继续使用 Responses；Gemini 工具也可以保留原生路径和流式操作。
 
@@ -81,7 +81,7 @@ Codex / Claude / 其他工具 / LAN 成员
 
 操作表还识别模型查询、token 计数、Responses 压缩、文件、分片上传、图片、音频、视频、embedding、批处理、会话资源、Gemini 缓存和实时连接等接口。
 
-**识别一个接口不等于任意渠道都能执行它。** 非聊天操作通常需要对应的原生上游，不能把一个只会聊天的渠道变成图片或文件服务。
+接口能否执行取决于渠道能力。例如，生成图片和上传文件通常需要上游直接支持对应操作。
 
 ### 路径、请求头和二进制内容分别处理
 
@@ -98,7 +98,7 @@ Codex / Claude / 其他工具 / LAN 成员
 
 当入口和目标协议相同，且不需要解析 CONST 的跨协议续接状态时，请求走直通分支，不先拆成通用消息再重新拼装。只需替换模型时，使用局部改写，保留其余未知字段以及原始 JSON 格式。
 
-这里的“保留”不是所有字节绝对不变：上游鉴权、必要的传输头处理、模型 ID 替换、订阅接口要求的字段调整仍然存在。无签名的 Chat 隐藏推理历史也有专门的过滤规则。订阅差异由订阅适配器负责，不能推广成所有渠道的清洗规则。
+转发时仍需处理上游鉴权、传输头和模型 ID。订阅接口所需的字段调整由各自的适配器完成。
 
 ### 跨协议通过统一中间表示转换
 
@@ -180,7 +180,7 @@ Responses compact 与 Claude 服务端压缩不是同一个操作。Claude compa
 
 ### 接收队列按字节限量
 
-响应缓存按需分配，使用字节预算和背压：消费者慢时，上游读取也会减速，而不是无限堆积消息。当前通用输出预算为 32 MiB，按 HTTP 响应或物理 WS 连接共享，不是每个 token 都预分配一块大缓存，也不是整个进程的内存上限。
+响应缓冲按需分配。HTTP 响应和 WebSocket 连接分别限制排队的字节数。消费者处理较慢时，上游读取也会减速。
 
 已解码的大帧仍受传输层大小限制；终止错误有独立的结束通道，避免队列满了反而看不到失败原因。
 
@@ -215,7 +215,7 @@ Responses compact 与 Claude 服务端压缩不是同一个操作。Claude compa
 
 实时语音连接可涉及 WebSocket 或 SDP/WebRTC 建连，不是把音频塞进普通聊天文本。代码中有 OpenAI Realtime 的本地建连适配；具体入口仍受渠道契约限制。
 
-官方平台另外有 Opus 与数据通道帧的媒体转发实现：两端分别处理 WebRTC，隧道传输已编码帧，不负责录音、转码或重播历史音频。**这段平台媒体隧道不属于公开本机版可用服务。**
+官方客户端还可以通过平台转发实时媒体。Local 版仅提供对已配置上游的接入。
 
 代码：[媒体内容结构](../client/src-tauri/src/protocol/ir/content.rs)、[流式上传](../client/src-tauri/src/proxy/streaming_upload.rs)、[Gemini 上传会话](../client/src-tauri/src/proxy/gemini_upload_session.rs)、[资源归属](../client/src-tauri/src/proxy/resource_owner.rs)、[本地 Realtime](../client/src-tauri/src/proxy/local_openai_realtime.rs)。
 
@@ -226,15 +226,7 @@ Responses compact 与 Claude 服务端压缩不是同一个操作。Claude compa
 
 驱动描述文件集中定义认证方式、模型发现、API 入口和执行适配器。常见 API 渠道与自定义渠道复用 HTTP 执行器；只有需要特别处理的订阅或聚合服务才进入专用适配。
 
-| 类别 | 已有驱动示例 | 主要差异 |
-| --- | --- | --- |
-| 账号订阅 | OpenAI/Codex、Claude、Antigravity、Grok | 账号凭据、专用端点、刷新与额度 |
-| 厂商 API | OpenAI、Anthropic、Gemini、xAI、Mistral、DeepSeek、通义、Moonshot、智谱、MiniMax、阶跃 | API 认证和原生协议 |
-| 云与推理平台 | Azure OpenAI、Bedrock Mantle、Groq、Together、Fireworks、Hugging Face、NVIDIA、SiliconFlow、火山、百度、腾讯 | 地址格式、认证或模型目录 |
-| 聚合与编码计划 | OpenRouter、OpenCode Go/Zen、Kilo、Cline、Command Code、Kimi Code、GLM Coding Plan、MiniMax Token Plan、Ollama Cloud、OmniRoute | 固定服务契约、目录及模型级入口 |
-| 本地与通用入口 | Ollama、LM Studio、vLLM、自定义端点、LAN 共享 | 本地服务或兼容 API |
-
-这是驱动范围，不表示每一项都拥有独立 OAuth 流程，也不表示已对每种付费套餐完成真实账号测试。有些“订阅计划”仍使用服务商提供的 API Key。
+[渠道菜单](../client/src/sourceDrivers.ts)按接入方式展示选项。订阅和同一家服务商的 API 可能使用不同的凭据和额度。部分编程套餐也需要填写 API Key。
 
 ### 订阅适配器负责不可避免的差异
 
@@ -260,7 +252,7 @@ Antigravity 是公开构建的一个特殊要求：浏览器授权和刷新需�
 
 OpenRouter 的发现走账号模型目录并请求全部模态，解析分页、上下文、参数和端点能力。文本检查不会误选语音或图片输出模型。
 
-授权失败或账号明确返回空目录时，不偷偷用公共全量目录冒充成功。目录中的模型仍需经过本地可用性判断；“列得出来”不等于当前地区或账号一定能调用。
+账号授权失败或返回空目录时，客户端会保留这个结果。即使目录列出了某个模型，实际调用仍取决于账号权限和渠道状态。
 
 代码：[驱动目录](../client/source-drivers.json)、[执行器](../client/src-tauri/src/channel_executor.rs)、[凭据与检测](../client/src-tauri/src/detection.rs)、[订阅凭据导入](../client/src-tauri/src/detection/subscription_credentials.rs)、[User-Agent](../client/src-tauri/src/channel_user_agent.rs)、[OpenRouter 目录](../client/src-tauri/src/openrouter/catalog.rs)。
 
@@ -292,7 +284,7 @@ OpenRouter 的发现走账号模型目录并请求全部模态，解析分页、
 
 模型目录可以提供上下文窗口、输出上限、输入输出模态、支持参数和协议端点。工具元数据优先使用有效的渠道观测值，内置目录作为补充，而不是只按模型名字猜。
 
-同一模型可能落到多条兼容路由时，容量合并取保守值；无法确认时，不因为其中一条路由容量大就宣称全部可用路由都支持大窗口。
+渠道提供了容量信息时，工具目录可以展示可用路径支持的最大上下文窗口。旧渠道缺少这些信息时会采用更保守的值。实际请求仍需满足所选渠道的上下文、输入和输出限制。
 
 ### `[1m]` 是上下文提示，不是一套重复模型
 
@@ -309,35 +301,11 @@ OpenRouter 的发现走账号模型目录并请求全部模态，解析分页、
 <a id="catalog-and-pricing"></a>
 ## 9. 模型目录与价格更新
 
-### 三种信息不要混在一起
+Local 版从渠道读取可用模型，用内置目录补充模型信息。目录里有某个模型或参考价，只能说明有这条记录。实际可用性还要看渠道是否支持请求的操作。
 
-- **账号发现目录：** 这个渠道上游当前公布了什么模型。
-- **产品模型目录：** 名称、能力、上下文、兼容分组等公共元数据。
-- **参考价格目录：** 用于平台报价和计费的价格规则，不是调用权限证明。
+官方客户端的模型和价格目录可以独立于应用更新。市场请求按开始时的价格规则结算，后续更新只影响新请求。[查看输入限价和账单说明](usage.zh-CN.md#marketplace)
 
-公开版会查询自己的上游，并携带内置的工具模型元数据；不包含官方市场价格页或平台结算服务。它也不会通过复制官方配置来启用平台目录自动更新。更新内置元数据的正常方式是获取新的源码快照并重新构建。
-
-### 官方平台：应用版本与目录版本分开发布
-
-官方系统的模型和价格目录可以独立发布，不必每加一个模型就升级客户端程序。目录带版本、摘要和签名校验；运行时使用已通过校验的快照。公开源码保留了部分共用目录结构与校验代码，但官方目录刷新任务在 Local 版中关闭。
-
-### 官方平台：公开价格 API 作为动态来源
-
-已实现的价格源包括 OpenRouter、Kilo、Cline。服务器统一读取这些可信来源的公开目录，转换为现有价格规则，再与发布基线合并；没有价格的模型列表不能充当价格源，自定义供应者也不能直接决定全平台参考价。
-
-正常成功刷新约每 6 小时一次，失败来源独立延后重试。支持条件请求、并发请求合并和每来源的最新成功缓存；模型请求、页面翻页和心跳不会触发查价。失败保留上次有效价格，没有动态数据时使用发布基线。
-
-### 官方平台：统一单位，保留计费维度
-
-输入、输出、缓存读写、长上下文阶梯等分别处理。缺失价格不是零价格；无法明确单位的新媒体价格不会仅凭相似字段自动加入。`:free` 遵循明确的零价规则，`[1m]` 本身不固定加价，长上下文按实际价格规则计算。
-
-同一模型存在多个可信报价时，按计费维度采取较高参考值，原有倍率继续生效。这是统一参考价，不是供应者的实际采购价，也不是利润保证。
-
-### 官方平台：请求开始时固定价格
-
-模型准入和价格使用同一份运行时快照。已开始的请求保留其价格和阶梯规则，后续动态更新只影响新请求，不会让长流式请求执行到一半突然换价，也不重算历史账单。
-
-公开代码入口：[内置工具目录](../client/src-tauri/resources/tool-model-metadata.json)、[目录校验组件](../client/src-tauri/src/catalog_registry.rs)、[Local 版本边界](../client/src-tauri/src/local_policy.rs)。本节标注“官方平台”的动态价格与结算实现位于非公开服务端，不能从本仓库独立启动。
+相关源码见[内置目录](../client/src-tauri/resources/tool-model-metadata.json)、[目录校验](../client/src-tauri/src/catalog_registry.rs)和 [Local 版的功能范围](../client/src-tauri/src/local_policy.rs)。
 
 <a id="routing-and-usage"></a>
 ## 10. 检查、路由、额度与用量
@@ -362,15 +330,15 @@ OpenRouter 的发现走账号模型目录并请求全部模态，解析分页、
 
 ### 路由同时考虑身份、健康和能力
 
-路由解析请求模型、当前渠道模型、可用性、额度及可选兼容候选。运行时按模型观察失败与恢复，避免一个模型额度不足就把不相关模型全部判死；确实影响整个渠道的授权错误则按渠道处理。
+路由优先查找请求的模型及其已确认的同模型别名，再检查渠道状态、能力和额度。单个模型额度不足只影响对应的模型。影响整个账号的授权错误按渠道处理。
 
-公开本机版只选择自己的渠道，不会自动跑到官方付费市场。官方版的“本机优先”等平台回退策略属于另一层选择。
+Local 版按本机渠道优先级选择，同级渠道可以分担请求。官方客户端将模型市场放在同一个优先级列表里。只有轮到市场时，才会按市场规则选择供应渠道。
 
 ### 错误根据结构识别，不扫描模型回答
 
 错误观察器读取 HTTP 状态、协议错误对象、流式错误事件和 `Retry-After` 等证据，区分授权、额度、容量、限流、模型不支持和网络问题。不会因为模型在正常回答中提到 “rate limit” 就判断请求失败。
 
-错误保留作用范围、是否适合重试、等待时间和原始原因摘要。传输失败不等于确认上游没有执行；换渠道或恢复连接仍要遵守各调用路径的重试条件。
+对于短时容量不足等可安全重试的错误，供应端可以在输出前于同一渠道再试一次。如果无法确认上游是否已执行，请求不会仅凭断线就自动重发。
 
 ### 用量与缓存统计保持各厂商的口径
 
@@ -394,15 +362,15 @@ OpenRouter 的发现走账号模型目录并请求全部模态，解析分页、
 
 工具目录定义可用协议、模型同步方式、程序位置与启动方式；对应写入器处理 JSON、JSON5、TOML、YAML、环境文件或应用数据库。增加工具不需要复制整套渠道执行逻辑。
 
-当前目录包括 Codex、Claude Code、Claude Desktop、Claude Science、Gemini CLI、GitHub Copilot CLI、Cline CLI、OpenCode、OpenClaw、Goose、Raven、DeepSeek Reasonix、DeepSeek Harness、Pi、Hermes、VS Code、WorkBuddy、Kimi Code、MiMo Code、Qwen Code、Open Science、Open Interpreter、AnythingLLM、Mistral Vibe、Open Design、Vibe-Trading 和 ZCode。具体操作取决于工具版本及其开放的配置能力，不是统一修改所有 IDE 扩展。
+[工具目录](../client/src/toolCatalog.ts)列出支持的工具和协议。[可安装技能的工具](../client/builtin-skill-tools.json)和[可读取的本机会话来源](../client/session-sources.json)分别维护。一个工具可以接续对话，也可以只作为历史来源。
 
-### 只接管自己负责的字段
+### 取消配置与恢复官方默认
 
 配置管理记录字段的原值、最后写入值和所属工具。内容已经一致时不重复改写；需要修改时备份，并使用原子写入与操作锁协调。
 
-取消配置采用三方比较：当前值仍等于 CONST 写入值，就恢复原值；用户后来改过，就保留用户的新值。命名 provider 或带管理标记的条目按自身归属清理，无关 provider、MCP 和其他配置继续保留。
+「取消配置」会比较原值、CONST 写入的值和当前值，保留用户后来修改的字段及无关配置。
 
-这比把整个旧配置文件覆盖回去更适合长期使用，也用于避免正式版与 dev 切换后残留重复模型。
+Codex、Claude Code、Claude Desktop 和 Gemini CLI 的「恢复官方默认」还会将工具切回官方接入方式。根据工具的[恢复规则](../client/src-tauri/src/tool_config/production/program_runtime.rs)，手动设置的网关、登录方式或模型也可能重置。
 
 ### 模型注入不只写名字
 
@@ -416,11 +384,11 @@ Codex 配置维护专用 provider，而不是创建另一个 `CODEX_HOME` 把历
 
 新版会话优先修改当前 SQLite 索引中的必要字段，不重写已索引的对话 JSONL；旧式会话只调整开头的 provider 元数据，保留正文。取消时同步到恢复后实际生效的 provider，包括 CONST 使用期间新建的会话，而不是用旧历史覆盖新对话。
 
-JSONL 修改有原子替换与回读检查，数据库更新使用各自事务；这不等于多个数据库之间存在一个总事务。模型目录注入是单独选项，不要求所有 Codex 用户改变原有模型列表方式。
+Codex 使用可用模型目录。切换接入方式时，CONST 会保留用户的 `web_search` 设置。重新配置或取消时，会还原早期版本由 CONST 托管的旧设置。
 
 ### Claude 与 Gemini：使用各自的配置约定
 
-Claude Code 管理网关环境变量、必要初始化状态和主模型/角色模型设置；Claude Desktop 使用其配置 profile。Claude 上下文提示按工具约定处理，不把所有工具都当 OpenAI SDK。
+Claude Code 将网关地址和模型设置写入工具配置。Claude Desktop 使用自己的配置文件。两者都可以分别指定 Main 和各角色使用的模型。
 
 Gemini CLI 使用原生 Gemini Base URL 和认证模式。主动启动工具时，可给子进程注入所需环境并清除已知冲突项；不会为此修改系统全局环境或用户的 shell 启动文件。
 
@@ -471,7 +439,7 @@ Local 版使用独立应用标识、配置目录和默认端口，减少与官�
 
 ### 本地数据有保留上限
 
-调用明细与聚合统计分开保存。当前明细保留量为 500 条，日统计有 90 天保留窗口；日志按大小、时间和文件数量轮转。工具备份也有按文件系列的去重与保留规则，避免每次打开界面都累计一份完整备份。
+调用明细与聚合统计分开保存。日志按大小、时间和文件数量轮转，工具备份按文件去重并限制保留数量。
 
 ### 观察真实的延迟与失败
 
@@ -503,13 +471,13 @@ Local 版使用独立应用标识、配置目录和默认端口，减少与官�
 
 仓库包含协议矩阵、流式分片、工具往返、资源归属、配置恢复、Codex 索引迁移、LAN 权限及 Local 平台隔离测试。重点不只是“JSON 能解析”，还包括多轮状态、取消、错误尾帧和取消配置后的数据完整性。
 
-Mock 测试证明的是代码行为，不代表所有上游账号都已经实测。真实生成可能收费，不能把普通刷新或 CI 变成隐含的付费测试。构建与推荐检查见 [SOURCE](../SOURCE.zh-CN.md)。
+本机隔离测试使用模拟服务。真实的模型调用可能消耗额度。构建步骤和测试命令见[构建说明](../SOURCE.zh-CN.md)。
 
 ### 公开范围是明确的
 
-Local 版保留自己的上游连接、协议转换、工具管理和 LAN 共享。官方账号、市场、远程供应、结算和平台请求通道不可用；配置加载/保存与实际连接入口都有版本边界，不只是隐藏几个按钮。
+Local 版支持上游连接、协议转换、工具管理和局域网共享。平台账号、模型市场、远程供应和结算仅在官方客户端中提供。
 
-本仓库不包含私有服务器、官方发布密钥或平台风控实现。官方安装包仍由主仓库构建，公开 CI 只验证本机版源码，不发布另一套官方安装包。
+公开仓库提供 Local 版源码和本机验证命令。官方客户端由独立流程构建，安装包发布在 [Releases](https://github.com/llxisdsh/const-api-public/releases/latest)。
 
 源码边界不是对任意修改版程序的安全认证。Local 版仍会访问用户配置的 URL；平台自身必须执行鉴权，不能依赖别人不修改客户端。
 

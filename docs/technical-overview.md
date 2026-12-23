@@ -1,10 +1,10 @@
 # Architecture and technical features
 
-[简体中文](technical-overview.zh-CN.md) · [README](../README.md) · [Usage guide](usage.md) · [Build from source](../SOURCE.md)
+[简体中文](technical-overview.zh-CN.md) · [README](../README.en.md) · [Usage guide](usage.md) · [Build from source](../SOURCE.md)
 
-CONST API is a desktop AI gateway. A tool connects to a local endpoint; the gateway selects a channel, sends the request upstream, and returns a response in the format the tool understands. It does not run a large language model or execute code on behalf of tools such as Codex and Claude Code.
+CONST API accepts requests locally, selects a channel and returns the response in the format the tool expects. The selected channel handles inference. Tools such as Codex and Claude Code still run the code.
 
-This document is for readers evaluating an integration, learning how the gateway works, or contributing code. Each chapter links to its implementation. **Unless explicitly marked otherwise, features describe the public CONST API Local edition.** Official-platform features such as catalog distribution, dynamic pricing, and remote supply are identified separately; their server implementations are not part of this repository.
+This overview covers CONST API Local as built from this repository. Each section links to the relevant code. Features that depend on the official platform are identified separately.
 
 ## Contents
 
@@ -34,7 +34,7 @@ Requests do not pass through the renderer's JavaScript. Adding a provider does n
 
 ### Tauri connects the interface to the runtime
 
-The React / TypeScript interface uses Tauri commands to read state and perform configuration operations. The desktop window uses the system WebView. The accurate description is **a Rust gateway core in a Tauri desktop application**, not an entirely “pure Rust” project and dependency stack.
+The React and TypeScript interface runs in the system WebView. It uses Tauri commands to read the gateway state and update configuration.
 
 ### One shared local request path
 
@@ -73,7 +73,7 @@ The local edition defaults to `http://127.0.0.1:38789`. One listening port expos
 | `/v1` | `/v1/responses` | OpenAI Responses |
 | `/v1` | `/v1/chat/completions` | OpenAI Chat Completions |
 | `/anthropic` | `/anthropic/v1/messages` | Anthropic Messages |
-| `/gemini` | `/gemini/v1beta/models/{model}:generateContent` | Native Gemini |
+| `/gemini` | `/gemini/v1/models/{model}:generateContent` | Native Gemini |
 
 Tools do not all have to switch to Chat Completions. A Responses client can keep using Responses, and a Gemini client can keep its native paths and streaming operation.
 
@@ -81,7 +81,7 @@ Tools do not all have to switch to Chat Completions. A Responses client can keep
 
 The operation registry also recognizes model discovery, token counting, Responses compaction, files, multipart uploads, images, audio, video, embeddings, batches, conversation resources, Gemini caches, and realtime connections.
 
-**Recognizing an endpoint does not mean every channel can execute it.** Non-chat operations generally need a suitable native upstream. A chat-only channel does not become an image or file service just because the gateway recognizes those paths.
+The channel must support the operation. Image generation and file uploads, for example, generally require native upstream support.
 
 ### Paths, headers, and binary bodies remain distinct
 
@@ -98,7 +98,7 @@ Code: [API contract](../shared/api-surface-contract.json), [operation matching](
 
 When the incoming and target protocols match, and no CONST cross-protocol continuation needs decoding, the request takes a passthrough branch. It is not first broken into generic messages and rebuilt. If only the model needs changing, a targeted rewrite preserves other unknown fields and the original JSON formatting.
 
-“Preserve” does not mean every byte is always identical. Upstream authentication, necessary transport-header handling, model ID replacement, and subscription-required adjustments still apply. Unsigned hidden Chat reasoning history also has a specific filtering rule. Subscription requirements belong in subscription adapters, not in a global cleanup rule applied to every channel.
+Forwarding can still involve upstream authentication, transport headers and model ID changes. Each subscription adapter handles the fields required by its own provider.
 
 ### Cross-protocol requests use an intermediate representation
 
@@ -180,7 +180,7 @@ Supporting WebSocket therefore does not mean every session shares one socket, no
 
 ### Receive queues are bounded by bytes
 
-Response buffers allocate on demand and apply a byte budget with backpressure: when a consumer is slow, upstream reading slows down instead of retaining an unlimited message queue. The current general output budget is 32 MiB, shared per HTTP response or physical WS connection. It is neither a large preallocation per token nor a process-wide memory limit.
+Response buffers are allocated as needed. HTTP responses and WebSocket connections each limit the bytes queued for output. Slow consumers cause upstream reads to slow down.
 
 Already-decoded large frames remain subject to transport limits. Terminal errors have a separate finishing path so a full data queue does not conceal why the stream ended.
 
@@ -215,7 +215,7 @@ The ownership registry supports in-memory lookup and persists through local SQLi
 
 Realtime voice can involve WebSocket or SDP/WebRTC setup, not audio disguised as chat text. The code contains local OpenAI Realtime setup adapters; individual entry points remain subject to the channel contract.
 
-The official platform additionally forwards Opus and data-channel frames. Each edge handles WebRTC, while the tunnel carries encoded frames; it does not record microphones, transcode media, or replay old audio. **That platform media tunnel is not an available service in the public local edition.**
+The official app can also relay real-time media through the platform. Local uses only the upstream connections you configure.
 
 Code: [media content types](../client/src-tauri/src/protocol/ir/content.rs), [streaming uploads](../client/src-tauri/src/proxy/streaming_upload.rs), [Gemini upload sessions](../client/src-tauri/src/proxy/gemini_upload_session.rs), [resource ownership](../client/src-tauri/src/proxy/resource_owner.rs), [local Realtime](../client/src-tauri/src/proxy/local_openai_realtime.rs).
 
@@ -226,15 +226,7 @@ Code: [media content types](../client/src-tauri/src/protocol/ir/content.rs), [st
 
 Driver definitions centralize authentication, model discovery, API surfaces, and execution adapters. Common API providers and custom endpoints share the HTTP executor; only subscriptions and gateways with special requirements need dedicated handling.
 
-| Category | Existing driver examples | Main differences |
-| --- | --- | --- |
-| Account subscriptions | OpenAI/Codex, Claude, Antigravity, Grok | Account credentials, dedicated endpoints, refresh, and quotas |
-| Provider APIs | OpenAI, Anthropic, Gemini, xAI, Mistral, DeepSeek, DashScope, Moonshot, Zhipu, MiniMax, StepFun | API authentication and native protocols |
-| Cloud and inference platforms | Azure OpenAI, Bedrock Mantle, Groq, Together, Fireworks, Hugging Face, NVIDIA, SiliconFlow, Volcengine, Baidu, Tencent | Endpoint layout, authentication, or catalogs |
-| Gateways and coding plans | OpenRouter, OpenCode Go/Zen, Kilo, Cline, Command Code, Kimi Code, GLM Coding Plan, MiniMax Token Plan, Ollama Cloud, OmniRoute | Fixed service contracts, catalogs, and model-specific endpoints |
-| Local and generic endpoints | Ollama, LM Studio, vLLM, custom endpoints, LAN sharing | Local servers or compatible APIs |
-
-This describes driver coverage, not a separate OAuth flow for every service or completed live-account testing of every paid plan. Some subscription plans still provide ordinary API keys.
+The [channel picker](../client/src/sourceDrivers.ts) groups options by connection method. A subscription and an API from the same provider can have different credentials and quotas. Some coding plans also require a provider API key.
 
 ### Subscription adapters own the unavoidable differences
 
@@ -260,7 +252,7 @@ A different User-Agent does not create subscription entitlement or guarantee ups
 
 OpenRouter discovery uses the account model catalog with all modalities, parsing pagination, context limits, supported parameters, and endpoint capabilities. Text probes avoid selecting speech- or image-output models by accident.
 
-An authentication failure or explicitly empty account catalog is not silently replaced with the public unfiltered catalog. Listed models still undergo local availability decisions: being listed does not prove that the current account or region can invoke them.
+The client respects authorization failures and empty account catalogs. Even if a model appears in the list, access depends on account permissions and channel availability.
 
 Code: [driver catalog](../client/source-drivers.json), [executor](../client/src-tauri/src/channel_executor.rs), [credentials and detection](../client/src-tauri/src/detection.rs), [credential imports](../client/src-tauri/src/detection/subscription_credentials.rs), [User-Agent handling](../client/src-tauri/src/channel_user_agent.rs), [OpenRouter discovery](../client/src-tauri/src/openrouter/catalog.rs).
 
@@ -292,7 +284,7 @@ Hiding affects lists, not authorization to invoke a model. A third-party tool th
 
 Discovery can supply context windows, output limits, input/output modalities, supported parameters, and endpoint declarations. Tool metadata prefers valid channel observations and supplements them with the bundled catalog instead of guessing entirely from names.
 
-When a model may route to multiple compatible candidates, capacity is combined conservatively. One candidate with a large window is not enough to claim that every possible route supports that window.
+When routes report capacity, the tool catalog can advertise the largest supported context window among them. It uses more conservative limits for older routes that lack capacity information. Each request must still fit the chosen route’s context, input and output limits.
 
 ### `[1m]` is a context hint, not a duplicate model family
 
@@ -309,35 +301,11 @@ Code: [name handling](../client/src-tauri/src/config.rs), [catalog observations]
 <a id="catalog-and-pricing"></a>
 ## 9. Model catalogs and price updates
 
-### Keep three kinds of information separate
+Local discovers models through the channels you configure and supplements their metadata with a bundled catalog. A catalog entry or reference price alone cannot establish whether a channel supports a specific operation.
 
-- **Account discovery:** models currently advertised by this channel's upstream.
-- **Product catalog:** public metadata such as names, capabilities, context limits, and compatibility groups.
-- **Reference prices:** rules used for platform quotes and billing, not evidence of invocation permission.
+In the official app, model and price catalogs can be updated independently of app releases. Marketplace requests use the pricing rules in effect when they start. Later updates apply to new requests. [Read about price limits and billing](usage.md#marketplace)
 
-The public edition queries its own upstreams and includes bundled tool metadata. It does not include the official market-pricing page or platform settlement service, and copying official settings does not enable automatic platform-catalog updates. Bundled metadata is normally updated by taking a newer source snapshot and rebuilding.
-
-### Official platform: application and catalog releases are separate
-
-Official model and price catalogs can be published independently of applications. Adding a model need not require a client upgrade. Catalogs carry versions, digests, and signature checks; runtime consumers use validated snapshots. The public source retains some shared structures and verification code, but the official catalog refresh task is disabled in Local.
-
-### Official platform: public price APIs provide dynamic data
-
-Implemented sources include OpenRouter, Kilo, and Cline. The server reads these trusted public catalogs, converts their quotes into existing pricing rules, and merges them with the published baseline. An ID-only model list is not a price source, and arbitrary suppliers cannot set platform-wide reference prices.
-
-Successful sources normally refresh about every six hours; failed sources retry independently later. Conditional requests, coalesced refreshes, and per-source last-successful caches reduce unnecessary traffic. Inference requests, pagination, and heartbeats do not trigger price fetching. Failures retain valid previous prices; without dynamic data, the published baseline applies.
-
-### Official platform: normalize units without flattening price dimensions
-
-Input, output, cache reads/writes, and long-context tiers remain distinct. A missing price is not zero. New media prices with unclear units are not admitted simply because a field looks familiar. `:free` follows explicit zero-price rules; `[1m]` does not itself add a fixed surcharge, and long-context usage follows actual pricing rules.
-
-When a model has multiple trusted quotes, the higher reference value is used per billing dimension, with the existing multiplier still applied. This is a common reference price, not a supplier's purchase cost or a profit guarantee.
-
-### Official platform: prices are pinned when a request starts
-
-Model admission and prices use the same runtime snapshot. An in-flight request retains its prices and tier rules; later updates affect new requests only. A long stream does not change price halfway through, and historical bills are not recalculated.
-
-Public code: [bundled tool catalog](../client/src-tauri/resources/tool-model-metadata.json), [catalog verification components](../client/src-tauri/src/catalog_registry.rs), [Local edition boundary](../client/src-tauri/src/local_policy.rs). The dynamic-pricing and settlement implementations marked “Official platform” are in the non-public server and cannot be started from this repository alone.
+See the [bundled catalog](../client/src-tauri/resources/tool-model-metadata.json), [catalog verification](../client/src-tauri/src/catalog_registry.rs) and [Local edition policy](../client/src-tauri/src/local_policy.rs).
 
 <a id="routing-and-usage"></a>
 ## 10. Checks, routing, quotas, and usage
@@ -362,15 +330,15 @@ Transient network failures, rate limits, or upstream service errors can retain a
 
 ### Routing considers identity, health, and capability
 
-Routing resolves the requested model, the channel's models, availability, quota, and optional compatible candidates. Runtime failures and recovery are observed per model so one exhausted model does not automatically disable unrelated ones. Authorization failures affecting the whole channel are handled at channel scope.
+Routing starts with the requested model and its verified aliases, then checks channel health, capabilities and quota. Exhausting a single model’s quota affects that model. An account-wide authorization error affects the channel.
 
-The public local edition selects its own channels only; it does not silently fall back to the official paid marketplace. The official edition's local-first and platform fallback policies form a separate routing layer.
+Local follows your channel order and can share requests across channels with equal priority. The official app places the marketplace in that same list. Marketplace selection rules apply only when a request reaches it.
 
 ### Error classification reads protocol errors, not model answers
 
 The observer reads HTTP status, protocol error objects, streamed error events, and evidence such as `Retry-After`. It distinguishes authorization, quota, capacity, rate limits, unsupported models, and network faults. A model mentioning “rate limit” in an ordinary answer is not classified as a failed request.
 
-Errors retain scope, retry suitability, suggested waiting time, and a cause summary. A transport failure is not proof that upstream execution never happened; switching channels or recovering a connection still follows the retry conditions of the relevant path.
+For a temporary capacity error that is safe to retry, the supplier can try the same channel once more before output begins. A dropped connection alone cannot justify replaying a request that may already have run.
 
 ### Usage and cache accounting preserve provider semantics
 
@@ -394,15 +362,15 @@ Code: [grouped checks](../client/src-tauri/src/supplier/availability.rs), [local
 
 The tool catalog defines protocols, model synchronization, program discovery, and launch behavior. Writers handle JSON, JSON5, TOML, YAML, environment files, or application databases. Adding a tool does not require copying channel execution logic.
 
-The current catalog includes Codex, Claude Code, Claude Desktop, Claude Science, Gemini CLI, GitHub Copilot CLI, Cline CLI, OpenCode, OpenClaw, Goose, Raven, DeepSeek Reasonix, DeepSeek Harness, Pi, Hermes, VS Code, WorkBuddy, Kimi Code, MiMo Code, Qwen Code, Open Science, Open Interpreter, AnythingLLM, Mistral Vibe, Open Design, Vibe-Trading, and ZCode. Available operations depend on each tool's version and configuration interfaces; this is not blanket management of every IDE extension.
+The [tool catalog](../client/src/toolCatalog.ts) lists supported tools and protocols. [Skill installation targets](../client/builtin-skill-tools.json) and [local history sources](../client/session-sources.json) are maintained separately. A tool can provide history even if it cannot install the skill.
 
-### Own only the fields the integration manages
+### Removing a configuration and restoring official defaults
 
 Configuration management records original values, last-applied values, and the owning tool. Unchanged content is not rewritten. Changes use backups, atomic writes, and operation locks.
 
-Unconfiguration uses a three-way comparison: if the current value still matches CONST's last value, restore the original; if the user changed it afterward, preserve their new value. Named providers and marked entries are cleaned up by ownership, leaving unrelated providers, MCP configuration, and other settings intact.
+Remove configuration compares the original value, the value CONST wrote and the current value. It preserves subsequent user edits and unrelated settings.
 
-This is better suited to ongoing use than restoring an entire old file. Ownership also helps avoid duplicate model entries when switching between official and development configurations.
+For Codex, Claude Code, Claude Desktop and Gemini CLI, Restore official defaults also switches the tool back to its official connection. The [tool-specific reset rules](../client/src-tauri/src/tool_config/production/program_runtime.rs) can reset custom endpoints, authentication methods or model selections.
 
 ### Model injection carries more than names
 
@@ -416,11 +384,11 @@ Codex configuration maintains a dedicated provider rather than isolating history
 
 For newer sessions, synchronization updates necessary fields in the current SQLite indexes instead of rewriting indexed conversation JSONL files. Legacy sessions only have their leading provider metadata changed; conversation bodies are preserved. Removal synchronizes to the provider actually restored in config, including conversations created while using CONST, rather than overwriting new history with an old snapshot.
 
-JSONL changes use atomic replacement and read-back checks; each database update uses its own transaction. That does not imply one transaction spanning all databases. Model-catalog injection is a separate option, not a requirement for every Codex user to change how their model list works.
+Codex receives a catalog of available models. CONST preserves the user’s `web_search` setting. Reconfiguring or disconnecting Codex restores any previous value managed by an older version of CONST.
 
 ### Claude and Gemini follow their own configuration conventions
 
-Claude Code manages gateway environment settings, necessary onboarding state, and main/role model choices. Claude Desktop uses its configuration profile. Claude context hints follow the tool's convention rather than treating every tool as an OpenAI SDK client.
+Claude Code stores the gateway address and model choices in its settings. Claude Desktop uses its own configuration profile. Both support separate model choices for Main and individual roles.
 
 Gemini CLI uses a native Gemini Base URL and authentication mode. When launching a tool, CONST can inject the required child-process environment and remove known conflicts without changing system-wide variables or shell startup files.
 
@@ -471,7 +439,7 @@ These are concrete ways to control overhead, not unmeasured throughput or memory
 
 ### Local data has retention limits
 
-Recent calls and aggregate statistics are stored separately. The current detailed-record limit is 500, with a 90-day retention window for daily statistics. Logs rotate by size, time, and file count. Tool backups are deduplicated and retained per file series instead of adding a complete backup whenever the interface opens.
+Recent calls and aggregate statistics are stored separately. Logs rotate by size, age and file count. Tool backups are deduplicated and limited per file.
 
 ### Observe actual latency and failures
 
@@ -503,13 +471,13 @@ Code: [single-instance control](../client/src-tauri/src/instance.rs), [compact c
 
 The repository includes protocol matrices, chunked streaming, tool round trips, resource ownership, config restoration, Codex index migration, LAN authorization, and Local platform-boundary tests. Important cases include multi-turn state, cancellation, terminal error events, and data preservation after unconfiguration.
 
-Mocks establish code behavior, not live verification of every upstream account. Real generation can cost money; metadata refresh and ordinary CI should not conceal paid tests. See [SOURCE](../SOURCE.md) for build and recommended checks.
+Local tests use mock services. Real requests can consume provider quota. The [build guide](../SOURCE.md) includes the verification commands.
 
 ### The public boundary is explicit
 
-Local retains its own upstream access, protocol conversion, tool management, and LAN sharing. Official accounts, the marketplace, remote supply, settlement, and platform request transports are unavailable. The boundary is enforced in config loading/saving and connection entry points, not just by hiding buttons.
+Local supports upstream connections, protocol conversion, tool configuration and LAN sharing. Platform accounts, the marketplace, remote supply and settlement are available only in the official app.
 
-This repository does not include the private server, official release keys, or platform abuse-prevention implementation. Official packages continue to be built in the main repository. Public CI checks the local source instead of publishing another set of official installers.
+This repository provides Local source and commands for running checks on your computer. The official app is built separately and distributed through [Releases](https://github.com/llxisdsh/const-api-public/releases/latest).
 
 A source boundary does not authenticate arbitrary modified programs. Local still visits user-configured URLs, and hosted services must enforce their own authorization rather than rely on clients remaining unmodified.
 

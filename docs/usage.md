@@ -1,99 +1,108 @@
-# CONST API usage guide
+# User guide
 
-[README](../README.md) · [简体中文](usage.zh-CN.md) · [Source build](../SOURCE.md)
+[README](../README.en.md) · [简体中文](usage.zh-CN.md) · [Build Local from source](../SOURCE.md)
 
-This guide covers the desktop app. Marketplace/account features apply only to
-the official download; source builds provide the local edition.
+[Releases](https://github.com/llxisdsh/const-api-public/releases/latest) hosts the official desktop app. Choose the `.exe` for Windows, the `.dmg` for your Mac’s processor or the `.AppImage` for Linux. On macOS, move the app to Applications before opening it.
 
-## Install and start
+Building from source gives you CONST API Local. The setup steps below work in both editions. Only the official app includes the [marketplace and input price limit](#marketplace).
 
-Download an OS-appropriate package from [Releases](https://github.com/llxisdsh/const-api-public/releases/latest),
-or follow the [local source build guide](../SOURCE.md). On macOS, move the app into
-Applications before opening it. Follow OS security prompts only for a download
-you trust; do not disable system protection globally.
+<a id="connections"></a>
+## Connect your first tool
 
-Open the desktop application normally. Closing the window hides it in the tray
-or menu bar; use **Quit** there to stop the gateway. The removed headless/check/help/version
-command-line modes are not supported. The tray launch hint is internal to login startup.
+1. Open Models → Add channel. A channel is a source of models, such as a subscription, an API or a local inference server.
+2. Sign in to the provider or enter its API key, then check that the channel is enabled. Model tests and full checks send real requests and may use your quota.
+3. On the Use page, wait for “API running” and click an installed tool. CONST API configures it on first launch. If the tool was already open, restart it.
 
-## Configure a channel and a tool
+![The Add Model Channel dialog showing account subscriptions and the Custom and LAN sharing tabs](images/supply.png)
 
-1. Under **Models**, add your upstream API key, supported subscription, or local server.
-2. Refresh channel information to discover model metadata. A model test or full
-   check makes inference requests and can consume upstream quota.
-3. Enable the channel. Under **Use**, wait for **Local API · Running**.
-4. Select a tool and apply its configuration, then restart that tool when prompted.
-   Use **Cancel configuration** to restore its previous managed settings.
+<details>
+<summary>Which channels can I add?</summary>
 
-Channel availability and tool support are different: a successful text request
-does not prove support for images, tools, or every Responses feature. Refer to
-channel checks and the final request error.
+- Official lists subscriptions such as OpenAI, Claude, Antigravity and GitHub Copilot, along with APIs such as Gemini, DeepSeek, Azure OpenAI and OpenRouter.
+- Custom accepts compatible API endpoints, including local servers such as Ollama, LM Studio and vLLM.
+- LAN sharing connects to models shared by another computer on your network.
 
-Your provider credentials belong in the channel. The key shown under **Use** is
-the local gateway key and belongs in manually configured tools.
+Available models and features depend on the provider, plan and permissions. Check that your provider permits your intended use. In a source build, Antigravity sign-in and token refresh require [additional OAuth configuration](../SOURCE.md).
 
-Managed setup backs up changed files and preserves unrelated later edits when
-restoring. Do not use the official and local editions to manage the same tool at
-the same time. For Codex, keep its existing home/session directory; do not delete
-session files if changing provider makes history appear missing.
+</details>
 
-## Manual API connection
+<details>
+<summary>Where can I find more tools and change their settings?</summary>
 
-Always copy the current address and key from the app. Default ports are
-`38787` for the official app and `38789` for source builds.
+The Use page includes Codex, Claude Code, Claude Desktop, VS Code, OpenCode, WorkBuddy, Gemini CLI, Cline and TRAE. Click the “+” at the end to show more tools. [Browse the tool catalog](../client/src/toolCatalog.ts)
 
-| Native protocol | Base URL for a source build | Example operation |
+Right-click a tool and select More to see its settings. For example, Claude lets you choose a model for Main and for each role.
+
+Before switching editions, disconnect the tool in the current edition and reconnect it in the other. The action in the right-click menu depends on the tool.
+
+- Remove configuration clears the connection settings managed by CONST.
+- Codex, Claude Code, Claude Desktop and Gemini CLI offer Restore official defaults. This can reset custom gateway or model settings. Back up any settings you want to keep and review the changes in the confirmation dialog.
+
+</details>
+
+Keep CONST API running while you use your tools. Closing the window leaves it in the system tray or menu bar. Choose Quit there to stop the gateway.
+
+## Channel order and model selection
+
+Drag the priority numbers on the Models page. The gateway tries channels in order, using those that can serve the requested model. Drop a local channel onto another channel’s number to give them equal priority and share requests.
+
+Compatible model fallback is off by default. When enabled, it allows a different model from the compatibility list only if the requested model is unavailable. Leave it off if you need a specific model.
+
+<a id="marketplace"></a>
+## Marketplace and price limits
+
+Before you sign in, the official app uses only your own channels. Once signed in, drag the CONST Model Marketplace to the position you want. Marketplace requests pass through the platform and the selected supplier. Provider credentials stay on the supplier’s device.
+
+- Put a subscription above the marketplace to use it first. The marketplace can select your own shared channels below it. Those requests follow marketplace billing rules.
+- The marketplace considers price and service quality. It favors lower offers under similar conditions and tries to keep active conversations on the same channel.
+- Set an input price limit under Use → Settings to skip channels known to exceed it. The limit covers your channels, marketplace offers and fallback models. For your own channels, the app multiplies the reference input price by the channel multiplier. Channels with unknown prices remain eligible, so a limit of 0 can still incur charges.
+- Eligible channels are shared by default when you sign in. Open a channel’s details to change your offer or stop sharing. You can keep using the channel yourself.
+
+Check Use → My usage log for marketplace requests and Account → Billing for charges and earnings. Calls made directly through your own channels appear in Models → My channel logs. Your provider may charge for these calls even though they do not appear on your marketplace bill.
+
+## Built-in skills
+
+Under Use → Settings → Built-in skills, select the skills and tools you want. Reconfigure the tool and start a new chat. The switches only control skill installation and removal. Each skill includes examples and manual setup instructions.
+
+- Web Search can take over when a tool’s own search fails. The search service and any supplier handling the search can see the query.
+- Media generation uses compatible models to create images, video, speech and music. Available operations depend on the channel.
+- Continue across tools finds local conversations by title or keyword in the same project folder. The current model may receive the contents of a conversation you open.
+
+Try opening the same project in another tool and asking it to find a previous discussion.
+
+> Find the Claude Code chat titled "Login timeout" and tell me where we left off.
+
+<a id="api"></a>
+## Connect through the API
+
+Open Use → Connection Guide. Copy the address for your tool’s protocol and the local API key. Enter the provider’s key only in the channel settings. The examples below use Local’s default port, `38789`. The official app defaults to `38787`.
+
+| Protocol | Base URL | Common path |
 | --- | --- | --- |
-| OpenAI | `http://127.0.0.1:38789/v1` | `/models`, `/responses`, `/chat/completions` |
-| Anthropic | `http://127.0.0.1:38789/anthropic` | `/v1/messages` |
-| Gemini | `http://127.0.0.1:38789/gemini` | `/v1beta/models/{model}:generateContent` |
+| OpenAI Responses | `http://127.0.0.1:38789/v1` | `/responses` |
+| OpenAI Chat Completions | `http://127.0.0.1:38789/v1` | `/chat/completions` |
+| Anthropic Messages | `http://127.0.0.1:38789/anthropic` | `/v1/messages` |
+| Gemini | `http://127.0.0.1:38789/gemini` | `/v1/models/{model}:generateContent` |
 
-For example, list models using your local key:
+List models with your local key and copy a model ID from the response. In Windows PowerShell you can use `curl.exe`.
 
 ```sh
 curl http://127.0.0.1:38789/v1/models -H "Authorization: Bearer <local-api-key>"
 ```
 
-On Windows PowerShell, use `curl.exe` if `curl` is an alias. Replace placeholders
-locally, and keep real keys out of shared shell history, screenshots, and issues.
-Use a returned model ID, not a guessed display name. HTTP and supported WebSocket
-operations share the same local port.
+## LAN sharing and data
 
-## Local routing and LAN sharing
+Open Models → LAN sharing, select the models to share and assign a separate key and usage limit to each member. Use the address shown in the panel. The default connection uses HTTP. Keep it on a trusted network and away from the public internet.
 
-Own channels send requests directly to their configured upstream. The local
-edition never falls back to the hosted marketplace. In the official app, local
-priority and compatible-model substitution depend on your settings.
+Data redaction masks recognized access keys, PEM private keys and explicitly labeled contact emails in text before sending it upstream. It does not inspect attachments.
 
-To share locally, open **LAN sharing**, select the allowed models, and create a
-member key and usage limit. Use the address shown in the dialog and allow access
-only from a trusted subnet in your firewall. Local HTTP traffic is not encrypted;
-do not expose the listener to the public Internet.
+## Troubleshooting
 
-## Official Model Marketplace
-
-Sign in to the official app to use or supply marketplace models. Review available
-prices and your route settings before use. Marketplace requests pass through the
-platform and selected supplier; provider credentials remain on the supplying
-machine. Quota, model capabilities, availability, and price can affect selection.
-The public source edition does not include this service.
-
-## Files and troubleshooting
-
-Official data is under `~/.const-api`; local-edition data is under `~/.const-api-local`.
-The directory contains configuration, managed-tool backups and ownership metadata,
-and rolling logs. Provider tokens and imported channel files are sensitive.
-
-| Problem | What to check |
+| Symptom | What to check |
 | --- | --- |
-| Local API is not running | Check the displayed port, conflicts/reserved ports, and recent runtime logs. Restart the app after resolving the cause. |
-| Invalid API key | Use the key from **Use**, not the provider key. Reapply tool configuration after changing the local key. |
-| No model / no usable route | Enable a healthy channel; check its exact model IDs, quota, concurrency, and required capabilities. Refresh metadata after upstream changes. |
-| Tool settings do not take effect | Close the tool fully and reopen it. If needed, cancel its managed configuration, restart in its normal mode, then configure again. |
-| Codex history appears missing | Keep the original session directory. Reapply the intended provider or cancel managed configuration; do not delete history. |
-| A source build asks about platform access | Built-in hosted features are unavailable; use your own upstream channel or the official app. |
+| API stopped | Check the listening address under Use → Settings and whether another process is using the port. |
+| Invalid key | Check the local key. If you changed it, reconfigure and restart the tool. |
+| No available channel | Check the model ID, channel status, quota and required capabilities. Chat support alone does not imply image generation or tool support. |
+| Missing Codex chats | Check that Codex is using its original session directory, then reconfigure Codex through CONST to sync the session index. |
 
-Standard logs are for diagnostics, not prompt/response archiving. An explicitly
-enabled raw-traffic debug build can contain sensitive bodies: never upload those
-logs unreviewed. For bug reports include edition, version, OS, reproduction steps,
-and redacted errors. Do not upload complete account/configuration files.
+The official app stores data in `~/.const-api` and Local uses `~/.const-api-local`. Both directories can contain credentials and tool backups. When [reporting an issue](https://github.com/llxisdsh/const-api-public/issues), include your edition, version, OS, steps to reproduce and a redacted error. Keep the full directory private.

@@ -1,9 +1,10 @@
 # Build CONST API Local
 
-[简体中文](SOURCE.zh-CN.md) · [README](README.md)
+[简体中文](SOURCE.zh-CN.md) · [README](README.en.md)
 
-This source builds a desktop gateway for your own channels. It does not build
-the platform-enabled application offered in this repository's Releases.
+Build CONST API Local to use your own channels and share them on a LAN.
+For the official app with the Model Marketplace, download an installer from
+[Releases](https://github.com/llxisdsh/const-api-public/releases/latest).
 
 ## Prerequisites
 
@@ -46,17 +47,13 @@ npm run build
 By default, the output is `client/src-tauri/target/release/const-api-local`
 (`const-api-local.exe` on Windows). `npm run build -- --debug` produces a faster
 development build under `target/debug`. A custom `CARGO_TARGET_DIR` changes
-these locations. The build uses `--no-bundle`: it does not create an installer,
-updater artifact, or GitHub release. This repository provides source only and
-runs no hosted build; packaging and signing are the builder's responsibility.
+these locations. The build uses `--no-bundle` and produces an executable.
+If you need an installer or signed package for Local, build it separately.
 
-The application needs a graphical session. Launch it normally; use the tray or
-menu-bar **Quit** action to stop it. Unsupported legacy CLI modes are not part
-of the interface.
+The application needs a graphical session. To stop it, choose Quit in the
+system tray or menu bar.
 
-## First local request
-
-### Optional Antigravity OAuth configuration
+## Optional Antigravity OAuth configuration
 
 Google OAuth application credentials are deliberately absent from the public
 source. For Antigravity browser sign-in and token refresh, supply compatible
@@ -72,12 +69,12 @@ be refreshed. Other API channels do not need these values. A compatible client
 registration and upstream entitlement are still required; an arbitrary Google
 OAuth project is not guaranteed to grant Antigravity access.
 
-### Configure your first channel
+## Configure your first channel
 
 1. Add an API, supported subscription, or local model channel.
 2. Refresh its model metadata, choose a model, and run a model test if needed.
    Tests can incur provider charges.
-3. Enable the channel. Open **Use**, wait for the local API to start, and configure
+3. Enable the channel. Open Use, wait for the local API to start, and configure
    a tool or copy the displayed URL and local key.
 4. Use an actual model ID from the local model list. Do not put the upstream
    provider key in your tool's local-gateway configuration.
@@ -86,9 +83,9 @@ Default data directory: `~/.const-api-local`. Default API: `127.0.0.1:38789`.
 Application ID: `xin.const.api.local`. The official application uses a different
 directory, ID, executable, and default port.
 
-Do not let both editions manage the same external tool configuration at once.
-Cancel managed setup in the current edition before configuring the other one;
-back up important tool settings and session data.
+Use one edition at a time to configure each tool. Before switching, back up
+your settings and sessions, then disconnect the tool in the current edition.
+If the menu offers Restore official defaults, check which settings it will reset.
 
 ## Checks
 
@@ -129,10 +126,9 @@ Snapshots are synchronized one way from the main private repository.
 it does not include private history. The manifest is provenance metadata, not a
 runtime authorization credential or signed release attestation.
 
-Official installers are still built and published through the existing private
-pipeline. This repository contains source only: it has no hosted CI, does not
-build or package applications, and never publishes update feeds. Accepted
-contributions are integrated upstream before a new snapshot is exported.
+The official app is built separately and published in this repository's Releases.
+Local is distributed as source. Run checks locally before submitting a change.
+Accepted contributions are integrated upstream before the next source export.
 
 Write commit subjects and bodies in English in this public repository.
 
