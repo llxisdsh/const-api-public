@@ -63,9 +63,30 @@ fn responses_channel_route(
         (protocol, "local_subscription_adapter")
     };
     Ok(ResponsesChannelRoute::Adapted {
-        upstream_owns_responses: protocol == ProtocolKind::OpenAiResponses,
+        // OpenCode Console accepts the Responses format but does not store
+        // responses. An ID from another connection cannot be resolved there.
+        upstream_owns_responses: protocol == ProtocolKind::OpenAiResponses
+            && channel.source_driver() != crate::source_driver::SourceDriverId::OpencodeConsole,
         local_reason,
     })
+}
+
+fn prepare_adapted_supplier_turn(
+    history: &mut ResponsesWebsocketBridgeState,
+    frame: JsonValue,
+    upstream_owns_responses: bool,
+) -> std::result::Result<ResponsesWebsocketBridgeRequest, (&'static str, &'static str)> {
+    if !upstream_owns_responses {
+        if !frame["conversation"].is_null() {
+            return Err(("unsupported_conversation", "This channel requires the conversation input in the request."));
+        }
+        if frame["previous_response_id"].as_str().map(str::trim).filter(|id| !id.is_empty())
+            .is_some_and(|id| Some(id) != history.last_response_id.as_deref())
+        {
+            return Err(("previous_response_not_found", "Previous response is unavailable on this connection. Retry with complete input."));
+        }
+    }
+    history.prepare(frame)
 }
 
 async fn run_adapted_supplier_responses(
@@ -133,16 +154,7 @@ async fn run_adapted_supplier_responses(
         };
         let request = validate_response_create_frame(text).and_then(|mut frame| {
             if let Some(model) = model { frame["model"] = model.into(); }
-            if !upstream_owns_responses {
-                if !frame["conversation"].is_null() {
-                    return Err(("unsupported_conversation", "This channel requires the conversation input in the request."));
-                }
-                if frame["previous_response_id"].as_str().filter(|id| !id.is_empty())
-                    .is_some_and(|id| Some(id) != history.last_response_id.as_deref()) {
-                    return Err(("previous_response_not_found", "Previous response is unavailable on this connection. Retry with complete input."));
-                }
-            }
-            history.prepare(frame)
+            prepare_adapted_supplier_turn(&mut history, frame, upstream_owns_responses)
         });
         match request {
             Err((code, message)) => {
@@ -189,7 +201,10 @@ async fn run_adapted_supplier_responses(
                     biased;
                     result = Box::pin(turn.execute(client, config, message)) => {
                         match result {
-                            Ok(capture) => history.commit(submitted_input, reusable_history, capture),
+                            Ok(mut capture) => {
+                                capture.stored &= upstream_owns_responses;
+                                history.commit(submitted_input, reusable_history, capture);
+                            }
                             Err(error) => turn.fail(502, "supplier_stream_error", &error.to_string()).await?,
                         }
                         continue;
@@ -401,7 +416,9 @@ impl AdaptedResponsesTurn<'_> {
                                 json!({"type":"upstream_error","code":metadata.get("error_kind"),
                                     "message":detail.as_deref().unwrap_or("The supplier rejected the request.")})
                             });
-                        json!({"type":"error","status":status,"error":error})
+                        let mut frame = json!({"type":"error","status":status,"error":error});
+                        attach_bridge_retry_after(&mut frame, wire.header_utf8("retry-after").ok().flatten());
+                        frame
                     } else {
                         responses_websocket_buffered_terminal(response)?
                     };
@@ -440,6 +457,26 @@ impl AdaptedResponsesTurn<'_> {
 #[cfg(test)]
 mod responses_channel_execution_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn adapted_relay_preserves_rate_limit_backoff_without_supplier_headers() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("retry-after", "7".parse().unwrap());
+        headers.insert("set-cookie", "fixture".parse().unwrap());
+        let payload = crate::surface_wire::http_response_payload(
+            429, &headers, br#"{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}"#
+        ).unwrap();
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        sender.send(SupplierMessage { id: "fixture".into(), kind: "http_response".into(), payload, output_credit: None }).await.unwrap();
+        let mut turn = AdaptedResponsesTurn {
+            id: "fixture", turn_id: Some("turn"), model: Some("model"), sequence: 0, outbound: &sender,
+        };
+        let (capture, terminal, _) = turn.relay(receiver).await.unwrap();
+        assert!(!capture.completed);
+        assert_eq!(terminal.value["status"], 429);
+        assert_eq!(terminal.value["error"]["code"], "rate_limit_exceeded");
+        assert_eq!(terminal.value["headers"], json!({"retry-after":"7"}));
+    }
 
     #[tokio::test]
     async fn adapted_relay_keeps_provider_terminal_and_discards_unconfirmed_success() {
@@ -514,6 +551,38 @@ mod responses_channel_execution_tests {
     }
 
     #[test]
+    fn opencode_responses_replay_only_known_history_and_request_full_input_on_miss() {
+        let mut channel =
+            channel_from_supplier("opencode".into(), &default_supplier_config());
+        let driver = crate::source_driver::SourceDriverId::OpencodeConsole;
+        channel.set_source_driver(driver);
+        channel.surface_bindings =
+            crate::source_driver_surface_bindings(driver, "http://127.0.0.1:1");
+        let ResponsesChannelRoute::Adapted { upstream_owns_responses, .. } =
+            responses_channel_route(&channel, Some("openai_responses"), &Default::default()).unwrap()
+        else { panic!("expected HTTP bridge") };
+        let mut history = ResponsesWebsocketBridgeState::default();
+        let follow = json!({"type":"response.create","previous_response_id":"resp_a","input":"next"});
+        assert!(matches!(
+            prepare_adapted_supplier_turn(&mut history, follow.clone(), upstream_owns_responses),
+            Err(("previous_response_not_found", _))
+        ));
+        let ResponsesWebsocketBridgeRequest::Http { body, .. } =
+            prepare_adapted_supplier_turn(&mut history, follow.clone(), true).unwrap()
+        else { panic!("expected passthrough") };
+        assert_eq!(serde_json::from_slice::<JsonValue>(&body).unwrap()["previous_response_id"], "resp_a");
+
+        history.last_response_id = Some("resp_a".into());
+        history.history = vec![json!({"role":"assistant","content":"earlier"})];
+        let ResponsesWebsocketBridgeRequest::Http { body, .. } =
+            prepare_adapted_supplier_turn(&mut history, follow, upstream_owns_responses).unwrap()
+        else { panic!("expected replay") };
+        let request: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert!(request.get("previous_response_id").is_none());
+        assert_eq!(request["input"], json!([{"role":"assistant","content":"earlier"},{"role":"user","content":"next"}]));
+    }
+
+    #[test]
     fn selected_protocol_uses_the_channels_existing_generation_adapter() {
         let headers = reqwest::header::HeaderMap::new();
         for driver in crate::source_driver::ALL_SOURCE_DRIVER_IDS {
@@ -530,7 +599,8 @@ mod responses_channel_execution_tests {
                 responses_channel_route(&channel, Some(protocol.as_str()), &headers).unwrap();
             assert!(
                 matches!(route, ResponsesChannelRoute::Adapted { upstream_owns_responses, .. }
-                if upstream_owns_responses == (protocol == ProtocolKind::OpenAiResponses)),
+                if upstream_owns_responses == (protocol == ProtocolKind::OpenAiResponses
+                    && driver != crate::source_driver::SourceDriverId::OpencodeConsole)),
                 "{driver:?}"
             );
         }

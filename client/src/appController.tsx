@@ -6037,7 +6037,6 @@ export function useAppController({
     localGeminiBaseUrl,
     channels,
     savedChannels,
-    priorityChannels,
     pendingPriorities,
     pendingPlatformPriority: pendingPriorities?.[PLATFORM_MARKET_PRIORITY_ID],
     priorityReorderDisabled: configActionBusy || selectedChannelHasChanges || selectedChannelBusy || Boolean(supplierChannelOperation),

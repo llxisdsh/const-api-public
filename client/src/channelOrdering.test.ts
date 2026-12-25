@@ -88,10 +88,10 @@ describe("dragging local priority groups", () => {
     expect(prioritiesForChannelDrop(channels, "deleted", { kind: "join", channelId: "a" })).toEqual({});
     expect(prioritiesForChannelDrop(channels, "d", { kind: "insert", beforeChannelId: "deleted" })).toEqual({});
   });
-  test("includes hidden peers and normalizes large valid priorities", () => {
-    const all = [...channels, { id: "hidden", local_priority: 2 }];
+  test("moves the whole peer tier and normalizes large valid priorities", () => {
+    const all = [...channels, { id: "peer", local_priority: 2 }];
     expect(prioritiesForChannelDrop(all, "d", { kind: "insert", beforeChannelId: "c" }))
-      .toEqual({ d: 2, c: 3, hidden: 3 });
+      .toEqual({ d: 2, c: 3, peer: 3 });
     const extreme = [{ id: "a", local_priority: 1 }, { id: "b", local_priority: MAX_LOCAL_PRIORITY }, { id: "c", local_priority: MAX_LOCAL_PRIORITY }];
     const edits = prioritiesForChannelDrop(extreme, "a", { kind: "insert", beforeChannelId: null });
     expect(edits).toEqual({ b: 1, c: 1, a: 2 });
@@ -141,8 +141,7 @@ describe("unified Model Marketplace priority row", () => {
 
   test("omits platform row when signed out or in Local edition", () => {
     const model = buildModelMarketPriorityItems({
-      allLocal: local,
-      visibleLocal: local,
+      visibleLocal: local.map((channel) => ({ ...channel, local_priority: channel.local_priority + 1 })),
       includePlatformMarket: false,
       platformEnabled: true,
       persistedPlatformPriority: undefined,
@@ -155,9 +154,65 @@ describe("unified Model Marketplace priority row", () => {
     ]);
   });
 
+  test("swapping local channels while signed out keeps the hidden marketplace in its slot", () => {
+    const channels = [
+      { id: "a", local_priority: 2, enabled: true },
+      { id: "b", local_priority: 4, enabled: true },
+      { id: "c", local_priority: 5, enabled: true },
+    ];
+    const options = { persistedPlatformPriority: 3, platformEnabled: true, preferLocalSupply: true };
+    const { displayItems } = buildModelMarketPriorityItems({
+      ...options, visibleLocal: channels, includePlatformMarket: false,
+    });
+    const move = prioritiesForChannelDrop(displayItems, "c", { kind: "insert", beforeChannelId: "b" });
+    const patch = finalizePrioritySavePatch(displayItems, channels, 3, move, false);
+    const reopened = buildModelMarketPriorityItems({
+      ...options, visibleLocal: applyLocalPriorities(channels, patch), includePlatformMarket: true,
+      persistedPlatformPriority: patch[PLATFORM_MARKET_PRIORITY_ID] ?? options.persistedPlatformPriority,
+    });
+    expect(reopened.displayItems.map((item) => item.id)).toEqual(["a", PLATFORM_MARKET_PRIORITY_ID, "c", "b"]);
+  });
+
+  test("a signed-out merge and immediate split preserve which tiers precede the marketplace", () => {
+    const channels = [
+      { id: "a", local_priority: 1, enabled: true },
+      { id: "b", local_priority: 2, enabled: true },
+      { id: "c", local_priority: 4, enabled: true },
+    ];
+    const options = {
+      includePlatformMarket: false, platformEnabled: true, persistedPlatformPriority: 3, preferLocalSupply: true,
+    };
+    const { displayItems } = buildModelMarketPriorityItems({ ...options, visibleLocal: channels });
+    const join = prioritiesForChannelDrop(displayItems, "b", { kind: "join", channelId: "a" });
+    const pending = finalizePrioritySavePatch(displayItems, channels, 3, join, false);
+    expect(pending).toEqual({ b: 1, [PLATFORM_MARKET_PRIORITY_ID]: 2, c: 3 });
+    const merged = buildModelMarketPriorityItems({ ...options, visibleLocal: applyLocalPriorities(channels, pending) });
+    const split = prioritiesForChannelDrop(merged.displayItems, "b", { kind: "insert", beforeChannelId: "c" });
+    expect(finalizePrioritySavePatch(merged.displayItems, channels, 3, split, false, pending))
+      .toEqual({ b: 2, [PLATFORM_MARKET_PRIORITY_ID]: 3, c: 4 });
+  });
+
+  test("compares saved and pending market ranks before compacting tied local priorities", () => {
+    const options = {
+      visibleLocal: [
+        { id: "a", local_priority: 2, enabled: true },
+        { id: "b", local_priority: 5, enabled: true },
+        { id: "c", local_priority: 5, enabled: true },
+      ],
+      includePlatformMarket: true, platformEnabled: true, persistedPlatformPriority: 5, preferLocalSupply: true,
+    };
+    const saved = buildModelMarketPriorityItems(options);
+    expect(saved.displayItems.map((item) => [item.id, item.local_priority])).toEqual([
+      ["a", 1], [PLATFORM_MARKET_PRIORITY_ID, 2], ["b", 3], ["c", 3],
+    ]);
+    const pending = buildModelMarketPriorityItems({ ...options, pendingPlatformPriority: 2 });
+    expect(pending.displayItems.map((item) => [item.id, item.local_priority])).toEqual([
+      [PLATFORM_MARKET_PRIORITY_ID, 1], ["a", 2], ["b", 3], ["c", 3],
+    ]);
+  });
+
   test("places platform after local channels for legacy prefer_local_supply=true and before for false", () => {
     const localFirst = buildModelMarketPriorityItems({
-      allLocal: local,
       visibleLocal: local,
       includePlatformMarket: true,
       platformEnabled: true,
@@ -171,7 +226,6 @@ describe("unified Model Marketplace priority row", () => {
     ]);
 
     const cloudFirst = buildModelMarketPriorityItems({
-      allLocal: local,
       visibleLocal: local,
       includePlatformMarket: true,
       platformEnabled: true,
@@ -202,20 +256,19 @@ describe("unified Model Marketplace priority row", () => {
   test("finalizePrioritySavePatch persists platform_priority and resolves legacy visual shifts without collisions", () => {
     // Legacy cloud-first: persisted local [sub:1, openrouter:2], displayed [market:1, sub:2, openrouter:3].
     const cloudFirst = buildModelMarketPriorityItems({
-      allLocal: local,
       visibleLocal: local,
       includePlatformMarket: true,
       platformEnabled: true,
       persistedPlatformPriority: undefined,
       preferLocalSupply: false,
     });
-    const dropPatch = prioritiesForChannelDrop(cloudFirst.allItems, "sub", {
+    const dropPatch = prioritiesForChannelDrop(cloudFirst.displayItems, "sub", {
       kind: "insert",
       beforeChannelId: PLATFORM_MARKET_PRIORITY_ID,
     });
     expect(dropPatch).toEqual({ sub: 1, [PLATFORM_MARKET_PRIORITY_ID]: 2 });
     const finalized = finalizePrioritySavePatch(
-      cloudFirst.allItems,
+      cloudFirst.displayItems,
       local,
       undefined,
       dropPatch,
@@ -234,38 +287,76 @@ describe("unified Model Marketplace priority row", () => {
       { id: "b", local_priority: 1, enabled: true },
     ];
     const tiedModel = buildModelMarketPriorityItems({
-      allLocal: tiedLocal,
       visibleLocal: tiedLocal,
       includePlatformMarket: true,
       platformEnabled: true,
       persistedPlatformPriority: undefined,
       preferLocalSupply: true,
     });
-    const splitDrop = prioritiesForChannelDrop(tiedModel.allItems, "b", {
+    const splitDrop = prioritiesForChannelDrop(tiedModel.displayItems, "b", {
       kind: "insert",
       beforeChannelId: null,
     });
     expect(splitDrop).toEqual({ b: 3 });
-    expect(finalizePrioritySavePatch(tiedModel.allItems, tiedLocal, undefined, splitDrop, true)).toEqual({
+    expect(finalizePrioritySavePatch(tiedModel.displayItems, tiedLocal, undefined, splitDrop, true)).toEqual({
       b: 3,
       [PLATFORM_MARKET_PRIORITY_ID]: 2,
     });
   });
 
-  test("displays Model Marketplace as priority 1 when only hidden placeholder local channels exist", () => {
-    const placeholder = [{ id: "channel-1", local_priority: 1, enabled: false }];
+  test("displays the marketplace as priority 1 when no local channels are visible", () => {
     const fresh = buildModelMarketPriorityItems({
-      allLocal: placeholder,
       visibleLocal: [],
       includePlatformMarket: true,
       platformEnabled: true,
-      persistedPlatformPriority: undefined,
+      persistedPlatformPriority: 2,
       preferLocalSupply: true,
     });
     expect(fresh.platformPriority).toBe(1);
     expect(fresh.displayItems.map((item) => [item.id, item.local_priority])).toEqual([
       [PLATFORM_MARKET_PRIORITY_ID, 1],
     ]);
+  });
+
+  test("numbers visible tiers from one before and after moving the marketplace past a tied tier", () => {
+    const placeholder = {
+      id: "channel-1", name: "Local Supplier", source_driver: "custom_endpoint",
+      created_at_unix_ms: 0, local_priority: 1, enabled: false,
+    };
+    const channels = [
+      placeholder,
+      { id: "agy", local_priority: 2, enabled: true },
+      { id: "peer", local_priority: 2, enabled: true },
+      { id: "backup", local_priority: 9, enabled: false },
+    ];
+    const model = buildModelMarketPriorityItems({
+      visibleLocal: channelsVisibleInModelMarket(channels, false),
+      includePlatformMarket: true,
+      platformEnabled: true,
+      persistedPlatformPriority: 3,
+      preferLocalSupply: true,
+    });
+    expect(model.displayItems.map((item) => [item.id, item.local_priority])).toEqual([
+      ["agy", 1], ["peer", 1], [PLATFORM_MARKET_PRIORITY_ID, 2], ["backup", 3],
+    ]);
+    expect(model.platformPriority).toBe(2);
+    const move = prioritiesForChannelDrop(model.displayItems, PLATFORM_MARKET_PRIORITY_ID, {
+      kind: "insert", beforeChannelId: "agy",
+    });
+    const patch = finalizePrioritySavePatch(model.displayItems, channels, 3, move, true);
+    expect(patch).not.toHaveProperty(placeholder.id);
+    const saved = applyLocalPriorities(channels, patch);
+    const reopened = buildModelMarketPriorityItems({
+      visibleLocal: channelsVisibleInModelMarket(saved, false),
+      includePlatformMarket: true,
+      platformEnabled: true,
+      persistedPlatformPriority: patch[PLATFORM_MARKET_PRIORITY_ID],
+      preferLocalSupply: true,
+    });
+    expect(reopened.displayItems.map((item) => [item.id, item.local_priority])).toEqual([
+      [PLATFORM_MARKET_PRIORITY_ID, 1], ["agy", 2], ["peer", 2], ["backup", 3],
+    ]);
+    expect(reopened.platformPriority).toBe(1);
   });
 
   test("finalizePrioritySavePatch overwrites in-flight pending priorities to prevent collisions and dropped reverts", () => {

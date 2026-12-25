@@ -245,14 +245,23 @@ impl ProtocolAdapter for GeminiNativeAdapter {
     ) -> Result<Value, AdapterError> {
         ensure_encoding_plan(plan, ProtocolKind::GeminiNative)?;
         if let Some(error) = super::buffered_response_error(ProtocolKind::GeminiNative, response)? {
-            return Ok(json!({
+            let mut body = json!({
                 "error": {
                     "code": error.details.as_ref().and_then(|details| details.get("http_code")).and_then(Value::as_u64).unwrap_or(500),
                     "message": error.message,
                     "status": error.provider_code.clone().unwrap_or_else(|| error.code.clone()),
-                    "details": error.details,
                 }
-            }));
+            });
+            // The wire format expects an array of google.rpc details. Keep
+            // our internal HTTP code and other providers' object fields out.
+            if let Some(details) = error
+                .details
+                .as_ref()
+                .and_then(|v| v.get("details").unwrap_or(v).as_array())
+            {
+                body["error"]["details"] = json!(details);
+            }
+            return Ok(body);
         }
         let model = response.model.as_deref().unwrap_or_default();
         let mut candidate = json!({

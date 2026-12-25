@@ -483,7 +483,7 @@ fn responses_websocket_terminal_metadata_from_value(
             Some(code) if crate::upstream_failure::responses_spend_limit_code(code) => 429,
             Some("bio_policy" | "misalignment_policy_violation" | "cyber_policy") => 403,
             Some("server_is_overloaded" | "policy_capacity_unavailable" | "websocket_connection_limit_reached") => 503,
-            Some("context_length_exceeded" | "invalid_request_error" | "previous_response_not_found" | "content_policy_violation") => 400,
+            Some("context_length_exceeded" | "output_limit_exceeded" | "invalid_request_error" | "previous_response_not_found" | "content_policy_violation") => 400,
             _ => default_status,
         });
     let provider_request_id = bounded_websocket_diagnostic_value(
@@ -1275,7 +1275,7 @@ fn select_responses_websocket_local_route(
     {
         return ResponsesWebsocketLocalRoute::Unavailable;
     }
-    let mut prices = InputPriceBlockTracker::for_request(
+    let mut prices = RouteBlockTracker::for_request(
         config, &warp::http::Method::POST, "/v1/responses", first_body,
     );
     let owned = match select_resource_owned_local_channel(
@@ -1423,7 +1423,7 @@ fn responses_websocket_has_after_platform_exact_local_route(
         None,
         &excluded,
         &excluded,
-        &mut InputPriceBlockTracker::for_request(
+        &mut RouteBlockTracker::for_request(
             config, &warp::http::Method::POST, "/v1/responses", first_body,
         ),
     )
@@ -2647,7 +2647,9 @@ pub(crate) async fn run_supplier_responses_duplex(
                     upstream_sender.set_close_reason("upstream_eof");
                     return Err(anyhow!("Responses WebSocket upstream closed unexpectedly"));
                 };
-                let failure_reason = if retry_write_failed { "upstream_send_failed" } else { "upstream_read_error" };
+                let failure_reason = |error: &anyhow::Error| {
+                    if retry_write_failed { "upstream_send_failed" } else { responses_ws_read_close_reason(error) }
+                };
                 let upstream = match upstream {
                     Ok(upstream) => upstream,
                     Err(error) if active_turn_id.is_some() => {
@@ -2656,6 +2658,7 @@ pub(crate) async fn run_supplier_responses_duplex(
                         } else {
                             supplier_duplex_terminal_error_payload(&format!("{error:#}"), 502)
                         };
+                        let failure_reason = failure_reason(&error);
                         upstream_sender.set_close_reason(failure_reason);
                         upstream_sender.attach(&mut payload);
                         payload.entry("upstream_close_reason".to_string()).or_insert(failure_reason.into());
@@ -2689,7 +2692,7 @@ pub(crate) async fn run_supplier_responses_duplex(
                         return Ok(());
                     }
                     Err(error) => {
-                        upstream_sender.set_close_reason(failure_reason);
+                        upstream_sender.set_close_reason(failure_reason(&error));
                         return Err(error.into());
                     }
                 };
@@ -3183,7 +3186,7 @@ fn bound_responses_price_rejection(
 ) -> Option<String> {
     config.max_input_price_usd_per_1m?;
     let channel = config.channels.iter().find(|channel| channel.id == bound.id).unwrap_or(bound);
-    let mut prices = InputPriceBlockTracker::for_request(
+    let mut prices = RouteBlockTracker::for_request(
         config, &warp::http::Method::POST, "/v1/responses", body,
     );
     prices.allows_local(channel, model);
@@ -4846,7 +4849,7 @@ fn select_native_duplex_channel(
         Cow::Borrowed("the native duplex route is not available in this client build"),
     ))?;
 
-    let mut prices = InputPriceBlockTracker::new(config, "realtime", "standard", 0);
+    let mut prices = RouteBlockTracker::new(config, "realtime", "standard", 0);
     let price_error = |message| ("input_price_limit_exceeded", Cow::Owned(message));
     if let Some(owner_channel_id) = owner_channel_id {
         let selected = local_channels(config).find(|channel| {
@@ -5971,6 +5974,12 @@ async fn run_responses_websocket_http_bridge(
                 .await;
                 let response = match response {
                     Ok(response) => response,
+                    Err(error) if matches!(
+                        crate::channel_executor::channel_execution_error_code(&error),
+                        Some("context_length_exceeded" | "output_limit_exceeded")
+                    ) => {
+                        proxy_execution_error_response(&error)
+                    }
                     Err(error) => {
                         if send_responses_websocket_status_error(
                             &mut client_sender,
@@ -6040,6 +6049,39 @@ fn responses_websocket_bridge_headers(
     headers
 }
 
+// Codex looks at the nested code before deciding whether to compact or
+// resubmit full history. Only carry structured error fields and Retry-After.
+fn responses_bridge_error_frame(status: StatusCode, headers: &warp::http::HeaderMap, body: &[u8]) -> serde_json::Value {
+    let value = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+    let error = &value["error"];
+    let code = bounded_websocket_diagnostic_value(error.get("code"))
+        .or_else(|| headers.get("x-const-error-code")?.to_str().ok().and_then(bounded_websocket_diagnostic_string))
+        .unwrap_or_else(|| "http_bridge_upstream_error".into());
+    let message = error.get("message").or_else(|| value.get("detail"))
+        .and_then(serde_json::Value::as_str)
+        .map(std::borrow::Cow::Borrowed)
+        .unwrap_or_else(|| String::from_utf8_lossy(body));
+    let mut frame = serde_json::json!({
+        "type": "error", "status":status.as_u16(),
+        "error": {
+            "type": bounded_websocket_diagnostic_value(error.get("type")).as_deref()
+                .unwrap_or(if status.is_server_error() { "server_error" } else { "invalid_request_error" }),
+            "code":code, "message":message
+        }
+    });
+    if let Some(param) = bounded_websocket_diagnostic_value(error.get("param")) {
+        frame["error"]["param"] = param.into();
+    }
+    attach_bridge_retry_after(&mut frame, headers.get("retry-after").and_then(|v| v.to_str().ok()));
+    frame
+}
+
+fn attach_bridge_retry_after(frame: &mut serde_json::Value, delay: Option<&str>) {
+    if let Some(delay) = delay.filter(|s| !s.is_empty() && s.len() <= 64) {
+        frame["headers"] = serde_json::json!({"retry-after":delay});
+    }
+}
+
 async fn forward_responses_websocket_bridge_response(
     response: warp::reply::Response,
     client_sender: &mut futures_util::stream::SplitSink<warp::ws::WebSocket, warp::ws::Message>,
@@ -6047,25 +6089,10 @@ async fn forward_responses_websocket_bridge_response(
 ) -> Option<(ResponsesWebsocketBridgeCapture, Option<serde_json::Value>)> {
     let status = response.status();
     if !status.is_success() {
-        let body = response.into_body().collect().await.ok()?.to_bytes();
-        let message = serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|value| {
-                value
-                    .pointer("/error/message")
-                    .or_else(|| value.get("detail"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| String::from_utf8_lossy(&body).to_string());
-        send_responses_websocket_status_error(
-            client_sender,
-            status.as_u16(),
-            "http_bridge_upstream_error",
-            &message,
-        )
-        .await
-        .ok()?;
+        let (parts, body) = response.into_parts();
+        let bytes = body.collect().await.ok()?.to_bytes();
+        let frame = responses_bridge_error_frame(status, &parts.headers, &bytes);
+        client_sender.send(warp::ws::Message::text(frame.to_string())).await.ok()?;
         return Some((ResponsesWebsocketBridgeCapture::default(), None));
     }
 
@@ -6969,6 +6996,24 @@ mod responses_websocket_tests {
         assert_eq!(counts.by_route.get(route).copied().unwrap_or(0), 0);
         drop(counts);
         lease.close(); // also safe when Drop runs after the socket actor
+    }
+
+    #[test]
+    fn websocket_http_bridge_preserves_recovery_codes_and_only_retry_after() {
+        let mut headers = warp::http::HeaderMap::new();
+        headers.insert("retry-after", "12".parse().unwrap());
+        headers.insert("set-cookie", "fixture".parse().unwrap());
+        for code in ["context_length_exceeded", "output_limit_exceeded", "previous_response_not_found", "invalid_encrypted_content", "rate_limit_exceeded"] {
+            let status = if code == "rate_limit_exceeded" { StatusCode::TOO_MANY_REQUESTS } else { StatusCode::BAD_REQUEST };
+            let body = serde_json::json!({"error":{"code":code,"param":"input","message":"test","type":"invalid_request_error"}});
+            let frame = responses_bridge_error_frame(status, &headers, body.to_string().as_bytes());
+            assert_eq!(frame["status"], status.as_u16());
+            assert_eq!(frame["error"], body["error"]);
+            assert_eq!(frame["headers"], serde_json::json!({"retry-after":"12"}));
+        }
+        let raw = responses_bridge_error_frame(StatusCode::BAD_GATEWAY, &headers, b"failure");
+        assert_eq!(raw["error"]["code"], "http_bridge_upstream_error");
+        assert_eq!(raw["error"]["message"], "failure");
     }
 
     #[test]

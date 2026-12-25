@@ -209,9 +209,9 @@ fn default_model_compatibility_groups() -> Vec<ModelCompatibilityGroupConfig> {
         .collect()
 }
 
-/// Probes only need group membership and order. Use the same effective groups
-/// as routing without materializing the entire model inventory for each check.
-pub(crate) fn probe_compatibility_groups(
+/// Probes and tool menus need the effective groups without materializing the
+/// full model inventory or applying the request-time substitution switch.
+pub(crate) fn effective_compatibility_groups(
     config: Option<&ClientConfig>,
 ) -> Vec<ModelCompatibilityGroupConfig> {
     let saved = config.and_then(cached_local_model_compatibility_profile);
@@ -376,12 +376,12 @@ pub(crate) fn model_compatibility_candidates(
     if !config.allow_model_substitution {
         return Vec::new();
     }
-    let profile = effective_local_model_compatibility_profile(config);
+    let groups = effective_compatibility_groups(Some(config));
     let requested_key = crate::tool_model_metadata::model_identity(requested_model);
     if requested_key.is_empty() {
         return Vec::new();
     }
-    let assigned_group = profile.model_groups.iter().position(|group| {
+    let assigned_group = groups.iter().position(|group| {
         !group.disabled
             && group
                 .models
@@ -389,7 +389,7 @@ pub(crate) fn model_compatibility_candidates(
                 .any(|model| normalize_model_name(model) == requested_key)
     });
     let matched_group = assigned_group.or_else(|| {
-        profile.model_groups.iter().position(|group| {
+        groups.iter().position(|group| {
             !group.disabled
                 && (normalize_model_name(&group.id) == requested_key
                     || group
@@ -403,7 +403,7 @@ pub(crate) fn model_compatibility_candidates(
         })
     });
     if let Some(group_index) = matched_group {
-        return compatibility_group_candidate_chain(&profile.model_groups, group_index)
+        return compatibility_group_candidate_chain(&groups, group_index)
             .into_iter()
             .filter_map(|model| {
                 if normalize_model_name(&model) == requested_key {
@@ -1854,6 +1854,40 @@ mod tests {
     }
 
     #[test]
+    fn claude_picker_rejects_non_catalog_additions_and_matching_only_entries() {
+        let mut config = profile_config(vec![
+            ModelCompatibilityGroupConfig {
+                id: "test".into(),
+                models: [
+                    "claude-opus-5-5",
+                    "claude-opus-5-5-high",
+                    "claude-opus-latest",
+                    "claude-custom-42",
+                    "claude-opus-5-5",
+                    "gemini-4-neon",
+                ]
+                .map(String::from)
+                .into(),
+                match_models: vec!["claude-sonnet-5-5".into()],
+                ..Default::default()
+            },
+            ModelCompatibilityGroupConfig {
+                id: "disabled".into(),
+                models: vec!["claude-haiku-5-5".into()],
+                disabled: true,
+                ..Default::default()
+            },
+        ]);
+        for enabled in [false, true] {
+            config.allow_model_substitution = enabled;
+            assert_eq!(
+                crate::tool_model_metadata::claude_picker_models(&config, &[]),
+                ["claude-opus-5-5"]
+            );
+        }
+    }
+
+    #[test]
     fn local_candidates_follow_user_order_after_exact_model() {
         let config = profile_config(vec![ModelCompatibilityGroupConfig {
             id: "frontier".to_string(),
@@ -2385,7 +2419,7 @@ mod tests {
 
         let effective = effective_local_model_compatibility_profile(&config);
         assert_eq!(
-            probe_compatibility_groups(Some(&config)),
+            effective_compatibility_groups(Some(&config)),
             effective.model_groups
         );
         assert_eq!(

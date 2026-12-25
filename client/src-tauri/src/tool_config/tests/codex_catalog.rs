@@ -105,8 +105,7 @@ fn tool_model_discovery_priority_reaches_array_based_tool_writers() {
 fn model_discovery_rules_also_filter_generated_claude_desktop_aliases() {
     let mut config = crate::default_config();
     config.allow_model_substitution = true;
-    let model_ids = ["gpt-5.6-sol".to_string()];
-    let routes = crate::model_compatibility::anthropic_model_routes(&config, &model_ids);
+    let routes = crate::tool_model_metadata::claude_picker_models(&config, &[]);
     assert!(routes.len() > 1);
     let hidden = &routes[0];
     let preferred = &routes[1];
@@ -121,6 +120,48 @@ fn model_discovery_rules_also_filter_generated_claude_desktop_aliases() {
     assert_eq!(injected[0]["name"], preferred.as_str());
     assert!(!injected.iter().any(|entry| entry["name"] == hidden.as_str()));
     assert!(injected.iter().all(|entry| entry.get("const_api").is_none()));
+    let code = claude_code_model_picker_options(&config, &Default::default(), &models).unwrap();
+    assert!(code.iter().map(|e| &e["model"]).eq(injected.iter().map(|e| &e["name"])));
+}
+
+#[test]
+fn claude_pickers_use_only_standard_group_members_with_manual_exceptions() {
+    let mut config = crate::default_config();
+    let models = crate::tool_model_metadata::tool_models_from_ids(&[
+        "claude-opus-5-5-high".into(), "claude-opus-latest".into(),
+        "claude-sonnet-5-5-medium".into(), "anthropic/claude-opus-5-5".into(),
+        "claude-fable-5-1".into(), "gemini-4-neon".into(),
+    ]);
+    let expected: Vec<_> = crate::tool_model_metadata::active_tool_compatibility_groups()
+        .into_iter()
+        .flat_map(|group| group.models)
+        .filter(|id| id.starts_with("claude-"))
+        .collect();
+    assert!(expected.contains(&"claude-opus-5-5".to_string()));
+    for substitution in [false, true] {
+        config.allow_model_substitution = substitution;
+        let desktop = claude_desktop_inference_models(&config, &models);
+        let code = claude_code_model_picker_options(&config, &Default::default(), &models).unwrap();
+        assert!(desktop.iter().map(|e| e["name"].as_str().unwrap()).eq(&expected));
+        assert!(code.iter().map(|e| e["model"].as_str().unwrap()).eq(&expected));
+        let choices = ClaudeModelSettings {
+            main: "claude-opus-5-5-high".into(), opus: "gemini-4-neon".into(),
+            fable: "gemini-4-neon".into(), sonnet: "gemini-4-neon".into(),
+            haiku: "gemini-4-neon".into(),
+        };
+        let code = claude_code_model_picker_options(&config, &choices, &models).unwrap();
+        assert!(code.iter().map(|e| e["model"].as_str().unwrap())
+            .eq(["claude-opus-5-5-high", "opus", "fable", "sonnet", "haiku"]));
+        let map = crate::tool_model_mapping::SLOTS.map(|(slot, _)|
+            (slot.to_string(), if slot == "main" { choices.main.clone() } else { choices.opus.clone() }));
+        let mut profile = serde_json::json!({"inferenceGatewayBaseUrl":"http://127.0.0.1:1/anthropic"});
+        crate::tool_model_mapping::configure_profile(&mut profile, &serde_json::Value::Null,
+            &map.into(), desktop, &models, &config).unwrap();
+        let entries = profile["inferenceModels"].as_array().unwrap();
+        assert_eq!(entries[0]["labelOverride"], "claude-opus-5-5-high");
+        assert_eq!(entries.len(), 5);
+        assert!(entries.iter().all(|row| crate::tool_model_mapping::is_picker_alias(row["name"].as_str().unwrap())));
+    }
 }
 
 #[test]
@@ -159,10 +200,10 @@ fn restricted_injection_preserves_claude_desktop_compatible_models() {
     );
 
     config.allow_model_substitution = false;
-    assert!(
-        claude_desktop_inference_models(&config, &models).is_empty(),
-        "exemption must not enable compatible routing"
-    );
+    let off = claude_desktop_inference_models(&config, &models);
+    assert!(off.iter().map(|e| &e["name"]).eq(injected.iter().map(|e| &e["name"])));
+    assert!(off.iter().all(|e| e["supports1m"] == false));
+    assert!(crate::model_compatibility::model_compatibility_candidates(&config, "claude-haiku-5-5").is_empty());
 }
 
 fn apply_test_codex_catalog(catalog: &serde_json::Value) -> Result<ToolApplyResult> {

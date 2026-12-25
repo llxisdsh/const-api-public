@@ -79,7 +79,7 @@ async fn try_platform_voice_call(
 ) -> Result<PlatformVoiceCallOutcome> {
     let ready = shared.ready_local_channel_ids();
     let model = openai_realtime_call_model_hint(body);
-    let mut prices = InputPriceBlockTracker::new(config, "realtime", "standard", 0);
+    let mut prices = RouteBlockTracker::new(config, "realtime", "standard", 0);
     let local_channel = if request_skips_local(headers) {
         None
     } else {

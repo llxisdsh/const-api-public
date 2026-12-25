@@ -1939,6 +1939,8 @@
             let models = crate::tool_model_metadata::tool_models_from_response(
                 &serde_json::json!({"data":[
                     {"id":"claude-sonnet-4-6","const_api":{"context_tokens":1000000,"output_tokens":128000}},
+                    {"id":"claude-sonnet-5-5","const_api":{"context_tokens":1000000,"output_tokens":128000}},
+                    {"id":"claude-haiku-5-5","const_api":{"context_tokens":200000,"output_tokens":64000}},
                     {"id":"claude-haiku-4-5","const_api":{"context_tokens":200000,"output_tokens":64000}}
                 ]}),
             );
@@ -1973,26 +1975,24 @@
             assert!(written["env"].get("DISABLE_COMPACT").is_none());
             assert!(written["env"].get("CLAUDE_CODE_MAX_CONTEXT_TOKENS").is_none());
             assert_eq!(written["modelSettings"]["claude-sonnet-4-6"]["autoCompactWindow"], 160000);
-            assert_eq!(
-                written["modelPicker"]["options"],
-                serde_json::json!([
-                    {"model":"haiku","label":"Haiku · claude-haiku-4-5"},
-                    {"model":"claude-sonnet-4-6","label":"claude-sonnet-4-6"}
-                ])
-            );
+            let options = written["modelPicker"]["options"].as_array().unwrap();
+            assert_eq!(options[0]["model"], "claude-sonnet-4-6");
+            assert_eq!(options[1], serde_json::json!({"model":"haiku","label":"Haiku · claude-haiku-4-5"}));
+            assert!(!options.iter().any(|e| e["model"] == "claude-haiku-5-5"));
             apply_claude_desktop_config_with_model_info(TOOL_CONFIG_ROOT_URL, "sk-test", &models, &cfg, None)
                 .unwrap();
             let desktop =
                 read_json_or_default(&claude_desktop_paths().profile_path, serde_json::json!({}))
                     .unwrap();
             let entries = desktop["inferenceModels"].as_array().unwrap();
-            assert!(entries.iter().any(|m| m["name"] == "claude-sonnet-4-6"
+            assert!(!entries.iter().any(|m| m["name"] == "claude-sonnet-4-6"));
+            assert!(entries.iter().any(|m| m["name"] == "claude-sonnet-5-5"
                 && m["supports1m"] == true
                 && m.get("prefer1m").is_none()));
             assert!(
                 entries
                     .iter()
-                    .any(|m| m["name"] == "claude-haiku-4-5" && m["supports1m"] == false)
+                    .any(|m| m["name"] == "claude-haiku-5-5" && m["supports1m"] == false)
             );
             assert!(!desktop.to_string().contains("[1m]"));
             let lowered = crate::tool_model_metadata::tool_models_from_response(
@@ -2061,26 +2061,26 @@
                 serde_json::json!({"model":"opus","label":"Opus · gemini-4-neon"}),
                 serde_json::json!({"model":"fable","label":"Fable · gemini-4-neon"}),
                 serde_json::json!({"model":"sonnet","label":"Sonnet · short-gateway"}),
-                serde_json::json!({"model":"claude-haiku-4-5","label":"claude-haiku-4-5"}),
+                serde_json::json!({"model":"claude-haiku-5-5","label":"claude-haiku-5-5"}),
             ]
         );
         let native =
             claude_code_model_picker_options(&cfg, &ClaudeModelSettings::default(), &models).unwrap();
-        assert_eq!(native.len(), 4);
+        assert_eq!(native.len(), crate::tool_model_metadata::claude_picker_models(&cfg, &models).len());
         assert!(native.iter().any(|row| row["label"] == "claude-fable-5-2"));
         assert!(native.iter().all(|row| row["label"].as_str().unwrap().starts_with("claude-")));
         let main_only = ClaudeModelSettings { main: effective.main, ..Default::default() };
         let picker = claude_code_model_picker_options(&cfg, &main_only, &models).unwrap();
         assert_eq!(picker[0], serde_json::json!({"model":"gemini-4-neon","label":"gemini-4-neon"}));
         assert_eq!(picker[1..], native);
-        // A gateway may expose only the selected external model.
+        // Losing native supply must not change the menu or drop the external selection.
         let neon = models.iter().find(|model| model.id == "gemini-4-neon").unwrap();
         let external_only = std::slice::from_ref(neon);
-        assert!(claude_code_model_picker_options(&cfg, &ClaudeModelSettings::default(), external_only)
-            .unwrap().is_empty());
+        assert_eq!(claude_code_model_picker_options(&cfg, &ClaudeModelSettings::default(), external_only)
+            .unwrap(), native);
         assert_eq!(
             claude_code_model_picker_options(&cfg, &main_only, external_only).unwrap(),
-            picker[..1]
+            picker
         );
     }
 
@@ -2101,6 +2101,11 @@
                 .filter(|models| !models.is_empty())
                 .cloned()
                 .expect("initial inference models");
+            let mut legacy = before;
+            legacy["inferenceModels"].as_array_mut().unwrap().push(serde_json::json!({
+                "name":"claude-opus-latest", "labelOverride":"claude-opus-latest", "supports1m":true,
+            }));
+            fs::write(&profile_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
             let mut config = crate::default_config();
             config.tool_model_injection.all_models = false;

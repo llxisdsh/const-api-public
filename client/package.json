@@ -1,6 +1,6 @@
 {
   "name": "const-api-local",
-  "version": "0.1.73",
+  "version": "0.1.74",
   "private": true,
   "type": "module",
   "engines": {
@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "tauri dev",
-    "dev:renderer": "vite",
+    "dev:renderer": "vite --bypass-lock",
     "build": "tauri build --no-bundle",
     "build:renderer": "vite build",
     "typecheck": "tsc --noEmit",

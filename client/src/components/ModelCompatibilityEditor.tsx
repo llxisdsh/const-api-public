@@ -1,7 +1,7 @@
 import { useMemo, useState, type Dispatch, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowDown, ArrowUp, ChevronDown, Lock, Plus, RefreshCw, RotateCcw, Save, Trash2 } from "lucide-react";
-import { DialogBackdrop } from "../DialogBackdrop";
+import { DialogBackdrop, DialogPanel } from "../DialogBackdrop";
 import { ModalCloseButton } from "../ModalCloseButton";
 import { useEscapeDismiss } from "../useEscapeDismiss";
 import type {
@@ -194,16 +194,13 @@ export function ModelCompatibilityEditor({
 
   return (
     <DialogBackdrop aria-labelledby="model-compatibility-title">
-      <div className="modal-panel model-alias-modal compatibility-editor-modal">
+      <DialogPanel className="modal-panel model-alias-modal compatibility-editor-modal" header={
         <div className="section-title-row">
-          <div>
-            <h2 id="model-compatibility-title">{t("modelCompatibility.title")}</h2>
-            <p className="section-hint">
-              {t("modelCompatibility.hint")}
-            </p>
-          </div>
+          <h2 id="model-compatibility-title">{t("modelCompatibility.title")}</h2>
           <ModalCloseButton onClick={onClose} />
         </div>
+      }>
+        <p className="dialog-intro">{t("modelCompatibility.hint")}</p>
 
         {!enabled && (
           <div className="test-result">
@@ -216,7 +213,7 @@ export function ModelCompatibilityEditor({
           <div className="test-result error compatibility-editor-load-error">
             <span>{t("modelCompatibility.unavailable", { error: policy.error || t("modelCompatibility.unknownError") })}</span>
             <button type="button" className="quiet" onClick={() => void onRefresh()}>
-              <RefreshCw size={14} />{t("common.retry")}
+                <RefreshCw size={14} />{t("common.retry")}
             </button>
           </div>
         )}
@@ -430,7 +427,7 @@ export function ModelCompatibilityEditor({
             </div>
           </>
         )}
-      </div>
+      </DialogPanel>
     </DialogBackdrop>
   );
 }

@@ -11,8 +11,11 @@ import type {
   AccountStatus,
   BillingBucket,
   BillingFilters,
+  BillingPage,
   BillingRecord,
+  BillingStatement,
   BillingSummary,
+  BillingTotals,
 } from "./accountTypes";
 import { keepPreviousIfStructurallyEqual } from "../stateSnapshots";
 import {
@@ -21,6 +24,10 @@ import {
 } from "../refreshPolicy";
 
 type AppliedBillingFilters = Pick<BillingFilters, "direction" | "status" | "model">;
+export type BillingRefreshOptions = RefreshOptions & { pollSignal?: AbortSignal };
+
+const ACTIVE_BILLING_MS = 5_000;
+const IDLE_BILLING_MS = 30_000;
 
 export type BillingErrors = {
   summary: string;
@@ -73,6 +80,8 @@ export type AccountCenterController = {
   billingSummary: BillingSummary | null;
   billingRecords: BillingRecord[];
   billingStats: BillingBucket[];
+  billingTotals?: BillingTotals;
+  billingPollMs?: number;
   overviewSummary: BillingSummary | null;
   overviewRecords: BillingRecord[];
   overviewStats: BillingBucket[];
@@ -89,6 +98,7 @@ export type AccountCenterController = {
   billingNextCursor: string;
   billingOlderArchived: boolean;
   billingLoading: boolean;
+  billingRefreshing: boolean;
   billingTransferAmount: string;
   billingDetail: BillingRecord | null;
   billingDetailId: string;
@@ -126,7 +136,7 @@ export type AccountCenterController = {
     logout(): Promise<void>;
     loadOverview(options?: RefreshOptions): Promise<void>;
     applyBillingFilters(filters: AppliedBillingFilters): Promise<void>;
-    loadBilling(cursor?: string, options?: RefreshOptions): Promise<void>;
+    loadBilling(cursor?: string, options?: BillingRefreshOptions): Promise<void>;
     nextBillingPage(): Promise<void>;
     previousBillingPage(): Promise<void>;
     loadBillingDetail(id: string): Promise<void>;
@@ -177,6 +187,9 @@ export function useAccountCenter({
   const overviewSummary = accountSummary;
   const [billingRecords, setBillingRecords] = useState<BillingRecord[]>([]);
   const [billingStats, setBillingStats] = useState<BillingBucket[]>([]);
+  const [billingTotals, setBillingTotals] = useState<BillingTotals>();
+  const [billingPollMs, setBillingPollMs] = useState<number>();
+  const statement = useRef<{ key: string; page: BillingStatement } | null>(null);
   const [overviewRecords, setOverviewRecords] = useState<BillingRecord[]>([]);
   const [overviewStats, setOverviewStats] = useState<BillingBucket[]>([]);
   const [overviewErrors, setOverviewErrors] = useState<OverviewErrors>({ summary: "", stats: "", recent: "" });
@@ -192,6 +205,7 @@ export function useAccountCenter({
   const [billingNextCursor, setBillingNextCursor] = useState("");
   const [billingOlderArchived, setBillingOlderArchived] = useState(false);
   const [billingListLoading, setBillingListLoading] = useState(false);
+  const [billingRefreshing, setBillingRefreshing] = useState(false);
   const [billingTransferLoading, setBillingTransferLoading] = useState(false);
   const [billingTransferAmount, setBillingTransferAmount] = useState("");
   const [billingDetail, setBillingDetail] = useState<BillingRecord | null>(null);
@@ -205,6 +219,7 @@ export function useAccountCenter({
   const overviewLoadInFlight = useRef<Promise<void> | null>(null);
   const billingListInFlight = useRef<{
     key: string;
+    background: boolean;
     promise: Promise<boolean>;
   } | null>(null);
   const billingTransferInFlight = useRef(false);
@@ -240,17 +255,20 @@ export function useAccountCenter({
   }
 
   function invalidateBillingList() {
+    statement.current = null;
+    setBillingPollMs(undefined);
     billingListGeneration.current += 1;
     billingListInFlight.current = null;
     setBillingListLoading(false);
+    setBillingRefreshing(false);
   }
 
   function clearBillingState() {
-    billingListGeneration.current += 1;
+    invalidateBillingList();
+    setBillingTotals(undefined);
     overviewGeneration.current += 1;
     billingDetailGeneration.current += 1;
     billingMutationGeneration.current += 1;
-    billingListInFlight.current = null;
     overviewLoadInFlight.current = null;
     setAccountSummary(null);
     setBillingRecords([]);
@@ -266,7 +284,6 @@ export function useAccountCenter({
     setBillingCursorHistory([]);
     setBillingNextCursor("");
     setBillingOlderArchived(false);
-    setBillingListLoading(false);
     setBillingTransferLoading(false);
     setBillingTransferAmount("");
     billingTransferInFlight.current = false;
@@ -358,7 +375,9 @@ export function useAccountCenter({
   }
 
   async function initializeStatus() {
-    const policyRequest = refreshRegistrationPolicy();
+    // Registration policy is only needed by the sign-up form. Slow public
+    // discovery must not delay supplier registration after authentication.
+    void refreshRegistrationPolicy();
     // The native runtime restores saved identity without network access. Show
     // it before waiting for refresh; an IPC failure must not block recovery.
     await readStatus().catch(() => undefined);
@@ -368,8 +387,6 @@ export function useAccountCenter({
       // Keep the saved identity visible. Only a successful refresh can start market sharing.
       await readStatus().catch(() => undefined);
       return undefined;
-    } finally {
-      await policyRequest;
     }
   }
 
@@ -590,32 +607,68 @@ export function useAccountCenter({
     direction: billingDirection,
     status: billingStatus,
     model: billingModel,
-  }): Promise<boolean> {
+  }, pollSignal?: AbortSignal): Promise<boolean> {
     if (status.state !== "signed_in") return Promise.resolve(false);
+    const background = pollSignal !== undefined;
     const requestKey = JSON.stringify([
       cursor,
       filters.direction,
       filters.status,
       filters.model,
     ]);
-    if (billingListInFlight.current?.key === requestKey) {
+    if (background && (pollSignal.aborted || billingListInFlight.current || billingTransferInFlight.current)) return Promise.resolve(false);
+    if (billingListInFlight.current?.key === requestKey && !billingListInFlight.current.background) {
       return billingListInFlight.current.promise;
     }
 
     const generation = ++billingListGeneration.current;
-    setBillingListLoading(true);
+    const superseded = () => generation !== billingListGeneration.current || pollSignal?.aborted;
+    if (!background) setBillingListLoading(true);
+    setBillingRefreshing(true);
     const entry = {
       key: requestKey,
+      background,
       promise: Promise.resolve(false),
     };
     entry.promise = (async () => {
+      const request = { ...filters, cursor: cursor || undefined, limit: 30 };
+      const previous = background && statement.current?.key === requestKey ? statement.current.page : undefined;
+      let snapshot: BillingStatement | undefined;
+      let list: Promise<BillingPage>;
+      if (api.billingStatement) {
+        let page: BillingPage | BillingStatement;
+        try {
+          page = await api.billingStatement(request, previous);
+        } catch (error) {
+          if (superseded()) return false;
+          // The combined read also supplies the Funds tab. Keep its retry
+          // available without sending more requests over a failed connection.
+          billingRefreshGate.reset();
+          setBillingPollMs(undefined);
+          const message = accountActionError(error);
+          const code = stableErrorCode(error);
+          setBillingErrors((current) => ({ ...current, list: message, summary: message, stats: message }));
+          setBillingErrorCodes((current) => ({ ...current, list: code, summary: code, stats: code }));
+          return false;
+        }
+        if (superseded()) return false;
+        if (previous && previous === page) {
+          setBillingPollMs((ms) => Math.min(IDLE_BILLING_MS, (ms ?? ACTIVE_BILLING_MS) * 2));
+          return true;
+        }
+        if ("revision" in page) snapshot = page;
+        list = Promise.resolve(page);
+      } else {
+        list = api.billingPage(request);
+      }
+      // A legacy server ignores the opt-in. Keep its full list and only
+      // fetch the missing parts, preserving independent error handling.
       const [summaryResult, pageResult, statsResult] = await Promise.allSettled([
-        api.billingSummary(),
-        api.billingPage({ ...filters, cursor: cursor || undefined, limit: 30 }),
-        api.billingStats(),
+        snapshot?.summary ?? api.billingSummary(), list, snapshot?.totals ?? api.billingStats(),
       ]);
-      if (generation !== billingListGeneration.current) return false;
-
+      if (superseded()) return false;
+      statement.current = snapshot ? { key: requestKey, page: snapshot } : null;
+      setBillingPollMs(snapshot ? ACTIVE_BILLING_MS : undefined);
       const nextErrors = {
         summary: summaryResult.status === "rejected" ? accountActionError(summaryResult.reason) : "",
         list: pageResult.status === "rejected" ? accountActionError(pageResult.reason) : "",
@@ -633,7 +686,11 @@ export function useAccountCenter({
       }
 
       if (summaryResult.status === "fulfilled") setAccountSummary(summaryResult.value);
-      if (statsResult.status === "fulfilled") setBillingStats(statsResult.value);
+      if (statsResult.status === "fulfilled") {
+        const stats = statsResult.value;
+        setBillingStats(Array.isArray(stats) ? stats : []);
+        setBillingTotals(Array.isArray(stats) ? undefined : stats);
+      }
       if (pageResult.status === "fulfilled") {
         setBillingRecords(pageResult.value.items);
         setBillingCursor(cursor);
@@ -645,6 +702,7 @@ export function useAccountCenter({
     })().finally(() => {
       if (billingListInFlight.current === entry) {
         billingListInFlight.current = null;
+        setBillingRefreshing(false);
       }
       if (generation === billingListGeneration.current) {
         setBillingListLoading(false);
@@ -656,13 +714,15 @@ export function useAccountCenter({
 
   async function loadBilling(
     cursor = billingCursor,
-    options: RefreshOptions = {},
+    options: BillingRefreshOptions = {},
   ) {
-    if (options.force && billingListInFlight.current) {
+    if (options.force && billingListInFlight.current && !billingListInFlight.current.background) {
+      const generation = billingListGeneration.current;
       await billingListInFlight.current.promise;
+      if (generation !== billingListGeneration.current) return;
     }
     if ((options.throttle || options.force) && !billingRefreshGate.begin(options)) return;
-    await loadBillingPage(cursor);
+    await loadBillingPage(cursor, undefined, options.pollSignal);
   }
 
   async function applyBillingFilters(filters: AppliedBillingFilters) {
@@ -780,6 +840,8 @@ export function useAccountCenter({
     billingSummary,
     billingRecords,
     billingStats,
+    billingTotals,
+    billingPollMs,
     overviewSummary,
     overviewRecords,
     overviewStats,
@@ -796,6 +858,7 @@ export function useAccountCenter({
     billingNextCursor,
     billingOlderArchived,
     billingLoading,
+    billingRefreshing,
     billingTransferAmount,
     billingDetail,
     billingDetailId,

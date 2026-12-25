@@ -50,34 +50,13 @@ fn prepare_codex_subscription_endpoint_request_with_lite_override(
     request_headers: Option<&reqwest::header::HeaderMap>,
     responses_lite_override: Option<bool>,
 ) -> Result<ReportedSubscriptionDialectAdjustment> {
-    // Codex already emits the ChatGPT subscription dialect. Keep a genuine
-    // first-party payload unchanged except for supplier identity,
-    // missing conversation fields, or an invalid resumed history. Such a reasoning item has only
-    // an rs_* server reference but no encrypted payload; the subscription
-    // endpoint never persisted that reference and explicitly rejects it.
+    // Native HTTP and WebSocket requests share the same history repair. Only
+    // non-native callers need the full public-to-subscription dialect rewrite.
     if crate::codex_identity::codex_request_is_native(request_headers) {
-        let mut adjustment = repair_native_codex_history(body).unwrap_or(SubscriptionDialectAdjustment {
-            body: body.to_string(),
-            actions: Vec::new(),
-        });
-        let scoped = prepare_codex_subscription_body(
-            &config.channel_id, &config.user_agent_profile, &adjustment.body, cache_identity, request_headers,
+        let adjustment = prepare_codex_subscription_adjustment(
+            &config.channel_id, &config.user_agent_profile, body, cache_identity, request_headers,
         )?;
-        if scoped != adjustment.body {
-            adjustment.body = scoped;
-            adjustment.actions.push(SubscriptionDialectAction {
-                code: "codex_subscription_identity_completed",
-                path: "$.client_metadata".to_string(),
-            });
-        }
-        if !adjustment.actions.is_empty() {
-            return report_codex_subscription_adjustment(adjustment, model);
-        }
-        return Ok(ReportedSubscriptionDialectAdjustment {
-            body: body.to_string(),
-            faults: Vec::new(),
-            applied_lite: false,
-        });
+        return report_codex_subscription_adjustment(adjustment, model);
     }
     let (body, pre_continuation_action) = normalize_codex_string_input_before_continuation(body)?;
     let body = if compact {
@@ -120,7 +99,23 @@ pub(crate) fn prepare_codex_subscription_body(
     cache_identity: Option<&str>,
     request_headers: Option<&reqwest::header::HeaderMap>,
 ) -> Result<String> {
+    Ok(prepare_codex_subscription_adjustment(
+        channel_id, user_agent_profile, body, cache_identity, request_headers,
+    )?.body)
+}
+
+fn prepare_codex_subscription_adjustment(
+    channel_id: &str,
+    user_agent_profile: &str,
+    body: &str,
+    cache_identity: Option<&str>,
+    request_headers: Option<&reqwest::header::HeaderMap>,
+) -> Result<SubscriptionDialectAdjustment> {
     let mut value: serde_json::Value = serde_json::from_str(body)?;
+    let mut actions = Vec::new();
+    if crate::codex_identity::codex_request_is_native(request_headers) {
+        repair_native_codex_history(&mut value, &mut actions);
+    }
     let object = value
         .as_object_mut()
         .ok_or_else(|| anyhow!("Codex request must be an object"))?;
@@ -251,6 +246,12 @@ pub(crate) fn prepare_codex_subscription_body(
         );
         changed = true;
     }
+    if changed {
+        actions.push(SubscriptionDialectAction {
+            code: "codex_subscription_identity_completed",
+            path: "$.client_metadata".to_string(),
+        });
+    }
     // Responses output can contain plaintext reasoning from another model.
     // The Codex subscription input schema accepts zero such content parts.
     // Preserve native encrypted state, summaries and stateful item references.
@@ -272,11 +273,12 @@ pub(crate) fn prepare_codex_subscription_body(
             keep
         });
     }
-    if changed {
-        Ok(serde_json::to_string(&value)?)
+    let body = if changed || !actions.is_empty() {
+        serde_json::to_string(&value)?
     } else {
-        Ok(body.to_string())
-    }
+        body.to_string()
+    };
+    Ok(SubscriptionDialectAdjustment { body, actions })
 }
 
 /// Fill absent handshake conversation headers from the already normalized first
@@ -446,187 +448,65 @@ fn codex_subscription_loss_summary(code: &str) -> Option<&'static str> {
     }
 }
 
-fn repair_native_codex_history(body: &str) -> Option<SubscriptionDialectAdjustment> {
-    // Healthy stateless Codex histories already carry one encrypted payload per
-    // reasoning item. Count those fields without allocating a JSON tree and
-    // preserve the native byte-stable hot path; build the DOM only when at least
-    // one reasoning item may actually be unreplayable.
-    let repair_reasoning = native_codex_stateless_reasoning_may_need_repair(body);
-    let repair_message_ids = native_codex_message_ids_may_need_repair(body);
-    if !repair_reasoning && !repair_message_ids {
-        return None;
-    }
-    let mut value: serde_json::Value = serde_json::from_str(body).ok()?;
-    let mut actions = Vec::new();
-    if repair_message_ids {
-        normalize_codex_subscription_input_ids(&mut value, &mut actions, true);
-    }
-    if repair_reasoning && value.get("store").and_then(serde_json::Value::as_bool) == Some(false) {
-        repair_codex_stateless_reasoning_items(&mut value, &mut actions)?;
-    }
-    if actions.is_empty() {
-        return None;
-    }
-    Some(SubscriptionDialectAdjustment {
-        body: serde_json::to_string(&value).ok()?,
-        actions,
-    })
-}
-
-fn repair_codex_stateless_reasoning_items(
+fn repair_native_codex_history(
     value: &mut serde_json::Value,
     actions: &mut Vec<SubscriptionDialectAction>,
-) -> Option<()> {
-    let input = value.get_mut("input")?.as_array_mut()?;
-    let original = std::mem::take(input);
-    let mut retained = Vec::with_capacity(original.len());
-    let actions_before = actions.len();
-    for (index, item) in original.into_iter().enumerate() {
-        let unreplayable = item.get("type").and_then(serde_json::Value::as_str)
-            == Some("reasoning")
-            && item
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|id| !id.trim().is_empty())
-            && !item
-                .get("encrypted_content")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|encrypted| !encrypted.is_empty());
-        if unreplayable {
-            actions.push(SubscriptionDialectAction {
-                code: "codex_unreplayable_reasoning_item_omitted",
-                path: format!("$.input[{index}]"),
-            });
-        } else {
-            retained.push(item);
-        }
-    }
-    *input = retained;
-    if actions.len() == actions_before {
-        return Some(());
-    }
-    let object = value.as_object_mut()?;
-    let include = object
-        .entry("include".to_string())
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    if let Some(include) = include.as_array_mut() {
-        if !include
-            .iter()
-            .any(|entry| entry.as_str() == Some("reasoning.encrypted_content"))
-        {
-            include.push(serde_json::Value::String(
-                "reasoning.encrypted_content".to_string(),
-            ));
-        }
-    }
-    Some(())
-}
-
-fn native_codex_message_ids_may_need_repair(body: &str) -> bool {
-    // Inspect only item metadata, borrowing content instead of copying prompt/tool payloads.
-    // Healthy native requests still return their original bytes, including unknown fields.
-    #[derive(serde::Deserialize)]
-    struct InputItem<'a> {
-        id: Option<String>,
-        #[serde(rename = "type")]
-        kind: Option<String>,
-        role: Option<String>,
-        #[serde(borrow)]
-        content: Option<&'a serde_json::value::RawValue>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Request<'a> {
-        #[serde(borrow)]
-        input: Vec<InputItem<'a>>,
-    }
-    let Ok(request) = serde_json::from_str::<Request<'_>>(body) else {
-        return false;
+) {
+    // Inspect the input items in the already parsed body. An encrypted
+    // compaction item cannot make a different reasoning reference replayable.
+    let Some(input) = value["input"].as_array() else {
+        return;
     };
-    request.input.iter().any(|item| {
-        codex_input_is_complete_message(
-            item.kind.as_deref(),
-            item.role.as_deref(),
-            item.content.is_some_and(|content| {
-                content.get().starts_with('[') || content.get().starts_with('"')
-            }),
-        ) && item
-            .id
-            .as_ref()
-            .is_some_and(|id| !id.is_empty() && (!id.starts_with("msg") || id.chars().count() > 64))
-    })
-}
-
-fn native_codex_stateless_reasoning_may_need_repair(body: &str) -> bool {
-    if !contains_json_literal_field_value(body, "store", "false") {
-        return false;
+    let needs_ids = input.iter().any(|item| {
+        item["id"].as_str().is_some_and(|id| {
+            !id.is_empty() && (!id.starts_with("msg") || id.chars().count() > 64)
+        }) && codex_input_value_is_complete_message(item)
+    });
+    if needs_ids {
+        normalize_codex_subscription_input_ids(value, actions, true);
     }
-    let reasoning_items = count_json_string_field_value(body, "type", "reasoning");
-    reasoning_items > 0
-        && count_json_nonempty_string_field(body, "encrypted_content") < reasoning_items
-}
-
-fn next_json_field_value(body: &str, field: &str, mut offset: usize) -> Option<(usize, usize)> {
-    let needle = format!("\"{field}\"");
-    let bytes = body.as_bytes();
-    while let Some(relative) = body[offset..].find(&needle) {
-        let mut cursor = offset + relative + needle.len();
-        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-            cursor += 1;
-        }
-        if bytes.get(cursor) != Some(&b':') {
-            offset = (cursor + 1).min(body.len());
-            continue;
-        }
-        cursor += 1;
-        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-            cursor += 1;
-        }
-        return Some((cursor, (cursor + 1).min(body.len())));
+    // A delta can still reference state held on the live Responses connection.
+    if value["store"] != false
+        || value["previous_response_id"].as_str().is_some_and(|s| !s.trim().is_empty())
+    {
+        return;
     }
-    None
-}
-
-fn count_json_string_field_value(body: &str, field: &str, expected: &str) -> usize {
-    let expected = format!("\"{expected}\"");
-    let mut count = 0;
-    let mut offset = 0;
-    while let Some((cursor, next)) = next_json_field_value(body, field, offset) {
-        if body
-            .get(cursor..)
-            .is_some_and(|tail| tail.starts_with(&expected))
-        {
-            count += 1;
-        }
-        offset = next;
-    }
-    count
-}
-
-fn count_json_nonempty_string_field(body: &str, field: &str) -> usize {
-    let bytes = body.as_bytes();
-    let mut count = 0;
-    let mut offset = 0;
-    while let Some((cursor, next)) = next_json_field_value(body, field, offset) {
-        if bytes.get(cursor) == Some(&b'\"') && bytes.get(cursor + 1) != Some(&b'\"') {
-            count += 1;
-        }
-        offset = next;
-    }
-    count
-}
-
-fn contains_json_literal_field_value(body: &str, field: &str, expected: &str) -> bool {
-    let mut offset = 0;
-    while let Some((cursor, next)) = next_json_field_value(body, field, offset) {
-        if body
-            .get(cursor..)
-            .is_some_and(|tail| tail.starts_with(expected))
-        {
+    let input = value["input"].as_array_mut().expect("input array");
+    let actions_before = actions.len();
+    let mut index = 0;
+    input.retain_mut(|item| {
+        let item_index = index;
+        index += 1;
+        let unreplayable = item["type"] == "reasoning"
+            && item["id"].as_str().is_some_and(|id| !id.trim().is_empty())
+            && item["encrypted_content"].as_str().is_none_or(|s| s.trim().is_empty());
+        if !unreplayable {
             return true;
         }
-        offset = next;
+        if item["summary"].as_array().is_some_and(|parts| !parts.is_empty()) {
+            item.as_object_mut().expect("reasoning item").remove("id");
+            actions.push(SubscriptionDialectAction {
+                code: "codex_reasoning_reference_omitted",
+                path: format!("$.input[{item_index}].id"),
+            });
+            return true;
+        }
+        actions.push(SubscriptionDialectAction {
+            code: "codex_unreplayable_reasoning_item_omitted",
+            path: format!("$.input[{item_index}]"),
+        });
+        false
+    });
+    if actions.len() == actions_before {
+        return;
     }
-    false
+    let include = value.as_object_mut().expect("request with input")
+        .entry("include").or_insert_with(|| serde_json::json!([]));
+    if let Some(entries) = include.as_array_mut()
+        && !entries.iter().any(|entry| entry == "reasoning.encrypted_content")
+    {
+        entries.push("reasoning.encrypted_content".into());
+    }
 }
 
 #[cfg(test)]
@@ -1334,22 +1214,9 @@ fn normalize_codex_subscription_input_id(item: &serde_json::Value, id: &str) -> 
 }
 
 fn codex_input_value_is_complete_message(item: &serde_json::Value) -> bool {
-    codex_input_is_complete_message(
-        item.get("type").and_then(serde_json::Value::as_str),
-        item.get("role").and_then(serde_json::Value::as_str),
-        item.get("content")
-            .is_some_and(|content| content.is_array() || content.is_string()),
-    )
-}
-
-fn codex_input_is_complete_message(
-    kind: Option<&str>,
-    role: Option<&str>,
-    has_content: bool,
-) -> bool {
-    matches!(kind, None | Some("message"))
-        && matches!(role, Some("user" | "assistant" | "developer" | "system"))
-        && has_content
+    matches!(item.get("type").and_then(serde_json::Value::as_str), None | Some("message"))
+        && matches!(item["role"].as_str(), Some("user" | "assistant" | "developer" | "system"))
+        && (item["content"].is_array() || item["content"].is_string())
 }
 
 fn remove_codex_subscription_field(
@@ -1692,12 +1559,16 @@ mod native_codex_endpoint_tests {
                 {"type":"reasoning", "id":"rs_ok", "summary":[], "encrypted_content":"opaque"}
             ]
         });
-        let repaired = repair_native_codex_history(&body.to_string()).unwrap();
-        let value: serde_json::Value = serde_json::from_str(&repaired.body).unwrap();
+        let mut value = body;
+        let mut actions = Vec::new();
+        repair_native_codex_history(&mut value, &mut actions);
+        assert!(!actions.is_empty());
         assert_eq!(value["input"].as_array().unwrap().len(), 2);
         assert_eq!(value["input"][0]["id"], "msg_item_old");
         assert_eq!(value["input"][1]["encrypted_content"], "opaque");
-        assert!(repair_native_codex_history(&repaired.body).is_none());
+        actions.clear();
+        repair_native_codex_history(&mut value, &mut actions);
+        assert!(actions.is_empty());
     }
 
     #[test]
@@ -1707,7 +1578,11 @@ mod native_codex_endpoint_tests {
             {"id":"item_reference_only", "type":"item_reference"},
             {"id":"item_future", "type":"future_item", "content":"keep", "role":"user"}
         ], "prompt_cache_key":"keep" }"#;
-        assert!(repair_native_codex_history(body).is_none());
+        let mut value = serde_json::from_str(body).unwrap();
+        let mut actions = Vec::new();
+        repair_native_codex_history(&mut value, &mut actions);
+        assert!(actions.is_empty());
+        assert_eq!(value, serde_json::from_str::<serde_json::Value>(body).unwrap());
     }
 
     /// Explicit opt-in only: one model-list fetch and one short generation.
@@ -2002,6 +1877,51 @@ mod native_codex_endpoint_tests {
     }
 
     #[test]
+    fn native_codex_http_and_ws_check_each_stateless_reference_independently() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("originator", "codex_cli_rs".parse().unwrap());
+        headers.insert(reqwest::header::USER_AGENT, "codex_cli_rs/0.153.4".parse().unwrap());
+        let mut body = serde_json::json!({
+            "model":"gpt-6.3-astra", "store":false, "input":[
+                {"type":"compaction","encrypted_content":"opaque-compaction"},
+                {"type":"reasoning","id":"rs_old","summary":[],"encrypted_content":null},
+                {"type":"reasoning","id":"rs_new","encrypted_content":"opaque-state","summary":[]},
+                {"type":"item_reference","id":"item_ref"},
+                {"type":"function_call_output","call_id":"call_1","output":"ok"},
+                {"role":"user","content":"continue"}
+            ]
+        });
+        let mut expected = body["input"].clone();
+        expected.as_array_mut().unwrap().remove(1);
+        let http = prepare_codex_subscription_endpoint_request(
+            &crate::default_supplier_config(), &body.to_string(), false,
+            "gpt-6.3-astra", None, Some(&headers),
+        ).unwrap();
+        body["type"] = "response.create".into();
+        let ws = |request: &serde_json::Value| {
+            let frame = prepare_codex_subscription_body(
+                "channel-1", "", &request.to_string(), None, Some(&headers),
+            ).unwrap();
+            serde_json::from_str::<serde_json::Value>(&frame).unwrap()
+        };
+        let frame = ws(&body);
+        assert_eq!(frame["input"], expected);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&http.body).unwrap()["input"], expected);
+        assert_eq!(frame["include"], serde_json::json!(["reasoning.encrypted_content"]));
+        let mut summarized = body.clone();
+        summarized["input"][1]["summary"] = serde_json::json!([{"type":"summary_text","text":"keep"}]);
+        let replay = ws(&summarized);
+        assert_eq!(replay["input"][1]["summary"], summarized["input"][1]["summary"]);
+        assert!(replay["input"][1].get("id").is_none());
+        assert_eq!(ws(&replay), replay);
+        body["previous_response_id"] = "resp_live".into();
+        assert_eq!(ws(&body)["input"], body["input"]);
+        body.as_object_mut().unwrap().remove("previous_response_id");
+        body["store"] = true.into();
+        assert_eq!(ws(&body)["input"], body["input"]);
+    }
+
+    #[test]
     fn native_codex_omits_only_unreplayable_stateless_reasoning_items() {
         let body = serde_json::json!({
             "model": "gpt-5.6-terra",
@@ -2028,7 +1948,6 @@ mod native_codex_endpoint_tests {
             "stream": true
         })
         .to_string();
-        assert!(native_codex_stateless_reasoning_may_need_repair(&body));
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("originator", "codex_cli_rs".parse().unwrap());
         headers.insert(
@@ -2074,7 +1993,6 @@ mod native_codex_endpoint_tests {
   "stream": true,
   "include": ["reasoning.encrypted_content"]
 }"#;
-        assert!(!native_codex_stateless_reasoning_may_need_repair(body));
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert("originator", "codex_cli_rs".parse().unwrap());
         headers.insert(

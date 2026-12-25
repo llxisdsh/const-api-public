@@ -1160,7 +1160,29 @@ mod weak_network_tests {
         assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
         assert_eq!(rejected.headers()["x-const-error-code"],"context_length_exceeded");
         assert_eq!(rejected.headers()["x-const-api-upstream-attempts-used"],"0");
+        let body = rejected.json::<Value>().await.unwrap();
+        assert_eq!(body["error"]["code"], "context_length_exceeded");
+        for (size, max_tokens, code) in [
+            (4_250_000, 32_000, "context_length_exceeded"),
+            (10, 1_100_000, "output_limit_exceeded"),
+        ] {
+            let rejected = client.post(format!("{}/anthropic/v1/messages?beta=true", endpoint.base_url))
+                .bearer_auth("weak-consumer")
+                .header("x-const-api-model-route-mode", "exact-only")
+                .json(&json!({"model":NEON, "stream":true, "max_tokens":max_tokens,
+                    "messages":[{"role":"user", "content":"x".repeat(size)}]}))
+                .send().await.unwrap();
+            assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+            assert_eq!(rejected.headers()["x-const-error-code"], code);
+            assert_eq!(rejected.headers()["x-const-api-upstream-attempts-used"], "0");
+            let body = rejected.json::<Value>().await.unwrap();
+            assert_eq!(body["error"]["type"], "invalid_request_error");
+            let message = body["error"]["message"].as_str().unwrap();
+            assert_eq!(message.contains("prompt is too long: "), size > 10);
+            assert_eq!(message.contains("output token limit"), size == 10);
+        }
         assert_eq!(methods(),prompts_after_success);
+        println!("PASS Neon market preflight: only oversized history signals compaction; zero upstream dispatches");
         // Use the Desktop profile's actual URL and headers. Go must receive the
         // mapped target, including when cross-model fallback is disabled.
         {

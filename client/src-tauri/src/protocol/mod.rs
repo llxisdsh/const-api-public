@@ -426,6 +426,14 @@ fn convert_canonical_response_inner(
             plan: ConversionPlan::native_passthrough(target),
         });
     }
+    // Check before removing incomplete tools. A failed turn with a partial
+    // tool call must not become eligible for a fresh retry signal.
+    if response.blocks.is_empty()
+        && let Some(error) = &response.error
+        && let Some(projected) = error::project_recovery_error(error, target)
+    {
+        response.error = Some(projected);
+    }
     if source == ProtocolKind::OpenAiResponses {
         response.omit_unfinished_responses_tools();
     }

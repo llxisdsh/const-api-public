@@ -129,6 +129,12 @@ if (args[0] === "--version") {
         saved.token.access_token = "fixture-rotated";
         fs.writeFileSync(credential, JSON.stringify(saved));
       }
+      const emptyMenu = process.env.CONST_AGY_FIXTURE_TRACE + ".empty-menu";
+      if (fs.existsSync(emptyMenu)) {
+        if (fs.readFileSync(emptyMenu, "utf8") === "once") fs.unlinkSync(emptyMenu);
+        reply({ sessionId,configOptions:[],models:{availableModels:[]} });
+        continue;
+      }
       reply({ sessionId,configOptions:options(selected),models:{currentModelId:selected,
         availableModels:[{modelId:"fixture-legacy",name:"Legacy"}]} });
     } else if (method === "session/set_model") {

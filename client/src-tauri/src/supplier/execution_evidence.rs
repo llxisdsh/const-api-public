@@ -289,7 +289,7 @@ fn channel_error_evidence(error: &anyhow::Error) -> Option<ExecutionEvidence> {
         return Some(ambiguous_transport_evidence());
     }
     let (stage, domain, attempted, settlement, penalty, retry) = match code {
-        "context_length_exceeded" => (
+        "context_length_exceeded" | "output_limit_exceeded" => (
             "request_context_capacity",
             "capability",
             false,

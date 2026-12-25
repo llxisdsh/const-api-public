@@ -190,19 +190,14 @@ fn claude_code_model_picker_options(
             }));
         }
     }
-    let ids = models
-        .iter()
-        .map(|model| model.id.clone())
-        .collect::<Vec<_>>();
-    for id in crate::model_compatibility::anthropic_model_routes(config, &ids) {
-        let public_id = crate::config::public_model_name(&id);
+    for id in crate::tool_model_metadata::claude_picker_models(config, models) {
         if roles.iter().any(|(alias, _, target)| {
-            target.is_some() && public_id.split(['-', '.']).any(|part| part == *alias)
+            target.is_some() && id.split(['-', '.']).any(|part| part == *alias)
         }) {
             continue;
         }
         options.push(serde_json::json!({
-            "model": public_id,
+            "model": id,
             "label": id,
         }));
     }
@@ -669,16 +664,28 @@ pub(crate) fn apply_claude_desktop_config_with_model_info(
                 &saved
             }
         };
-        let mut inference_models = claude_desktop_inference_models(config, models);
-        if models.is_empty() {
-            if mapping.is_empty() && previous["inferenceGatewayBaseUrl"].as_str()
-                .is_some_and(|url| url.ends_with("/tools/claude-desktop/anthropic"))
-            {
+        let inference_models = if models.is_empty() {
+            let clearing = mapping.is_empty() && previous["inferenceGatewayBaseUrl"].as_str()
+                .is_some_and(|url| url.ends_with("/tools/claude-desktop/anthropic"));
+            if clearing {
                 restore_managed_json_fields_for_reapply("claude-desktop", &paths.profile_path,
                     &mut profile, &[&["inferenceModels"]])?;
             }
-            inference_models = profile["inferenceModels"].as_array().cloned().unwrap_or_default();
-        }
+            let mut saved = profile["inferenceModels"].as_array().cloned().unwrap_or_default();
+            // Keep known window flags and manual aliases on an offline refresh.
+            // Never filter a restored pre-CONST profile or a user's own labels.
+            if !clearing && !saved.is_empty() {
+                let allowed = crate::tool_model_metadata::claude_picker_models(config, models);
+                saved.retain(|entry| {
+                    !entry["supports1m"].is_boolean() || entry["labelOverride"] != entry["name"]
+                        || !entry["name"].as_str().is_some_and(|id| id.starts_with("claude-"))
+                        || allowed.iter().any(|id| entry["name"] == *id)
+                });
+            }
+            saved
+        } else {
+            claude_desktop_inference_models(config, models)
+        };
         let mapping = crate::tool_model_mapping::configure_profile(&mut profile, &previous, mapping, inference_models, models, config)?;
         write_json_with_backup(&paths.profile_path, &profile, "claude-desktop", &mut result)?;
         release_managed_fields_after_reapply(

@@ -132,12 +132,15 @@ describe("MarketPricesModal", () => {
       { id: "native-canvas", local: ["gemini.generate_content.image"], platform: null, outputs: ["image"] },
       { id: "soundtrack", local: ["openai.chat_completions.music"], platform: null, outputs: ["audio"] },
     ]);
-    render(<MarketPricesModal platformAvailable onClose={vi.fn()} />);
+    const { container } = render(<MarketPricesModal platformAvailable onClose={vi.fn()} />);
+    const content = container.querySelector<HTMLElement>(".market-snapshot-content")!;
     const filter = await screen.findByRole("combobox", { name: "筛选模型用途" });
     expect(within(filter).getAllByRole("option").map((o) => o.textContent)).toEqual([
       "全部用途", "文生图", "改图", "生成或处理视频", "文字配音", "生成音乐",
     ]);
+    content.scrollTop = 200;
     await user.selectOptions(filter, "generate");
+    expect(content.scrollTop).toBe(0);
     const qwen = (await screen.findByRole("heading", { name: "qwen-image" })).closest("article")!;
     expect(within(qwen).getByLabelText("所属")).toHaveTextContent(/^本机$/);
     expect(within(qwen).getByText("文生图 · 改图")).toBeInTheDocument();
@@ -156,8 +159,11 @@ describe("MarketPricesModal", () => {
     }
     await user.selectOptions(filter, "all");
     const search = screen.getByRole("searchbox", { name: "搜索模型 ID" });
+    content.scrollTop = 200;
     await user.type(search, "titan-embed-image");
     expect(await screen.findByRole("heading", { name: "titan-embed-image" })).toBeInTheDocument();
+    expect(content.scrollTop).toBe(0);
+    expect(search).toHaveFocus();
     expect(screen.queryByText("支持图片输入")).not.toBeInTheDocument();
     await user.clear(search);
     await user.type(search, "audio-chat");
@@ -315,8 +321,11 @@ describe("MarketPricesModal", () => {
     await user.click(modelExpand!);
     expect(container.querySelector(".market-component-list")).toBeInTheDocument();
 
+    const content = container.querySelector<HTMLElement>(".market-snapshot-content")!;
+    content.scrollTop = 200;
     await user.click(screen.getByTestId("market-offers-tab"));
     expect(await screen.findByText("My supplier")).toBeInTheDocument();
+    expect(content.scrollTop).toBe(0);
     await waitFor(() => {
       expect(invoke).toHaveBeenNthCalledWith(2, "fetch_market_prices", {
         view: "offers",
@@ -479,7 +488,25 @@ describe("MarketPricesModal", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  test("throttles repeated refreshes without closing the modal", async () => {
+  test("revalidates both early empty snapshots on supplier registration, then follows a stale revision", async () => {
+    const timers = vi.spyOn(window, "setTimeout");
+    invoke.mockResolvedValueOnce({ data: { ...snapshot, model_index: [], model_directory: [], models: [], model_total: 0 }, revision: "cold" })
+      .mockResolvedValueOnce({ not_modified: true, revision: "cold", refresh_pending: true })
+      .mockResolvedValueOnce({ data: snapshot, revision: "ready" });
+    directory.mockResolvedValueOnce([]).mockResolvedValue([{ id: "gpt-market", local: [], platform: null, outputs: [] }]);
+    const view = render(<MarketPricesModal platformAvailable starting supplyKey="offline" onClose={vi.fn()} />);
+    await screen.findByText("正在获取可用模型和价格…");
+    view.rerender(<MarketPricesModal platformAvailable supplyKey="registered" onClose={vi.fn()} />);
+    await screen.findByRole("heading", { name: "gpt-market" });
+    const follow = timers.mock.calls.find(([, ms]) => ms === 1500)?.[0];
+    expect(typeof follow).toBe("function");
+    act(() => { if (typeof follow === "function") follow(); });
+    await screen.findByText("0.83×");
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invoke).toHaveBeenLastCalledWith("fetch_market_prices", expect.objectContaining({ ifRevision: "cold" }));
+  });
+
+  test("throttles repeated clicks but revalidates before the automatic cache TTL", async () => {
     const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
     const user = userEvent.setup();
     const { container } = render(
@@ -495,10 +522,10 @@ describe("MarketPricesModal", () => {
     now.mockReturnValue(11_000);
     await user.click(refresh!);
     await waitFor(() => expect(refresh).not.toBeDisabled());
-    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).toHaveBeenCalledTimes(2);
     now.mockReturnValue(31_000);
     await user.click(refresh!);
-    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(3));
     now.mockRestore();
   });
 
@@ -511,8 +538,10 @@ describe("MarketPricesModal", () => {
       revision: "fallback-price",
     });
 
-    render(<MarketPricesModal platformAvailable onClose={vi.fn()} />);
+    const { container } = render(<MarketPricesModal platformAvailable onClose={vi.fn()} />);
     await screen.findByText("0.83×");
+    const content = container.querySelector<HTMLElement>(".market-snapshot-content")!;
+    content.scrollTop = 200;
     const priceTimer = intervals.mock.calls.find(([, delay]) => delay === MARKET_PRICE_CACHE_TTL_MS)?.[0];
     expect(typeof priceTimer).toBe("function");
 
@@ -521,6 +550,7 @@ describe("MarketPricesModal", () => {
       if (typeof priceTimer === "function") priceTimer();
     });
     await screen.findByText("0.05×");
+    expect(content.scrollTop).toBe(200);
     expect(invoke).toHaveBeenCalledTimes(2);
   });
 

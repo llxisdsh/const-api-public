@@ -7,10 +7,10 @@
 //! Keep the values below together so a future compatibility update cannot
 //! accidentally mix several Claude Code releases in one request.
 
-// Version pinned by the official Claude Agent SDK 0.2.202 (_cli_version.py).
-pub(crate) const CLAUDE_CODE_VERSION: &str = "2.1.355";
-pub(crate) const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.355 (external, sdk-cli)";
-pub(crate) const CLAUDE_CODE_CONTROL_USER_AGENT: &str = "claude-code/2.1.355";
+// Version pinned by the official Claude Agent SDK 0.2.205 (_cli_version.py).
+pub(crate) const CLAUDE_CODE_VERSION: &str = "2.1.358";
+pub(crate) const CLAUDE_CODE_USER_AGENT: &str = "claude-cli/2.1.358 (external, sdk-cli)";
+pub(crate) const CLAUDE_CODE_CONTROL_USER_AGENT: &str = "claude-code/2.1.358";
 pub(crate) const CLAUDE_CODE_ENTRYPOINT: &str = "sdk-cli";
 pub(crate) const CLAUDE_CODE_STAINLESS_PACKAGE_VERSION: &str = "0.128.0";
 pub(crate) const CLAUDE_CODE_STAINLESS_RUNTIME_VERSION: &str = "v26.12.1";
@@ -26,7 +26,7 @@ pub(crate) fn uses_bun_transport(url: &reqwest::Url) -> bool {
         && matches!(url.path(), "/v1/messages" | "/v1/messages/count_tokens")
 }
 
-// Messages and /context use different defaults in the 2.1.355 SDK CLI.
+// Messages and /context use different defaults in the 2.1.358 SDK CLI.
 // Explicit caller betas are merged separately by the subscription adapter.
 pub(crate) const CLAUDE_CODE_BETA_HEADER: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,extended-cache-ttl-2025-04-11";
 pub(crate) const CLAUDE_SERVER_SIDE_COMPACTION_BETA: &str = "compact-2026-01-12";

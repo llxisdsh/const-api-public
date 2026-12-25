@@ -44,6 +44,36 @@ fn responses_ws_io_cause(error: &tokio_tungstenite::tungstenite::Error) -> &'sta
     }
 }
 
+// Classify before the pool fans the error out as text. Only a fixed label
+// belongs in connection diagnostics, never the provider's error string.
+fn responses_ws_read_close_reason(error: &anyhow::Error) -> &'static str {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+    match error.downcast_ref::<Error>() {
+        Some(Error::Io(io)) => match io.kind() {
+            std::io::ErrorKind::ConnectionReset => "upstream_connection_reset",
+            std::io::ErrorKind::ConnectionAborted => "upstream_connection_aborted",
+            std::io::ErrorKind::UnexpectedEof => "upstream_unexpected_eof",
+            std::io::ErrorKind::TimedOut => "upstream_read_timeout",
+            _ if io.get_ref().is_some_and(|inner| inner.is::<rustls::Error>()) => "upstream_tls_error",
+            _ => "upstream_read_error",
+        },
+        Some(Error::Tls(_)) => "upstream_tls_error",
+        Some(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => "upstream_no_close_frame",
+        Some(Error::Protocol(_)) => "upstream_protocol_error",
+        Some(Error::Capacity(_)) => "upstream_frame_limit",
+        // The subscription socket uses the Codex fork. Its I/O and TLS
+        // errors are already normalized to registry errors by codex_error.
+        _ => match error.downcast_ref::<codex_tungstenite::Error>() {
+            Some(codex_tungstenite::Error::Protocol(
+                codex_tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            )) => "upstream_no_close_frame",
+            Some(codex_tungstenite::Error::Protocol(_)) => "upstream_protocol_error",
+            Some(codex_tungstenite::Error::Capacity(_)) => "upstream_frame_limit",
+            _ => "upstream_read_error",
+        },
+    }
+}
+
 pub(crate) fn responses_websocket_connect_error_payload(
     error: &anyhow::Error,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
@@ -105,6 +135,18 @@ fn attach_responses_transport_failure(
 #[cfg(test)]
 mod websocket_transport_failure_tests {
     use super::*;
+
+    #[test]
+    fn read_close_reason_is_typed_and_never_exposes_private_text() {
+        use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+        let reset = Error::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "private"));
+        assert_eq!(responses_ws_read_close_reason(&anyhow::Error::new(reset).context("private")), "upstream_connection_reset");
+        assert_eq!(responses_ws_read_close_reason(&Error::Protocol(ProtocolError::ResetWithoutClosingHandshake).into()), "upstream_no_close_frame");
+        assert_eq!(responses_ws_read_close_reason(&codex_tungstenite::Error::Protocol(
+            codex_tungstenite::error::ProtocolError::ResetWithoutClosingHandshake
+        ).into()), "upstream_no_close_frame");
+        assert_eq!(responses_ws_read_close_reason(&anyhow!("private connection reset")), "upstream_read_error");
+    }
 
     #[test]
     fn connect_timeout_survives_replay_context_and_is_not_a_retired_socket_failure() {

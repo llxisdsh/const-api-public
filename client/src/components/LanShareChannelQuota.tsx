@@ -20,10 +20,10 @@ export function LanShareChannelQuota({ channelId, enabled }: { channelId: string
   const [loading, setLoading] = useState(enabled);
   const refreshInFlight = useRef(false);
 
-  const refresh = useCallback(async (silent = false) => {
+  const refresh = useCallback(async () => {
     if (!enabled || refreshInFlight.current) return;
     refreshInFlight.current = true;
-    if (!silent) setLoading(true);
+    setLoading(true);
     try {
       const next = await invoke<LanShareSelfStatus>("get_lan_share_channel_status", { channelId });
       setStatus(next);
@@ -32,7 +32,7 @@ export function LanShareChannelQuota({ channelId, enabled }: { channelId: string
       setError(errorText(nextError));
     } finally {
       refreshInFlight.current = false;
-      if (!silent) setLoading(false);
+      setLoading(false);
     }
   }, [channelId, enabled]);
 
@@ -43,13 +43,11 @@ export function LanShareChannelQuota({ channelId, enabled }: { channelId: string
       setLoading(false);
       return undefined;
     }
-    let initial = true;
     return startVisibilityPoll({
       intervalMs: 5000,
       initialDelayMs: 0,
       refresh: async () => {
-        await refresh(!initial);
-        initial = false;
+        await refresh();
       },
     });
   }, [channelId, enabled, refresh]);
@@ -69,7 +67,7 @@ export function LanShareChannelQuota({ channelId, enabled }: { channelId: string
           </div>
         </div>
         <button type="button" className="quiet compact" disabled={!enabled || loading} onClick={() => void refresh()}>
-          <RefreshCw size={14} />{t("common.refresh")}
+          <RefreshCw className={loading ? "spin-icon" : undefined} size={14} />{t("common.refresh")}
         </button>
       </div>
 

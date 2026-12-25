@@ -9,6 +9,22 @@ type DialogBackdropProps = {
   variant?: "drawer" | "modal";
 };
 
+type DialogPanelProps = {
+  id?: string;
+  className: string;
+  header: ReactNode;
+  children: ReactNode;
+};
+
+export function DialogPanel({ id, className, header, children }: DialogPanelProps) {
+  return (
+    <div id={id} className={`dialog-panel ${className}`}>
+      {header}
+      <div className="dialog-body">{children}</div>
+    </div>
+  );
+}
+
 export function DialogBackdrop({
   "aria-describedby": ariaDescribedBy,
   "aria-label": ariaLabel,

@@ -3,31 +3,18 @@
 }
 
 .modal-panel.market-prices-modal {
-  display: block;
-  width: min(1120px, calc(100vw - 48px));
-  height: calc(100vh - 56px);
-  max-height: calc(100vh - 56px);
-  padding: 18px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
+  --market-inset: 18px;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+  width: min(100%, clamp(1120px, 68vw, 1280px));
+  height: 100%;
+  overflow: hidden;
 }
 
-.market-prices-title,
-.market-prices-title-actions,
 .market-model-heading {
   display: flex;
   align-items: center;
-}
-
-.market-prices-title {
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 24px;
-  margin-bottom: 12px;
-}
-
-.market-prices-title-actions {
-  gap: 6px;
 }
 
 .market-overview-shell {
@@ -40,9 +27,9 @@
 .market-overview {
   display: grid;
   flex: 1 1 auto;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1fr) max-content;
   margin: 0;
-  padding: 11px 0;
+  padding: 9px 0;
 }
 
 .market-overview-refresh {
@@ -53,6 +40,7 @@
 
 .market-overview > div {
   display: grid;
+  align-content: center;
   gap: 3px;
   min-width: 0;
   padding: 0 16px;
@@ -88,10 +76,9 @@
 }
 
 .market-snapshot-content {
-  min-height: 180px;
-  max-height: none;
-  padding-right: 0;
-  overflow: visible;
+  padding: 0 var(--market-inset) var(--market-inset);
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 
 .market-data-shell {
@@ -100,25 +87,23 @@
 }
 
 .market-data-toolbar {
-  display: flex;
-  align-items: end;
-  justify-content: space-between;
-  gap: 24px;
-  min-width: 0;
-  margin-top: 10px;
-  padding-top: 8px;
-  border-bottom: 1px solid var(--art-rule);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  min-height: 60px;
+  padding-inline: var(--market-inset);
 }
 
 .market-view-tabs {
   min-width: 0;
-  margin-bottom: -1px;
 }
 
 .market-view-tabs > button {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  font-size: 15px;
 }
 
 .market-view-tabs > button > span {
@@ -136,7 +121,7 @@
   gap: 8px;
   width: min(100%, 420px);
   min-width: 0;
-  margin-bottom: 6px;
+  justify-self: end;
 }
 
 .market-filters select,
@@ -328,7 +313,9 @@
   color: var(--muted);
   font-size: 11px;
   font-weight: 500;
-  white-space: nowrap;
+  line-height: 1.15;
+  text-align: right;
+  white-space: normal;
 }
 
 .market-sort-button:first-child {
@@ -794,47 +781,43 @@
 
 @media (max-width: 760px) {
   .modal-panel.market-prices-modal {
-    width: calc(100vw - 24px);
-    padding: 14px;
+    --market-inset: 14px;
   }
 
   .market-overview {
-    grid-template-columns: 1fr;
-    padding: 0;
+    display: contents;
   }
 
   .market-overview-shell {
     display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
     gap: 0;
-    padding-bottom: 10px;
   }
 
   .market-overview-refresh {
     justify-self: start;
-    margin-top: 8px;
+    margin: 8px 0;
   }
 
   .market-overview > div {
     padding: 9px 0;
-    border-top: 1px solid var(--border);
     border-left: 0;
   }
 
   .market-overview > div:first-child {
-    border-top: 0;
+    grid-column: 1 / -1;
+    border-bottom: 1px solid var(--border);
   }
 
   .market-data-toolbar {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) auto;
     gap: 8px;
-    margin-top: 8px;
-    padding: 8px 0;
+    padding-block: 8px;
   }
 
   .market-filters {
+    grid-area: 2 / 1 / auto / -1;
     width: 100%;
-    margin-bottom: 0;
   }
 
   .market-search:only-child {
@@ -843,13 +826,13 @@
 
   .market-view-tabs {
     width: 100%;
-    margin-bottom: 0;
-    box-shadow: inset 0 -1px var(--art-rule);
   }
 
   .market-view-tabs > button {
-    flex: 1 1 0;
+    flex: 1 1 auto;
     justify-content: center;
+    padding-inline: 6px;
+    font-size: 14px;
   }
 
   .market-view-intro {
@@ -886,13 +869,14 @@
 
   .market-offer-grid {
     grid-template-columns:
-      minmax(150px, 1fr)
-      52px
-      52px
-      minmax(94px, auto)
-      66px
-      28px;
+      minmax(0, 1fr) repeat(2, min(8vw, 52px))
+      min(19vw, 94px) min(12vw, 66px) 32px;
     gap: 8px;
+  }
+
+  .market-offer-group-metric strong {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .market-model-heading {

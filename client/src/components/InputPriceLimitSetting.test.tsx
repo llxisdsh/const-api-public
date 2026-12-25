@@ -57,7 +57,7 @@ describe("InputPriceLimitSetting and substitution defaults", () => {
     render(<ControlledInputPriceLimit initialUSD={2} cnyPerUSD={7} onSave={onSave} />);
 
     const input = screen.getByLabelText("输入单价上限") as HTMLInputElement;
-    expect(input).toHaveAccessibleDescription(/留空不限制.*避开已知超价.*最低可选单价.*本机无论是否共享.*参考输入价 × 渠道倍率.*查不到价格.*填 0 仍可能产生费用/);
+    expect(input).toHaveAccessibleDescription(/留空不限制.*避开已知超价.*最低可选单价.*内置参考输入价或渠道提供的输入价.*渠道倍率.*兼容替代.*查不到价格.*填 0 也可能产生费用/);
     expect(input.value).toBe("14");
     expect(screen.getByText("元 / 百万输入 Token")).toBeTruthy();
 
@@ -114,7 +114,7 @@ describe("InputPriceLimitSetting and substitution defaults", () => {
     render(<ControlledInputPriceLimit initialUSD={1.5} cnyPerUSD={7} onSave={onSave} />);
 
     const input = screen.getByLabelText("Input price limit") as HTMLInputElement;
-    expect(input).toHaveAccessibleDescription(/Leave blank for no limit.*skip channels.*lowest available price.*Model Marketplace.*reference input price × channel multiplier.*without known pricing.*entering 0 may still incur charges/);
+    expect(input).toHaveAccessibleDescription(/Leave blank for no limit.*skip channels.*lowest available price.*bundled or channel input price.*channel multiplier.*compatible alternatives.*unknown prices.*limit of 0 can still incur charges/);
     expect(input.value).toBe("1.5");
     expect(screen.getByText("USD / 1M input tokens")).toBeTruthy();
 

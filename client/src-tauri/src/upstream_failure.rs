@@ -619,6 +619,7 @@ pub(crate) fn observe_value(status: u16, value: &Value, model: Option<&str>) -> 
         | "invalid_request"
         | "invalid_argument"
         | "context_length_exceeded"
+        | "output_limit_exceeded"
         | "invalid_prompt" => ("request_invalid", "request", "request.structured.v1"),
         _ => scoped_message(classification_status, &message_lower, model),
     };

@@ -355,8 +355,29 @@ pub(crate) fn upstream_http_error_for_inbound(
         crate::upstream_failure::error_object(&value).is_some(),
         "unrecognized upstream error envelope"
     );
-    let mut converted =
-        response_body_from_target_as_inbound_with_report(raw, inbound, target, model)?;
+    let caller = crate::protocol::kind::ProtocolKind::parse(inbound)?;
+    let upstream = crate::protocol::kind::ProtocolKind::parse(target)?;
+    let (source_context, inbound_context) = response_contexts(upstream, caller, model);
+    let mut response = crate::protocol::decode_response(upstream, &value, &source_context)?;
+    if let Some(error) = &mut response.error {
+        // Some gateways reuse context_length_exceeded for byte limits. A
+        // request-size rejection or TPM throttle must not trigger compaction.
+        if status == 413 {
+            error.provider_code = Some("request_too_large".into());
+        } else if status == 429
+            && matches!(
+                error.provider_code.as_deref().unwrap_or(&error.code),
+                "context_length_exceeded" | "context_window_exceeded" | "model_context_window_exceeded"
+                    | "invalid_request_error" | "provider_error"
+            )
+        {
+            error.provider_code = Some("rate_limit_exceeded".into());
+        }
+    }
+    let converted = crate::protocol::convert_canonical_response(
+        upstream, caller, response, &value, &source_context, &inbound_context,
+    );
+    let mut converted = buffered_response_conversion(converted, upstream, caller, model, Vec::new())?;
     let mut body: serde_json::Value = serde_json::from_str(&converted.body)?;
     anyhow::ensure!(
         body.get("error").is_some_and(serde_json::Value::is_object),
@@ -447,6 +468,15 @@ mod http_error_projection_tests {
 
     #[test]
     fn cross_protocol_errors_keep_the_http_status_and_plain_unknown_bodies_stay_raw() {
+        for (status, kind) in [(413, "request_too_large"), (429, "rate_limit_error")] {
+            let converted = upstream_http_error_for_inbound(
+                r#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"request exceeds a limit"}}"#,
+                status, "anthropic_messages", "openai_responses", "test",
+            ).unwrap();
+            let body: serde_json::Value = serde_json::from_str(&converted.body).unwrap();
+            assert_eq!(body["error"]["type"], kind);
+            assert_eq!(body["error"]["message"], "request exceeds a limit");
+        }
         let projected = upstream_http_error_for_inbound(
             r#"{"type":"error","error":{"type":"rate_limit_error","message":"quota exhausted"}}"#,
             429,

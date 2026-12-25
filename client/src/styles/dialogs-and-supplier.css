@@ -135,14 +135,23 @@
   font-size: 12px;
 }
 
-.compatibility-editor-modal .section-title-row {
-  margin-bottom: 8px;
+.modal-panel > .section-title-row > h2 {
+  margin-bottom: 0;
+}
+
+.dialog-intro {
+  margin: 8px 0;
+  color: var(--muted);
+  font-size: 13px;
 }
 
 .modal-panel.compatibility-editor-modal {
-  width: min(820px, calc(100vw - 64px));
-  max-height: min(760px, calc(100vh - 80px));
-  padding: 16px;
+  --dialog-inset: 20px;
+  width: min(clamp(820px, 56vw, 980px), calc(100vw - 64px));
+  max-height: min(940px, calc(100vh - 80px));
+}
+
+.compatibility-editor-modal > .dialog-body {
   scrollbar-gutter: stable;
 }
 
@@ -399,6 +408,7 @@
 .builtin-skill-tools-modal {
   display: flex;
   flex-direction: column;
+  padding: 18px;
 }
 
 .builtin-skill-tool-list {
@@ -578,7 +588,6 @@ button.model-rule-remove {
 }
 
 .compatibility-editor-footer {
-  position: sticky;
   bottom: -18px;
   z-index: 2;
   display: flex;
@@ -599,6 +608,17 @@ button.model-rule-remove {
 
 .compatibility-editor-footer .spin {
   animation: const-api-spin 800ms linear infinite;
+}
+
+/* Stacked actions and short windows need the space for the model list. */
+@media (min-width: 641px) and (min-height: 561px) {
+  .compatibility-editor-footer {
+    position: sticky;
+  }
+
+  .compatibility-editor-modal > .dialog-body {
+    scroll-padding-bottom: 6rem;
+  }
 }
 
 @media (max-width: 760px) {
@@ -626,7 +646,7 @@ button.model-rule-remove {
 }
 
 .tool-locator-modal .compact-actions {
-  margin-bottom: 12px;
+  margin-block: 12px;
 }
 
 .tool-locator-downloads {
@@ -1192,12 +1212,61 @@ button.model-rule-remove {
 
 .modal-panel {
   width: min(860px, calc(100vw - 56px));
-  max-height: calc(100vh - 56px);
+  max-height: min(940px, calc(100vh - 56px));
   overflow: auto;
   border: 1px solid var(--border);
   border-radius: var(--radius-dialog);
   background: var(--panel);
   box-shadow: var(--overlay-shadow);
+}
+
+/* Keep the full-width header outside the body's scrollbar gutter. */
+.dialog-panel {
+  --dialog-inset: 18px;
+  display: grid;
+  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.dialog-panel > :where(.section-title-row, .drawer-header) {
+  align-items: center;
+  margin-bottom: 0;
+  padding: 12px var(--dialog-inset);
+  overflow-wrap: anywhere;
+}
+
+.dialog-body {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 var(--dialog-inset) var(--dialog-bottom, 18px);
+}
+
+/* Leave room for wrapped headings when tabbing back through the form. */
+.modal-panel:not(.dialog-panel) {
+  scroll-padding-top: min(9rem, 40%);
+}
+
+/* Keep section headings inside the dialog body in the normal scroll flow. */
+.modal-panel:not(.dialog-panel) > .section-title-row:first-child,
+.log-header,
+.supplier-model-pool-header,
+.account-center-referral-agreement-header {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--panel);
+  overflow-wrap: anywhere;
+}
+
+/* Cover the scrollport's top padding without changing the heading's position. */
+.modal-panel:not(.dialog-panel) > .section-title-row:first-child::before,
+.log-header::before,
+.supplier-model-pool-header::before,
+.account-center-referral-agreement-header::before {
+  content: "";
+  position: absolute;
+  inset: -24px 0 100%;
+  background: inherit;
 }
 
 .confirm-backdrop {
@@ -1305,7 +1374,6 @@ button.model-rule-remove {
 }
 
 .log-header {
-  position: relative;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;

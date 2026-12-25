@@ -32,7 +32,7 @@ export function AntigravityCliSetup({ onOpenUrl }: { onOpenUrl: (url: string) =>
         setResult(null);
         setCheck((previous) => previous + 1);
       }}>
-        <RefreshCw size={16} aria-hidden="true" />{t("supplier.agySetup.recheck")}
+        <RefreshCw className={!result ? "spin-icon" : undefined} size={16} aria-hidden="true" />{t("supplier.agySetup.recheck")}
       </button>
       <button type="button" className="quiet" onClick={() => onOpenUrl("https://antigravity.google/docs/getting-started/?tab=cli#download-and-install")}>
         <ExternalLink size={16} aria-hidden="true" />{t("supplier.agySetup.installGuide")}

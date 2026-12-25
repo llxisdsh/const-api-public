@@ -57,7 +57,10 @@ pub(crate) enum ChannelExecutionErrorCode {
     SurfaceOperationNotSupported,
     AuthenticationFailed,
     UpstreamTimeout,
-    ContextCapacityExceeded,
+    ContextCapacityExceeded {
+        protocol: &'static str,
+        code: &'static str,
+    },
 }
 
 impl ChannelExecutionErrorCode {
@@ -69,7 +72,7 @@ impl ChannelExecutionErrorCode {
             Self::SurfaceOperationNotSupported => "surface_operation_not_supported",
             Self::AuthenticationFailed => "authentication_failed",
             Self::UpstreamTimeout => "upstream_timeout",
-            Self::ContextCapacityExceeded => "context_length_exceeded",
+            Self::ContextCapacityExceeded { code, .. } => code,
         }
     }
 }
@@ -114,12 +117,28 @@ fn execution_error_with_source(
     })
 }
 
+fn channel_execution_error(error: &anyhow::Error) -> Option<&ChannelExecutionError> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ChannelExecutionError>())
+}
+
 pub(crate) fn channel_execution_error_code(error: &anyhow::Error) -> Option<&'static str> {
-    error.chain().find_map(|cause| {
-        cause
-            .downcast_ref::<ChannelExecutionError>()
-            .map(|error| error.code.as_str())
-    })
+    channel_execution_error(error).map(|error| error.code.as_str())
+}
+
+pub(crate) fn context_rejection(
+    error: &anyhow::Error,
+) -> Option<(&'static str, serde_json::Value)> {
+    let rejection = channel_execution_error(error)?;
+    let ChannelExecutionErrorCode::ContextCapacityExceeded { protocol, code } = rejection.code
+    else {
+        return None;
+    };
+    Some((
+        code,
+        crate::context_capacity::rejection_body(protocol, code, &rejection.message),
+    ))
 }
 
 pub(crate) fn response_conversion_error(error: impl fmt::Display) -> anyhow::Error {
@@ -146,17 +165,16 @@ pub(crate) fn check_request_context_capacity(
     model: &str,
 ) -> Result<()> {
     let requirement = crate::context_capacity::Requirement::for_request(path, body);
-    if !requirement.fits_channel(channel, model) {
-        let recovery = if requirement.incomplete {
-            "compact the conversation or resend its full history on a larger-context route"
-        } else {
-            "compact the conversation or use a larger-context route"
-        };
+    if let Some(overflow) = requirement.channel_overflow(channel, model) {
+        let protocol = resolve_api_route("POST", path.split('?').next().unwrap_or(path), false)
+            .and_then(|route| route.protocol)
+            .expect("capacity is checked only for generation operations");
         return Err(execution_error(
-            ChannelExecutionErrorCode::ContextCapacityExceeded,
-            format!(
-                "context_length_exceeded: the estimated input or requested output budget exceeds this channel's reported limits; {recovery}"
-            ),
+            ChannelExecutionErrorCode::ContextCapacityExceeded {
+                protocol: protocol.as_str(),
+                code: overflow.code(),
+            },
+            overflow.message(),
         ));
     }
     Ok(())
@@ -970,7 +988,9 @@ pub(crate) async fn execute_channel_request(
         if let Ok(text) = std::str::from_utf8(&upstream_body) {
             let media_model = matches!(
                 route.operation,
-                ApiOperation::VideosCreate | ApiOperation::AudioSpeech
+                ApiOperation::VideosCreate
+                    | ApiOperation::AudioSpeech
+                    | ApiOperation::AudioTranscriptions
             )
             .then_some(upstream_model.as_str());
             if let std::borrow::Cow::Owned(body) =
@@ -4993,6 +5013,34 @@ mod tests {
                 body.replacen("gpt-5.6-luna", "openai/gpt-5.6-luna", 1)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn openrouter_transcription_forwards_selected_wire_and_preserves_audio() {
+        let (base, receiver, server) = capture_server().await;
+        let mut channel = channel_for_surface(&base, ApiSurface::OpenAi, "verified");
+        channel.set_source_driver(crate::source_driver::SourceDriverId::Openrouter);
+        let wire = "microsoft/azure-llm-speech";
+        channel.models = vec![wire.into()];
+        let body =
+            r#"{ "model":"azure-llm-speech", "input_audio":{"data":"AA==","format":"wav"} }"#;
+        let mut inbound = request(
+            Method::POST,
+            "/v1/audio/transcriptions",
+            "",
+            Bytes::from_static(body.as_bytes()),
+        );
+        inbound.selected_upstream_model = Some(wire.into());
+        execute_channel_request(&Client::new(), &channel, inbound)
+            .await
+            .unwrap();
+        let captured = receiver.await.unwrap();
+        server.await.unwrap();
+        assert_eq!(captured.target, "/v1/audio/transcriptions");
+        assert_eq!(
+            String::from_utf8(captured.body).unwrap(),
+            body.replacen("azure-llm-speech", wire, 1)
+        );
     }
 
     #[tokio::test]

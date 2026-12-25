@@ -3122,13 +3122,13 @@ mod buffered_response_tests {
 
     #[test]
     fn subscription_identity_claude_fingerprint_matches_javascript_utf16() {
-        // Captured from the 2.1.355 SDK CLI against a loopback Messages endpoint.
-        assert_eq!(CLAUDE_CODE_VERSION, "2.1.355", "refresh vectors when the profile changes");
+        // Captured from the 2.1.358 SDK CLI against a loopback Messages endpoint.
+        assert_eq!(CLAUDE_CODE_VERSION, "2.1.358", "refresh vectors when the profile changes");
         for (text, expected) in [
-            ("你好，这是一次中文请求，请帮我检查代码。", "347"),
-            ("1234😀x😀123456789012😀", "161"),
-            ("abcdéfg中hijklmnopqrst", "638"),
-            ("hi", "433"),
+            ("你好，这是一次中文请求，请帮我检查代码。", "048"),
+            ("1234😀x😀123456789012😀", "708"),
+            ("abcdéfg中hijklmnopqrst", "a10"),
+            ("hi", "79a"),
         ] {
             let body = serde_json::json!({"messages":[{"role":"user","content":text}]});
             assert_eq!(claude_code_build_fingerprint(&body), expected);
@@ -3189,7 +3189,7 @@ mod buffered_response_tests {
         assert!(adjusted.get("metadata").is_none());
         assert_eq!(adjusted["messages"], body["messages"]);
         assert_eq!(adjusted["system"].as_array().unwrap().len(), 1);
-        assert!(adjusted["system"][0]["text"].as_str().unwrap().contains("2.1.355.433"));
+        assert!(adjusted["system"][0]["text"].as_str().unwrap().contains("2.1.358.79a"));
     }
 
     #[tokio::test]
@@ -3232,7 +3232,7 @@ mod buffered_response_tests {
         let received: serde_json::Value = serde_json::from_slice(&received).unwrap();
         assert_eq!(received["tools"], body["tools"]);
         assert_eq!(received["tool_choice"], body["tool_choice"]);
-        assert!(received["system"][0]["text"].as_str().unwrap().contains("2.1.355.347"));
+        assert!(received["system"][0]["text"].as_str().unwrap().contains("2.1.358.048"));
     }
 
     #[test]

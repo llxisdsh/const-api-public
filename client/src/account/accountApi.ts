@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { decodeStatement, type StatementReply } from "./billingStatement";
 
 import type {
   AccountChallenge,
@@ -8,6 +9,7 @@ import type {
   BillingFilters,
   BillingPage,
   BillingRecord,
+  BillingStatement,
   BillingSummary,
   FinanceAvailability,
   PaymentOrder,
@@ -60,6 +62,7 @@ export interface AccountApi {
   logout(): Promise<AccountStatus>;
   billingSummary(): Promise<BillingSummary>;
   billingPage(filters: BillingFilters): Promise<BillingPage>;
+  billingStatement?(filters: BillingFilters, previous?: BillingStatement): Promise<BillingStatement | BillingPage>;
   billingStats(): Promise<BillingBucket[]>;
   billingDetail(id: string): Promise<BillingRecord>;
   transferSupplierFunds(amount: number, requestId: string): Promise<BillingSummary>;
@@ -96,23 +99,8 @@ export const tauriAccountApi: AccountApi = {
   verifyEmail: (challengeId, email, code) => invoke<AccountStatus>("account_verify_email", { challengeId, email, code }),
   logout: () => invoke<AccountStatus>("account_logout"),
   billingSummary: () => invoke<BillingSummary>("account_billing_summary"),
-  billingPage: async (filters) => {
-    const page = await invoke<{ data?: BillingRecord[]; next_cursor?: string; has_more?: boolean; older_archived?: boolean }>("account_billing_records", {
-      direction: filters.direction || null,
-      flow: filters.flow || null,
-      status: filters.status || null,
-      model: filters.model.trim() || null,
-      cursor: filters.cursor || null,
-      limit: filters.limit,
-    });
-    const nextCursor = page.next_cursor || undefined;
-    return {
-      items: page.data ?? [],
-      next_cursor: nextCursor,
-      has_more: page.has_more ?? Boolean(nextCursor),
-      older_archived: page.older_archived === true,
-    };
-  },
+  billingPage: (filters) => readBillingPage(filters),
+  billingStatement: (filters, previous) => readBillingPage(filters, { previous }),
   billingStats: async () => {
     const response = await invoke<{ data?: BillingBucket[] }>("account_billing_stats", { days: 30 });
     return response.data ?? [];
@@ -120,6 +108,28 @@ export const tauriAccountApi: AccountApi = {
   billingDetail: (id) => invoke<BillingRecord>("account_billing_detail", { id }),
   transferSupplierFunds: (amount, requestId) => invoke<BillingSummary>("account_transfer_funds", { amount, requestId }),
 };
+
+async function readBillingPage(filters: BillingFilters, statement?: { previous?: BillingStatement }): Promise<BillingPage | BillingStatement> {
+  const request = {
+    direction: filters.direction || null,
+    flow: filters.flow || null,
+    status: filters.status || null,
+    model: filters.model.trim() || null,
+    cursor: filters.cursor || null,
+    limit: filters.limit,
+  };
+  const previous = statement?.previous;
+  const reply = await invoke<StatementReply>("account_billing_records", {
+    ...request,
+    ...(statement ? { statement: previous?.revision ?? "" } : {}),
+  });
+  const page = decodeStatement(reply, previous, filters.limit);
+  if (page) return page;
+  // Never merge an incompatible patch or turn it into an empty statement.
+  // Ask once for the original, unconditional list format.
+  if (statement) return readBillingPage(filters);
+  throw new Error("account_invalid_response");
+}
 
 export const tauriAccountFinanceApi: AccountFinanceApi = {
   reauthenticate: async (password) => { await invoke("account_reauthenticate", { password }); },

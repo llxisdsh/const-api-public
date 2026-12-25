@@ -83,7 +83,7 @@ export type PriorityDropTarget =
   | { kind: "join"; channelId: string }
   | { kind: "insert"; beforeChannelId: string | null };
 
-/** Plan a row move using every channel, including channels hidden by the view. */
+/** Plan a row move within the table, keeping all peers in each tier together. */
 export function prioritiesForChannelDrop(
   channels: readonly { id: string; local_priority?: number; solo?: boolean }[],
   channelId: string,
@@ -122,9 +122,8 @@ export function prioritiesForChannelDrop(
     .map((id) => [id, index + 1])));
 }
 
-/** Merge the built-in CONST Model Marketplace row into the channel priority order without collisions. */
+/** Merge the marketplace into the sorted, visible local tiers and number them from one. */
 export function buildModelMarketPriorityItems<T extends { id: string; local_priority: number; enabled: boolean }>({
-  allLocal,
   visibleLocal,
   includePlatformMarket,
   platformEnabled,
@@ -132,7 +131,6 @@ export function buildModelMarketPriorityItems<T extends { id: string; local_prio
   preferLocalSupply,
   pendingPlatformPriority,
 }: {
-  allLocal: readonly T[];
   visibleLocal: readonly T[];
   includePlatformMarket: boolean;
   platformEnabled: boolean;
@@ -140,17 +138,9 @@ export function buildModelMarketPriorityItems<T extends { id: string; local_prio
   preferLocalSupply: boolean;
   pendingPlatformPriority?: number;
 }): {
-  allItems: ModelMarketPriorityRow<T>[];
   displayItems: ModelMarketPriorityRow<T>[];
   platformPriority: number | undefined;
 } {
-  if (!includePlatformMarket) {
-    return {
-      allItems: [...allLocal],
-      displayItems: [...visibleLocal],
-      platformPriority: undefined,
-    };
-  }
   const rawRank = pendingPlatformPriority !== undefined && isValidLocalPriority(pendingPlatformPriority)
     ? pendingPlatformPriority
     : persistedPlatformPriority !== undefined && isValidLocalPriority(persistedPlatformPriority)
@@ -159,71 +149,35 @@ export function buildModelMarketPriorityItems<T extends { id: string; local_prio
         ? Number.POSITIVE_INFINITY
         : 0;
 
-  let marketPriority: number;
-  let priorityOverrides: Map<string, number> | null = null;
-  const rankSource = visibleLocal.length > 0 ? allLocal : visibleLocal;
-  if (rawRank === Number.POSITIVE_INFINITY) {
-    const maxLocal = rankSource.reduce((max, item) => Math.max(max, item.local_priority), 0);
-    const candidate = Math.min(maxLocal + 1, MAX_LOCAL_PRIORITY);
-    if (!rankSource.some((item) => item.local_priority === candidate)) {
-      marketPriority = candidate;
-    } else {
-      priorityOverrides = new Map();
-      marketPriority = 1;
-    }
-  } else if (rawRank >= 1 && !rankSource.some((item) => item.local_priority === rawRank)) {
-    marketPriority = rawRank;
-  } else {
-    priorityOverrides = new Map();
-    marketPriority = 1;
-  }
-
-  if (priorityOverrides) {
-    const groups: string[][] = [];
-    const pushLocalGroups = (items: readonly T[]) => {
-      let lastPriority: number | null = null;
-      for (const item of items) {
-        if (lastPriority === item.local_priority && groups.length > 0) {
-          groups[groups.length - 1].push(item.id);
-        } else {
-          groups.push([item.id]);
-          lastPriority = item.local_priority;
-        }
-      }
-    };
-    const before = allLocal.filter((item) => item.local_priority < rawRank);
-    const after = allLocal.filter((item) => item.local_priority >= rawRank);
-    pushLocalGroups(before);
-    groups.push([PLATFORM_MARKET_PRIORITY_ID]);
-    pushLocalGroups(after);
-    groups.forEach((ids, index) => {
-      const tier = Math.min(index + 1, MAX_LOCAL_PRIORITY);
-      for (const id of ids) {
-        if (id === PLATFORM_MARKET_PRIORITY_ID) marketPriority = tier;
-        else priorityOverrides!.set(id, tier);
-      }
+  // Compare the saved ranks before compacting. Only visible tiers count, and
+  // the marketplace precedes local channels at the same saved rank.
+  const displayItems: ModelMarketPriorityRow<T>[] = [];
+  let platformPriority: number | undefined;
+  let tier = 0;
+  let previousLocal: number | undefined;
+  const insertMarket = () => {
+    platformPriority = ++tier;
+    displayItems.push({
+      id: PLATFORM_MARKET_PRIORITY_ID,
+      local_priority: platformPriority,
+      enabled: platformEnabled,
+      isPlatformMarket: true,
+      solo: true,
     });
-  }
-
-  const platformRow: PlatformMarketPriorityItem = {
-    id: PLATFORM_MARKET_PRIORITY_ID,
-    local_priority: marketPriority,
-    enabled: platformEnabled,
-    isPlatformMarket: true,
-    solo: true,
   };
-  const projectLocal = (items: readonly T[]): ModelMarketPriorityRow<T>[] => items.map((item) => {
-    const nextPriority = priorityOverrides?.get(item.id);
-    return nextPriority !== undefined ? { ...item, local_priority: nextPriority } : item;
-  });
-  const allItems = [...projectLocal(allLocal), platformRow].sort((a, b) => a.local_priority - b.local_priority);
-  const displayItems = [...projectLocal(visibleLocal), platformRow].sort((a, b) => a.local_priority - b.local_priority);
-  return { allItems, displayItems, platformPriority: marketPriority };
+  for (const item of visibleLocal) {
+    if (includePlatformMarket && platformPriority === undefined && item.local_priority >= rawRank) insertMarket();
+    if (item.local_priority !== previousLocal) tier++;
+    previousLocal = item.local_priority;
+    displayItems.push(item.local_priority === tier ? item : { ...item, local_priority: tier });
+  }
+  if (includePlatformMarket && platformPriority === undefined) insertMarket();
+  return { displayItems, platformPriority };
 }
 
 /** Reconcile a drop patch against persisted and in-flight priorities so concurrent drags stay collision-free. */
 export function finalizePrioritySavePatch(
-  displayedAllItems: readonly { id: string; local_priority: number }[],
+  displayItems: readonly { id: string; local_priority: number }[],
   persistedLocalChannels: readonly { id: string; local_priority?: number }[],
   persistedPlatformPriority: number | undefined,
   dropPatch: Readonly<Record<string, number>>,
@@ -232,34 +186,34 @@ export function finalizePrioritySavePatch(
 ): Record<string, number> {
   if (Object.keys(dropPatch).length === 0) return {};
   const desired = new Map<string, number>();
-  for (const item of displayedAllItems) {
+  for (const item of displayItems) {
     desired.set(item.id, dropPatch[item.id] ?? item.local_priority);
   }
+  // Signing out hides the marketplace, but must not let compacted local ranks
+  // move it past unrelated channels. Count tiers after merges and splits.
+  const market = pendingPriorities?.[PLATFORM_MARKET_PRIORITY_ID] ?? persistedPlatformPriority;
+  if (!includePlatformMarket && market !== undefined) {
+    const beforeMarket = new Set<number>();
+    for (const channel of persistedLocalChannels) {
+      const tier = desired.get(channel.id);
+      const rank = pendingPriorities?.[channel.id] ?? channel.local_priority;
+      if (tier !== undefined && rank !== undefined && rank < market) beforeMarket.add(tier);
+    }
+    const slot = beforeMarket.size + 1;
+    for (const [id, tier] of desired) {
+      if (tier >= slot) desired.set(id, tier + 1);
+    }
+    desired.set(PLATFORM_MARKET_PRIORITY_ID, slot);
+  }
   const result: Record<string, number> = {};
-  for (const channel of persistedLocalChannels) {
-    const next = desired.get(channel.id);
-    const overridesPending = pendingPriorities != null
-      && Object.prototype.hasOwnProperty.call(pendingPriorities, channel.id)
-      && next !== pendingPriorities[channel.id];
-    if (next !== undefined && (next !== channel.local_priority || overridesPending)) {
-      result[channel.id] = next;
+  function reconcile(id: string, persisted: number | undefined) {
+    const next = desired.get(id);
+    const pending = pendingPriorities?.[id];
+    if (next !== undefined && (next !== persisted || (pending !== undefined && next !== pending))) {
+      result[id] = next;
     }
   }
-  if (includePlatformMarket) {
-    const nextPlatform = desired.get(PLATFORM_MARKET_PRIORITY_ID);
-    const overridesPendingPlatform = pendingPriorities != null
-      && Object.prototype.hasOwnProperty.call(pendingPriorities, PLATFORM_MARKET_PRIORITY_ID)
-      && nextPlatform !== pendingPriorities[PLATFORM_MARKET_PRIORITY_ID];
-    if (
-      nextPlatform !== undefined
-      && (
-        persistedPlatformPriority === undefined
-        || nextPlatform !== persistedPlatformPriority
-        || overridesPendingPlatform
-      )
-    ) {
-      result[PLATFORM_MARKET_PRIORITY_ID] = nextPlatform;
-    }
-  }
+  for (const channel of persistedLocalChannels) reconcile(channel.id, channel.local_priority);
+  reconcile(PLATFORM_MARKET_PRIORITY_ID, persistedPlatformPriority);
   return result;
 }

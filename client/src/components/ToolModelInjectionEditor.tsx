@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Lock, Plus, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
-import { DialogBackdrop } from "../DialogBackdrop";
+import { DialogBackdrop, DialogPanel } from "../DialogBackdrop";
 import { ModalCloseButton } from "../ModalCloseButton";
 import { useEscapeDismiss } from "../useEscapeDismiss";
 import { InlineActionFeedback, type InlineActionFeedbackValue } from "../account/InlineActionFeedback";
@@ -44,18 +44,19 @@ export default function InjectionEditor({ value, onChange, saving, feedback, sav
     setAddition("");
   };
   return <DialogBackdrop aria-labelledby="tool-model-injection-title">
-    <div className="modal-panel model-alias-modal compatibility-editor-modal">
+    <DialogPanel className="modal-panel model-alias-modal compatibility-editor-modal" header={
       <div className="section-title-row">
-        <div><h2 id="tool-model-injection-title">{t("toolModelInjection.title")}</h2>
-          <p className="section-hint">{t("toolModelInjection.editorHint")}</p></div>
+        <h2 id="tool-model-injection-title">{t("toolModelInjection.title")}</h2>
         <ModalCloseButton onClick={onClose} disabled={saving} />
       </div>
+    }>
+      <p className="dialog-intro">{t("toolModelInjection.editorHint")}</p>
       {value.all_models && <p className="model-rule-note">{t("toolModelInjection.allModelsNote")}</p>}
       {loading && <p role="status">{t("common.loading")}</p>}
       {error && <div className="test-result error compatibility-editor-load-error" role="alert">
         <span>{t("toolModelInjection.loadFailed", { error })}</span>
         <button type="button" className="quiet" disabled={loading} onClick={() => void load()}>
-          <RefreshCw size={14} />{t("common.retry")}</button>
+          <RefreshCw className={loading ? "spin-icon" : undefined} size={14} />{t("common.retry")}</button>
       </div>}
       <div className="compatibility-editor-groups">
         <section className="model-rule-section">
@@ -93,6 +94,6 @@ export default function InjectionEditor({ value, onChange, saving, feedback, sav
           {saveButton}
         </div>
       </div>
-    </div>
+    </DialogPanel>
   </DialogBackdrop>;
 }

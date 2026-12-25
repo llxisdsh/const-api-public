@@ -1639,9 +1639,16 @@ pub(crate) struct EndpointRegistryManifest {
     pub(crate) version: i64,
     #[serde(default)]
     pub(crate) platform_id: String,
+    // Former account origins identify their original shard, never a network destination.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) legacy_home_servers: HashMap<String, String>,
     pub(crate) expires_at: String,
     #[serde(default)]
     pub(crate) endpoints: Vec<EndpointRegistryNode>,
+    // Old readers reject the whole document if even one ordinary endpoint
+    // requires a newer client. Keep independent shards out of that array.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) shard_endpoints: Vec<EndpointRegistryNode>,
     #[serde(default)]
     pub(crate) signature: String,
 }
@@ -1673,6 +1680,8 @@ pub(crate) struct EndpointDiscoveryResult {
     pub(crate) source: String,
     pub(crate) version: i64,
     pub(crate) platform_id: String,
+    #[serde(skip)]
+    pub(crate) legacy_home_servers: HashMap<String, String>,
     pub(crate) endpoints: Vec<Endpoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) refresh_warning: Option<String>,

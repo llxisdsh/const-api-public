@@ -1187,6 +1187,13 @@ impl StreamRenderer {
     }
 
     fn render_error(&mut self, error: &CanonicalError, output: &mut Vec<u8>) {
+        // After content or a tool call starts, preserve the original terminal
+        // error. Adding a new recovery signal could cause a duplicate action.
+        let projected = self
+            .source_protocol
+            .filter(|&source| source != self.protocol && self.blocks.is_empty())
+            .and_then(|_| crate::protocol::error::project_recovery_error(error, self.protocol));
+        let error = projected.as_ref().unwrap_or(error);
         // A parser-level error can arrive after content_block_start but before
         // the provider's terminal event. A stop on an interrupted tool would
         // incorrectly authorize SDK consumers to finalize its arguments.
@@ -1210,6 +1217,20 @@ impl StreamRenderer {
         });
         match self.protocol {
             ProtocolKind::OpenAiResponses => {
+                // Codex reads throttling from response.failed, not a statusless
+                // error event. Do not invite a retry after publishing content.
+                if projected.is_some()
+                    && error.provider_code.as_deref() == Some("rate_limit_exceeded")
+                {
+                    let mut response = self.responses_response("failed");
+                    response["error"] = payload["error"].clone();
+                    named_event(
+                        output,
+                        "response.failed",
+                        json!({"type":"response.failed","response":response}),
+                    );
+                    return;
+                }
                 // Public Responses uses top-level fields; Codex also reads the
                 // nested provider error. Both require the JSON event type.
                 let mut payload = payload;

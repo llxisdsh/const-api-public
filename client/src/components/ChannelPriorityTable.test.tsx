@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { applyLocalPriorities } from "../channelOrdering";
+import { applyLocalPriorities, buildModelMarketPriorityItems, PLATFORM_MARKET_PRIORITY_ID } from "../channelOrdering";
 import { ChannelPriorityTable } from "./ChannelPriorityTable";
 
 const initial: { id: string; name: string; local_priority: number; enabled: boolean; solo?: boolean }[] = [
@@ -45,7 +45,7 @@ function Harness({ save = vi.fn().mockResolvedValue(true), disabled = false, ite
 }) {
   const [channels, setChannels] = useState(items);
   useEffect(() => setChannels(items), [items]);
-  return <ChannelPriorityTable channels={channels} allChannels={channels} disabled={disabled}
+  return <ChannelPriorityTable channels={channels} disabled={disabled}
     selectedId="a" header={<span>Channels</span>} empty="Empty" name={(channel) => channel.name}
     onOpen={onOpen} onSave={(values) => {
       setChannels((current) => applyLocalPriorities(current, values));
@@ -62,6 +62,29 @@ function move(y: number, x = 526) { fireEvent.pointerMove(window, { pointerId: 1
 function drop(y: number, x = 526) { fireEvent.pointerUp(window, { pointerId: 1, clientX: x, clientY: y }); }
 
 describe("inline channel priority drag", () => {
+  test("starts at one with a missing first tier and stays there when dragged above the header", () => {
+    const save = vi.fn().mockResolvedValue(true);
+    const { displayItems } = buildModelMarketPriorityItems({
+      visibleLocal: [
+        { id: "agy", name: "Antigravity", local_priority: 2, enabled: true },
+        { id: "backup", name: "Backup", local_priority: 4, enabled: false },
+      ],
+      includePlatformMarket: true, platformEnabled: true, persistedPlatformPriority: 3, preferLocalSupply: true,
+    });
+    const items = displayItems.map((row) => row.isPlatformMarket ? { ...row, name: "Market" } : row);
+    render(<Harness items={items} save={save} />);
+    const numbers = () => screen.getAllByRole("button").map((button) => button.textContent);
+    expect(numbers()).toEqual(["1", "2", "3"]);
+    begin("Antigravity", 130); move(20); drop(20);
+    expect(save).not.toHaveBeenCalled();
+    expect(numbers()).toEqual(["1", "2", "3"]);
+    begin("Market", 190); move(20);
+    expect(document.querySelector(".supplier-priority-drag-preview")).toHaveTextContent("Market1");
+    drop(20);
+    expect(handle("Market")).toHaveTextContent("1");
+    expect(numbers()).toEqual(["1", "2", "3"]);
+    expect(save).toHaveBeenCalledExactlyOnceWith({ [PLATFORM_MARKET_PRIORITY_ID]: 1, agy: 2 });
+  });
   test("pressing lifts immediately, but click jitter does not start dragging or save", () => {
     const save = vi.fn().mockResolvedValue(true);
     const { container } = render(<Harness save={save} />);
@@ -372,11 +395,33 @@ describe("inline channel priority drag", () => {
     fireEvent.keyDown(handle("Backup"), { key: "Escape" });
     expect(handle("Backup")).toHaveTextContent("3");
     fireEvent.keyDown(handle("Backup"), { key: "ArrowDown" });
+    fireEvent.keyDown(handle("Backup"), { key: "ArrowUp" });
+    expect(handle("Backup")).toHaveTextContent("2");
     fireEvent.blur(handle("Backup"));
     expect(handle("Backup")).toHaveTextContent("3");
     fireEvent.keyDown(handle("Backup"), { key: "ArrowUp" });
     fireEvent.keyDown(handle("Backup"), { key: "Enter" });
     await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith({ c: 2 }));
+  });
+  test("keyboard merges preview and save contiguous tiers, including the marketplace", () => {
+    const save = vi.fn().mockResolvedValue(true);
+    const items = [
+      { id: "a", name: "Account A", local_priority: 1, enabled: true },
+      { id: "b", name: "Account B", local_priority: 2, enabled: true },
+      { id: "market", name: "Market", local_priority: 3, enabled: true, solo: true },
+    ];
+    render(<Harness save={save} items={items} />);
+    const numbers = () => screen.getAllByRole("button").map((button) => button.textContent);
+    fireEvent.keyDown(handle("Account A"), { key: "ArrowDown" });
+    expect(numbers()).toEqual(["1", "1", "2"]);
+    fireEvent.keyDown(handle("Account A"), { key: "ArrowUp" });
+    expect(numbers()).toEqual(["1", "2", "3"]);
+    fireEvent.keyDown(handle("Account A"), { key: "Enter" });
+    expect(save).not.toHaveBeenCalled();
+    fireEvent.keyDown(handle("Account A"), { key: "ArrowDown" });
+    fireEvent.keyDown(handle("Account A"), { key: "Enter" });
+    expect(save).toHaveBeenCalledExactlyOnceWith({ b: 1, market: 2 });
+    expect(numbers()).toEqual(["1", "1", "2"]);
   });
   test("solo Model Marketplace row cannot be joined on drag and moves cleanly via keyboard", async () => {
     const save = vi.fn().mockResolvedValue(true);

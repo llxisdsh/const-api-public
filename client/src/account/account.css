@@ -1089,7 +1089,6 @@
 }
 
 .account-center-billing-detail.detail-drawer {
-  display: block;
   width: min(680px, calc(100vw - 240px));
   min-width: 520px;
 }

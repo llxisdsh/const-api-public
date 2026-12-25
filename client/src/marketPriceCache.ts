@@ -22,6 +22,7 @@ type WirePriceSnapshot = Omit<MarketPriceSnapshot, "models" | "my_offers"> & {
 };
 
 type PriceResponse = {
+  refresh_pending?: boolean;
   data?: WirePriceSnapshot;
   revision?: string;
   not_modified?: boolean;
@@ -131,6 +132,11 @@ export function createMarketPriceCache(now: () => number = Date.now) {
           }
           snapshot = { ...snapshot, model_index: cached.snapshot.model_index, model_directory: cached.snapshot.model_directory };
         }
+      }
+      // A server may return a previous revision while rebuilding in the
+      // background. The hint also changes on not_modified responses.
+      if (Boolean(snapshot.refreshPending) !== (response.refresh_pending === true)) {
+        snapshot = { ...snapshot, refreshPending: response.refresh_pending === true };
       }
       if (generation === startedGeneration) {
         pages.delete(key);
@@ -267,6 +273,7 @@ export function createMarketPriceCache(now: () => number = Date.now) {
       checkCurrent();
       const snapshot: MarketPriceSnapshot = {
         ...result, view: "catalog", directoryPurpose: purpose, directoryUnavailable, marketError,
+        marketEmpty: !!index && !index.models.length && !index.model_index?.length && !index.model_total,
       };
       lastAvailable = { key: availableKey(scope, query, purpose, online), scope, snapshot };
       return snapshot;
@@ -301,10 +308,20 @@ export function createMarketPriceCache(now: () => number = Date.now) {
         return read(keyFor(scope, detailQuery))?.snapshot;
       });
     }
-    return finish(plan.snapshot(details));
+    const snapshot = plan.snapshot(details);
+    if (details?.refreshPending) snapshot.refreshPending = true;
+    return finish(snapshot);
   }
 
   return {
+    revalidate() {
+      // Keep the displayed data and validators, including the exact-ID page.
+      // Drop freshness only. A request started before this signal cannot renew it.
+      generation += 1;
+      inFlight.clear();
+      for (const page of pages.values()) page.checkedAt = -Infinity;
+      directoryCache = undefined;
+    },
     clear() {
       generation += 1;
       pages.clear();

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
-import { DialogBackdrop } from "../DialogBackdrop";
+import { DialogBackdrop, DialogPanel } from "../DialogBackdrop";
 import { ModalCloseButton } from "../ModalCloseButton";
 import type { LanShareConnectionInfo } from "../lanShareConnectionInfo";
 import { LanShareConnectionImport } from "./LanShareConnectionImport";
@@ -23,7 +23,7 @@ export function LanShareConnectionWizard({
 
   return (
     <DialogBackdrop aria-labelledby="lan-share-connection-wizard-title">
-      <div className="modal-panel lan-share-connection-wizard">
+      <DialogPanel className="modal-panel lan-share-connection-wizard" header={
         <div className="section-title-row">
           <div>
             <h2 id="lan-share-connection-wizard-title">{t("lanShare.connectionWizardTitle")}</h2>
@@ -31,6 +31,7 @@ export function LanShareConnectionWizard({
           </div>
           <ModalCloseButton onClick={onClose} disabled={disabled} />
         </div>
+      }>
 
         <LanShareConnectionImport disabled={disabled} onParsed={setConnection} />
 
@@ -47,7 +48,7 @@ export function LanShareConnectionWizard({
             {t("lanShare.startConnectionSetup")}
           </button>
         </div>
-      </div>
+      </DialogPanel>
     </DialogBackdrop>
   );
 }

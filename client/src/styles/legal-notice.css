@@ -73,7 +73,6 @@
   display: flex;
   gap: 20px;
   padding: 0 22px;
-  border-bottom: 1px solid var(--border);
 }
 
 .legal-document-tabs button {
@@ -81,7 +80,6 @@
   align-items: center;
   gap: 7px;
   min-height: 38px;
-  margin-bottom: -1px;
   padding: 0 2px;
   border: 0;
   border-bottom: 2px solid transparent;

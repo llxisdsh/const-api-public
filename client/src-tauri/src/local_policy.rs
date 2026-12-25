@@ -23,7 +23,6 @@ pub(crate) fn enforce(config: &mut crate::model::ClientConfig) {
     config.supplier_auto_start = false;
     config.platform_priority = None;
     config.platform_supply_enabled = false;
-    config.max_input_price_usd_per_1m = None;
     config.prefer_local_supply = true;
     config.supplier.server_ws_url.clear();
     config.supplier.server_quic_url.clear();
@@ -185,7 +184,7 @@ mod tests {
         assert!(!config.supplier_auto_start);
         assert!(!config.platform_supply_enabled);
         assert_eq!(config.platform_priority, None);
-        assert_eq!(config.max_input_price_usd_per_1m, None);
+        assert_eq!(config.max_input_price_usd_per_1m, Some(2.5));
         assert!(config.channels.iter().all(|channel| !channel.share_enabled));
         assert!(
             config
@@ -202,6 +201,24 @@ mod tests {
                 .is_none()
         );
         assert!(crate::config::client_data_root().ends_with(".const-api-local"));
+    }
+
+    #[test]
+    fn local_price_limit_survives_save_and_reload_without_platform_access() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("client.json");
+        let defaults = crate::config::default_config();
+        std::fs::write(&path, serde_json::to_vec(&defaults).unwrap()).unwrap();
+        let initial = crate::config::load_config_from_path(&path).unwrap();
+        let live = std::sync::Arc::new(crate::config::LiveClientConfig::new(initial));
+        for limit in [Some(1.25), Some(0.0), None] {
+            let saved = crate::save_max_input_price_limit_authoritatively(&path, &live, limit).unwrap();
+            assert_eq!(saved, limit);
+            let loaded = crate::config::load_config_from_path(&path).unwrap();
+            assert_eq!(loaded.max_input_price_usd_per_1m, limit);
+            assert!(loaded.endpoints.is_empty());
+            assert!(!loaded.platform_supply_enabled);
+        }
     }
 
     #[tokio::test]

@@ -21,7 +21,7 @@ fn options(rows: &Value, output: &mut Map<String, Value>) {
     }
 }
 
-fn offered(info: &Value) -> Result<Map<String, Value>> {
+pub(super) fn offered(info: &Value) -> Result<Map<String, Value>> {
     let mut ids = Map::new();
     if let Some(option) = select(info, "model") {
         options(&option["options"], &mut ids);
@@ -41,8 +41,8 @@ fn offered(info: &Value) -> Result<Map<String, Value>> {
         !ids.is_empty(),
         "{}",
         native_text(
-            "agy 已连接，但此账号未返回可用模型。请确认 Google 授权使用了有 Antigravity 订阅的账号，再重新检测。",
-            "agy connected but returned no models for this account. Check which Google account has the Antigravity subscription, then run detection again.",
+            "agy 已连接，但未返回可用模型。请检查网络和代理，确认登录的账号有 Antigravity 订阅后重新检测。",
+            "agy connected but returned no models. Check the network, proxy and signed-in Antigravity subscription, then run detection again.",
         )
     );
     Ok(ids)
@@ -86,10 +86,10 @@ impl Session {
     pub(crate) async fn choose_model(
         &mut self,
         request: &crate::antigravity_models::AcpModelRequest<'_>,
+        ids: Map<String, Value>,
     ) -> Result<SelectedModel> {
         let model = request.id;
         let effort = request.effort.as_deref();
-        let ids = offered(&self.info)?;
         let mut target = model.to_owned();
         let mut level = effort.filter(|level| *level != "auto");
         let mut disable_adjustment = None;

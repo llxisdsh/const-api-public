@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io;
+use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -35,6 +36,7 @@ pub(crate) enum Saved {
 pub(crate) enum StartError {
     Tools(anyhow::Error),
     Session(anyhow::Error),
+    EmptyCatalog(anyhow::Error),
 }
 
 impl Running {
@@ -43,28 +45,59 @@ impl Running {
         tools: ToolCatalog,
         requires_tool: bool,
         saved: Option<Saved>,
-    ) -> Result<Self, StartError> {
+    ) -> Result<(Self, serde_json::Map<String, Value>), StartError> {
+        let started = Instant::now();
+        let tools = (!tools.advertised().is_empty()).then(|| Arc::new(tools));
+        // A reconnecting CLI can open an ACP session with no models. Only
+        // restart before the first prompt, with a fresh bridge and full history.
+        // A populated menu missing the requested model is a different error.
+        match Self::open_once(channel, tools.clone(), requires_tool, saved).await {
+            Err(StartError::EmptyCatalog(_))
+                if !crate::upstream_transport::probe_budget_active()
+                    && started.elapsed() < super::START_TIMEOUT =>
+            {
+                Self::open_once(channel, tools, requires_tool, None).await
+            }
+            result => result,
+        }
+    }
+
+    async fn with_models(self) -> Result<(Self, serde_json::Map<String, Value>), StartError> {
+        match super::catalog::offered(&self.session.info) {
+            Ok(models) => Ok((self, models)),
+            Err(error) => {
+                self.session.finish().await.map_err(StartError::Session)?;
+                Err(StartError::EmptyCatalog(error))
+            }
+        }
+    }
+
+    async fn open_once(
+        channel: &crate::model::ChannelConfig,
+        tools: Option<Arc<ToolCatalog>>,
+        requires_tool: bool,
+        saved: Option<Saved>,
+    ) -> Result<(Self, serde_json::Map<String, Value>), StartError> {
         // Fallback is safe here because this turn has not submitted a prompt.
         // Opening a disk snapshot checks its owner again against the channel.
         let snapshot = match saved {
             Some(Saved::Running(mut live)) => {
                 if live.session.reactivate(channel).await.unwrap_or(false) {
-                    return Ok(*live);
+                    return live.with_models().await;
                 }
                 live.session.close_after_turn(true).await
             }
             Some(Saved::Disk(snapshot)) => Some(snapshot),
             None => None,
         };
-        let bridge = if tools.advertised().is_empty() {
-            None
-        } else {
-            Some(ToolBridge::listen(tools).await.map_err(StartError::Tools)?)
+        let bridge = match tools {
+            None => None,
+            Some(tools) => Some(ToolBridge::listen(tools).await.map_err(StartError::Tools)?),
         };
         let session = Session::open_or_resume(channel, bridge.as_ref(), requires_tool, snapshot)
             .await
             .map_err(StartError::Session)?;
-        Ok(Self { session, bridge })
+        Self { session, bridge }.with_models().await
     }
 
     pub(crate) async fn finish_turn(mut self, keep: bool) -> Option<Saved> {

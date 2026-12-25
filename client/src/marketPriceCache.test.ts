@@ -199,6 +199,34 @@ test("revalidates expired content and merges only the timestamp when unchanged",
   expect(invoke).toHaveBeenCalledTimes(2);
 });
 
+test("a late empty response cannot overwrite a new quote after registration", async () => {
+  const cache = createMarketPriceCache(() => 0);
+  let finish!: (value: unknown) => void;
+  invoke.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+  const cold = cache.fetch("a", query);
+  cache.revalidate();
+  const joined = { ...data, model_total: 1 };
+  invoke.mockResolvedValueOnce({ data: joined, revision: "active" });
+  await cache.fetch("a", query);
+  finish({ data, revision: "empty" });
+  await cold;
+  expect(await cache.fetch("a", query)).toBe(joined);
+  expect(invoke).toHaveBeenCalledTimes(2);
+});
+
+test("clears the pending hint on an unchanged revision without losing visible quotes", async () => {
+  const cache = createMarketPriceCache(() => 0);
+  await cache.fetch("a", query);
+  for (const pending of [true, false]) {
+    cache.revalidate();
+    expect(cache.peek("a", query)?.models).toBe(data.models);
+    invoke.mockResolvedValueOnce({ not_modified: true, revision: "r1", refresh_pending: pending || undefined });
+    const next = await cache.fetch("a", query);
+    expect(next.refreshPending).toBe(pending);
+    expect(next.models).toBe(data.models);
+  }
+});
+
 test("keeps old-server full responses compatible and replaces changed pages", async () => {
   let now = 0;
   const cache = createMarketPriceCache(() => now);

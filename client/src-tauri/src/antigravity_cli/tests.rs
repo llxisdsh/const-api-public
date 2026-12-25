@@ -325,6 +325,20 @@ async fn antigravity_agy_buffered_and_streamed_turns_use_the_selected_model_and_
             assert_eq!(native_output["candidates"][0]["content"]["parts"], json!([{"text":"hello world"}]));
             assert_eq!(native_output["usageMetadata"]["thoughtsTokenCount"], 2);
 
+            // Codex replays saved output after switching providers. Native
+            // Astra rejects even one plaintext part in reasoning.content.
+            let assert_replayable = |item: &Value| {
+                assert_eq!(item["summary"][0]["type"], "summary_text");
+                assert!(item.get("content").is_none());
+            };
+            let request = json!({"model":"fixture-model","input":"hello","reasoning":{"summary":"auto"}});
+            let buffered = supplier::forward_subscription_supplier_request(
+                &client, &config, "/v1/responses", &request.to_string(), false, None).await;
+            let wire = SurfaceEnvelope::from_payload(&buffered).unwrap();
+            let body: Value = serde_json::from_str(wire.body.utf8().unwrap()).unwrap();
+            assert_replayable(body["output"].as_array().unwrap().iter()
+                .find(|item| item["type"] == "reasoning").unwrap());
+
             for (input,terminal,expected) in [
                 (json!({"model":"fixture-model","instructions":"caller-only fixture Responses","input":"hello",
                     "reasoning":{"summary":"auto"},"stream":true}),"stream_end","response.completed"),
@@ -361,6 +375,14 @@ async fn antigravity_agy_buffered_and_streamed_turns_use_the_selected_model_and_
                     assert!(chunks.contains("analysis"));
                     assert!(chunks.contains("event: response.reasoning_summary_text.done"));
                     assert!(chunks.contains("event: response.reasoning_summary_part.done"));
+                    let events: Vec<Value> = chunks.lines()
+                        .filter_map(|line| line.strip_prefix("data: "))
+                        .filter_map(|data| serde_json::from_str(data).ok()).collect();
+                    let done = events.iter().find(|event| event["type"] == "response.output_item.done"
+                        && event["item"]["type"] == "reasoning").unwrap();
+                    assert_replayable(&done["item"]);
+                    let completed = events.iter().find(|event| event["type"] == "response.completed").unwrap();
+                    assert!(completed["response"]["output"].as_array().unwrap().contains(&done["item"]));
                 }
                 if terminal=="error" { assert!(!kinds.iter().any(|k|k=="stream_end")); }
             }
@@ -387,7 +409,9 @@ async fn antigravity_agy_buffered_and_streamed_turns_use_the_selected_model_and_
             assert_eq!(decoded["content"].as_array().unwrap().len(), 1);
             assert_eq!(decoded["content"][0]["text"], r#"{"title":"ACP"}"#);
             let trace = std::fs::read_to_string(home.join("fixture-methods")).unwrap();
-            assert_eq!(trace.lines().filter(|s|*s=="session/prompt").count(),7);
+            // One Chat, one Gemini, four Responses (one buffered, three
+            // streamed), and two Messages turns. No extra retry or dispatch.
+            assert_eq!(trace.lines().filter(|s|*s=="session/prompt").count(),8);
         };
         TEST_CLI.scope(cli, turns).await;
     }).await;
@@ -1107,6 +1131,33 @@ async fn antigravity_agy_channel_system_prefix_scopes_resumes_and_cleanup_preser
             assert_eq!(wire.header_map().unwrap()["x-const-error-code"], "context_length_exceeded");
             let rejected_body: Value = serde_json::from_str(wire.body.utf8().unwrap()).unwrap();
             assert_eq!(rejected_body["error"]["code"], "context_length_exceeded");
+            let profile = narrow.capability_profiles.last_mut().unwrap();
+            profile.input_tokens = Some(512);
+            profile.max_context_tokens = Some(512);
+            profile.output_tokens = Some(256);
+            for (size, output, limit) in [(1700, 128, "window"), (4096, 128, "input"), (12, 300, "output")] {
+                let messages = json!({"model":"fixture-model","max_tokens":output,"stream":true,
+                    "messages":[{"role":"user","content":"x".repeat(size)}]});
+                let rejected = supplier::forward_subscription_supplier_request(&client, &narrow,
+                    "/v1/messages", &messages.to_string(), false, None).await;
+                let wire = SurfaceEnvelope::from_payload(&rejected).unwrap();
+                assert_eq!(wire.status, Some(400));
+                let code = if limit == "output" { "output_limit_exceeded" } else { "context_length_exceeded" };
+                assert_eq!(wire.header_map().unwrap()["x-const-error-code"], code);
+                assert_eq!(rejected["error_code"], code);
+                assert_eq!(rejected["upstream_attempted"], false);
+                assert_eq!(rejected["context_limit"], limit);
+                let body: Value = serde_json::from_str(wire.body.utf8().unwrap()).unwrap();
+                assert_eq!(body["error"]["type"], "invalid_request_error");
+                let message = body["error"]["message"].as_str().unwrap();
+                if limit == "output" {
+                    assert!(!message.contains("prompt is too long"));
+                    assert!(message.contains("output token limit"));
+                } else {
+                    assert!(message.starts_with("prompt is too long: "), "{message}");
+                    assert!(message.contains(" tokens > 384 maximum"), "{message}");
+                }
+            }
             assert_eq!(std::fs::read(home.join("fixture-methods")).unwrap_or_default(), before);
             let sibling_supplier = crate::supplier_from_channel(&sibling);
             let private = supplier::forward_subscription_supplier_request(&client, &sibling_supplier, path,
@@ -1288,6 +1339,40 @@ fn follow(request: &Value, answer: Value, next: &str) -> Value {
         json!({"role":"user","content":next}),
     ]);
     request
+}
+
+#[tokio::test]
+async fn antigravity_agy_reopens_an_empty_menu_only_once_before_the_first_prompt() {
+    crate::tool_config::with_temp_home_async(|home| async move {
+        TEST_CLI.scope(MockCli::new(&home), async {
+            let config = crate::supplier_from_channel(&channel(&home));
+            let trace = home.join("fixture-methods");
+            let empty = home.join("fixture-methods.empty-menu");
+            let count = |method: &str| std::fs::read_to_string(&trace).unwrap()
+                .lines().filter(|line| *line == method).count();
+            let mut request = messages("hello");
+            request["tools"] = json!([{
+                "name":"WebSearch",
+                "input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}
+            }]);
+            std::fs::write(&empty, "once").unwrap();
+            let (status, answer) = scoped_messages(&config, &request, CALLER_A).await;
+            assert_eq!(status, 200);
+            assert_eq!(answer["content"][0]["name"], "WebSearch");
+            assert_eq!((count("session/new"), count("session/prompt")), (2, 1));
+
+            std::fs::write(&empty, "always").unwrap();
+            let (status, error) = scoped_messages(&config, &messages("second"), CALLER_B).await;
+            assert_eq!(status, 502);
+            assert_eq!(error["error"]["type"], "agy_empty_model_catalog");
+            assert_eq!((count("session/new"), count("session/prompt")), (4, 1));
+            let ((status, _), attempts) = crate::upstream_transport::with_probe_budget(
+                1, scoped_messages(&config, &messages("probe"), CALLER_B),
+            ).await;
+            assert_eq!((status, attempts), (502, 0));
+            assert_eq!((count("session/new"), count("session/prompt")), (5, 1));
+        }).await;
+    }).await;
 }
 
 #[tokio::test]
@@ -1659,12 +1744,12 @@ async fn antigravity_agy_reactivates_only_a_confirmed_session_and_current_menu()
             let high = crate::antigravity_models::requested_acp_model(
                 "fixture-legacy", r#"{"reasoning_effort":"high"}"#,
             ).unwrap();
-            legacy.choose_model(&high).await.unwrap();
+            legacy.choose_model(&high, catalog::offered(&legacy.info).unwrap()).await.unwrap();
             assert_eq!(legacy.info["configOptions"][1]["currentValue"], "high");
             legacy.call("session/prompt", json!({"sessionId":legacy.id,
                 "prompt":[{"type":"text","text":"verify-depth=fixture-legacy:high fixture-active-menu"}]})).await.unwrap();
             assert_eq!(legacy.info["configOptions"][0]["currentValue"], "fixture-default");
-            legacy.choose_model(&high).await.unwrap();
+            legacy.choose_model(&high, catalog::offered(&legacy.info).unwrap()).await.unwrap();
             assert_eq!(legacy.info["configOptions"][0]["currentValue"], "fixture-legacy");
             legacy.finish().await.unwrap();
             let trace = || std::fs::read_to_string(home.join("fixture-methods")).unwrap();
@@ -1739,7 +1824,7 @@ async fn antigravity_agy_parks_without_a_token_and_recovers_an_exited_process() 
                 };
                 assert!(!token.exists());
                 live.session.child.kill().await.unwrap();
-                let active = Running::open(
+                let (active, _) = Running::open(
                     &channel,
                     ToolCatalog::new(vec![]),
                     false,
@@ -1768,6 +1853,31 @@ async fn antigravity_agy_parks_without_a_token_and_recovers_an_exited_process() 
             .await;
     })
     .await;
+}
+
+#[test]
+fn antigravity_agy_prompt_omits_only_wire_signatures_on_tool_parts() {
+    let call = json!({"functionCall":{"name":"inspect","args":{"thoughtSignature":"argument"}}});
+    let result =
+        json!({"functionResponse":{"name":"inspect","response":{"thought_signature":"result"}}});
+    let mut body = json!({"contents":[
+        {"role":"user","parts":[{"text":"question"}]},
+        {"role":"model","parts":[call]},
+        {"role":"user","parts":[result]}
+    ]});
+    let expected = prompt::Prompt::from_gemini(&body, "anthropic_messages", false).unwrap();
+    body["contents"][1]["parts"][0]["thoughtSignature"] = "opaque".repeat(4096).into();
+    body["contents"][2]["parts"][0]["thought_signature"] = "other".into();
+    let actual = prompt::Prompt::from_gemini(&body, "anthropic_messages", false).unwrap();
+    assert_eq!(actual.blocks, expected.blocks);
+    for part in [call, result] {
+        assert!(
+            actual
+                .blocks
+                .iter()
+                .any(|block| block["text"] == part.to_string())
+        );
+    }
 }
 
 #[test]

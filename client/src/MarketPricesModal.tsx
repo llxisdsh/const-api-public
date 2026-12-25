@@ -112,6 +112,8 @@ export type MarketPriceSnapshot = {
   directoryPurpose?: DirectoryFilter;
   directoryUnavailable?: boolean;
   marketError?: string;
+  refreshPending?: boolean;
+  marketEmpty?: boolean;
   offer_group_total?: number;
   view?: MarketView;
   sort?: string;
@@ -139,6 +141,8 @@ export type MarketChannelPriceContext = {
 
 type MarketPricesModalProps = {
   platformAvailable: boolean;
+  starting?: boolean;
+  supplyKey?: string;
   cache?: MarketPriceCache;
   cacheScope?: string;
   cnyPerUSD?: number;
@@ -437,6 +441,8 @@ function groupSupplierOffers(offers: MarketSupplierOffer[]): MarketOfferGroup[] 
 
 export function MarketPricesModal({
   platformAvailable,
+  starting = false,
+  supplyKey,
   cache: sharedCache,
   cacheScope = "",
   cnyPerUSD,
@@ -483,11 +489,14 @@ export function MarketPricesModal({
   }>({ key: "channel", order: "asc" });
   const [expandedModels, setExpandedModels] = useState<Set<string>>(new Set());
   const [expandedOfferGroups, setExpandedOfferGroups] = useState<Set<string>>(new Set());
+  const contentRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(false);
   const requestVersionRef = useRef(0);
   const requestInFlightRef = useRef(false);
   const pendingRequestRef = useRef<MarketPriceRequest | null>(null);
   const [refreshGate] = useState(createRefreshGate);
+  const previousSupply = useRef({ starting, supplyKey });
+  const earlyRefreshes = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -507,6 +516,11 @@ export function MarketPricesModal({
     }, 220);
     return () => window.clearTimeout(timer);
   }, [query, debouncedQuery]);
+
+  // Start new results at the top, but keep the reading position on price refresh.
+  useEffect(() => {
+    if (contentRef.current) contentRef.current.scrollTop = 0;
+  }, [activeView, channelFilterId, debouncedQuery, page, purpose]);
 
   const drainMarketRequests = useCallback(async () => {
     if (requestInFlightRef.current) return;
@@ -627,13 +641,42 @@ export function MarketPricesModal({
   ]);
 
   useEffect(() => {
+    const previous = previousSupply.current;
+    previousSupply.current = { starting, supplyKey };
+    if (previous.supplyKey === supplyKey && previous.starting === starting) return;
+    earlyRefreshes.current = 0;
+    priceCache.revalidate();
+    if (document.visibilityState === "visible") setRefreshToken((current) => current + 1);
+  }, [priceCache, starting, supplyKey]);
+
+  // A cold dev server can have no suppliers yet. Check briefly for first
+  // registration, and follow an explicit stale response promptly. Don't
+  // keep polling a genuinely empty or offline market at the startup cadence.
+  const waitingForSupply = starting || snapshot?.marketEmpty || snapshot?.refreshPending;
+  useEffect(() => {
+    if (!waitingForSupply) {
+      earlyRefreshes.current = 0;
+      return;
+    }
+    if (loading || error || snapshot?.marketError || earlyRefreshes.current >= 12) return;
+    const timer = window.setTimeout(() => {
+      if (document.visibilityState !== "visible") return;
+      earlyRefreshes.current += 1;
+      priceCache.revalidate();
+      setRefreshToken((current) => current + 1);
+    }, snapshot?.refreshPending ? 1500 : 5000);
+    return () => window.clearTimeout(timer);
+  }, [waitingForSupply, snapshot, loading, error, priceCache]);
+
+  useEffect(() => {
     if (!platformAvailable && activeView === "offers") {
       return undefined;
     }
     // Capacity changes the indicative price; poll only while this dialog is open and visible.
     const timer = window.setInterval(() => {
-      if (document.visibilityState !== "visible") return;
+      if (document.visibilityState !== "visible" || requestInFlightRef.current) return;
       if (refreshGate.begin({ throttle: true })) {
+        priceCache.revalidate();
         setRefreshToken((current) => current + 1);
       }
     }, MARKET_PRICE_CACHE_TTL_MS);
@@ -645,12 +688,13 @@ export function MarketPricesModal({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", resume);
     };
-  }, [platformAvailable, activeView, refreshGate]);
+  }, [platformAvailable, activeView, refreshGate, priceCache]);
 
   const refreshSnapshot = useCallback(() => {
     if (!refreshGate.begin({ throttle: true })) return;
+    priceCache.revalidate();
     setRefreshToken((current) => current + 1);
-  }, [refreshGate]);
+  }, [refreshGate, priceCache]);
 
   const offerGroups = useMemo(
     () => groupSupplierOffers(snapshot?.my_offers ?? []),
@@ -748,19 +792,9 @@ export function MarketPricesModal({
   return (
     <DialogBackdrop
       className="market-prices-backdrop"
-      aria-labelledby="market-prices-title"
+      aria-label={t("market.title")}
     >
       <div className="modal-panel market-prices-modal">
-        <div className="section-title-row market-prices-title">
-          <div>
-            <h2 id="market-prices-title">{t("market.title")}</h2>
-            {platformAvailable && <p className="section-hint">{t("market.subtitle")}</p>}
-          </div>
-          <div className="market-prices-title-actions">
-            <ModalCloseButton onClick={onClose} />
-          </div>
-        </div>
-
         <div className="market-data-toolbar">
           <div
             className="account-center-tabs market-view-tabs"
@@ -772,6 +806,7 @@ export function MarketPricesModal({
               data-testid="market-catalog-tab"
               type="button"
               role="tab"
+              title={platformAvailable ? t("market.subtitle") : undefined}
               aria-selected={activeView === "catalog"}
               onClick={() => changeView("catalog")}
             >
@@ -815,34 +850,35 @@ export function MarketPricesModal({
               />
             </label>
           </div>
+          <ModalCloseButton onClick={onClose} />
         </div>
 
-        <div className="market-overview-shell">
-          {platformAvailable && <dl className="market-overview">
-            <div>
-              <dt>{t("market.routingPolicy")}</dt>
-              <dd>
-                <span>{t("market.withinBest")}</span>
-                <small>{t("market.routingPolicyHint")}</small>
-              </dd>
-            </div>
-            <div>
-              <dt>{t("market.updatedAt")}</dt>
-              <dd>{observedAt}</dd>
-            </div>
-          </dl>}
-          <button
-            className="quiet market-overview-refresh"
-            type="button"
-            disabled={!!loading}
-            onClick={refreshSnapshot}
-          >
-            <RefreshCw className={loading ? "spin-icon" : ""} size={15} />
-            {t("common.refresh")}
-          </button>
-        </div>
+        <div className="market-snapshot-content" ref={contentRef}>
+          <div className="market-overview-shell">
+            {platformAvailable && <dl className="market-overview">
+              <div>
+                <dt>{t("market.routingPolicy")}</dt>
+                <dd>
+                  <span>{t("market.withinBest")}</span>
+                  <small>{t("market.routingPolicyHint")}</small>
+                </dd>
+              </div>
+              <div>
+                <dt>{t("market.updatedAt")}</dt>
+                <dd>{observedAt}</dd>
+              </div>
+            </dl>}
+            <button
+              className="quiet market-overview-refresh"
+              type="button"
+              disabled={!!loading}
+              onClick={refreshSnapshot}
+            >
+              <RefreshCw className={loading ? "spin-icon" : ""} size={15} />
+              {t("common.refresh")}
+            </button>
+          </div>
 
-        <div className="market-snapshot-content">
           {!platformAvailable && activeView === "offers" && (
             <div className="market-inline-notice" role="status">
               <CircleDollarSign aria-hidden="true" size={20} />
@@ -1102,7 +1138,8 @@ export function MarketPricesModal({
                     <div className="market-empty market-empty-compact">
                       {modelTotal > 0
                         ? t("market.noMatches")
-                        : t("market.noModels")}
+                        : (starting || snapshot.refreshPending) && earlyRefreshes.current < 12
+                          ? t("market.waitingForSupply") : t("market.noModels")}
                     </div>
                   )}
                 </div>
@@ -1272,11 +1309,10 @@ export function MarketPricesModal({
               )}
             </div>
           ) : null}
+          {platformAvailable && <p className="market-disclaimer">
+            {t("market.disclaimer", { count: snapshot?.history_record_limit ?? 5000 })}
+          </p>}
         </div>
-
-        {platformAvailable && <p className="market-disclaimer">
-          {t("market.disclaimer", { count: snapshot?.history_record_limit ?? 5000 })}
-        </p>}
       </div>
     </DialogBackdrop>
   );

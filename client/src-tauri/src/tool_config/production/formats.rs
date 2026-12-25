@@ -377,30 +377,7 @@ pub(crate) fn claude_desktop_inference_models(
     config: &crate::model::ClientConfig,
     models: &[ToolModelInfo],
 ) -> Vec<serde_json::Value> {
-    let model_ids = models
-        .iter()
-        .map(|model| model.id.trim())
-        .filter(|model| {
-            !model.is_empty() && *model != "code-cheap" && *model != LOCAL_PLACEHOLDER_KEY
-        })
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    let mut routes = crate::model_compatibility::anthropic_model_routes(config, &model_ids);
-    if let Some(policy) = models
-        .iter()
-        .find_map(|model| model.presentation.as_deref())
-    {
-        // Alias generation must not resurrect models hidden from the tool
-        // list. Route eligibility and context intersections are unchanged.
-        routes.retain(|route| !policy.rank(&crate::config::public_model_name(route)).1);
-        routes.sort_by_cached_key(|route| {
-            (
-                std::cmp::Reverse(policy.rank(&crate::config::public_model_name(route)).0),
-                route.clone(),
-            )
-        });
-    }
-    routes
+    crate::tool_model_metadata::claude_picker_models(config, models)
         .into_iter()
         .map(|route| {
             let (_, _, supports_1m) = crate::tool_model_metadata::route_token_limits(config, &route, models);

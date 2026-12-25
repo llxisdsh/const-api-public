@@ -1096,6 +1096,195 @@ fn streamed_gemini_text_signature_survives_responses_client_continuation() {
 }
 
 #[test]
+fn recovery_errors_use_the_callers_protocol_in_json_and_sse() {
+    use ProtocolKind::*;
+    let ctx = AdapterContext::legacy_bridge("model");
+    for source in PROTOCOLS {
+        let native = match source {
+            AnthropicMessages => {
+                json!({"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 1001 tokens > 1000 maximum"}})
+            }
+            GeminiNative => {
+                json!({"error":{"code":400,"status":"INVALID_ARGUMENT","message":"The input token count (1001) exceeds the maximum number of tokens allowed (1000)."}})
+            }
+            _ => {
+                json!({"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}})
+            }
+        };
+        for target in PROTOCOLS {
+            let converted =
+                crate::protocol::convert_response_non_stream(source, target, &native, &ctx, &ctx)
+                    .unwrap();
+            if source == target {
+                assert_eq!(converted.body, native);
+                continue;
+            }
+            let mut converter = stream_converter(source, target, "model");
+            let wire = format!("data: {native}\n\n");
+            let mut out = converter.push(wire.as_bytes()).to_vec();
+            out.extend_from_slice(&converter.finish());
+            let frames = parse_sse_json_events(&out);
+            let terminal = frames.last().unwrap();
+            for body in [&converted.body, terminal] {
+                let error = &body["error"];
+                match target {
+                    OpenAiChat | OpenAiResponses => assert_eq!(
+                        error["code"], "context_length_exceeded",
+                        "{source} -> {target}"
+                    ),
+                    AnthropicMessages => {
+                        assert_eq!(error["type"], "invalid_request_error");
+                        assert!(
+                            error["message"]
+                                .as_str()
+                                .unwrap()
+                                .starts_with("prompt is too long: ")
+                        );
+                    }
+                    GeminiNative => {
+                        assert_eq!(error["code"], 400);
+                        assert_eq!(error["status"], "INVALID_ARGUMENT");
+                        assert!(error.get("details").is_none());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn recovery_errors_keep_rate_overload_and_invalid_output_distinct() {
+    use ProtocolKind::*;
+    let ctx = AdapterContext::legacy_bridge("model");
+    let stream = |source, target, body: &serde_json::Value| {
+        let mut converter = stream_converter(source, target, "model");
+        let wire = format!("data: {body}\n\n");
+        let mut out = converter.push(wire.as_bytes()).to_vec();
+        out.extend_from_slice(&converter.finish());
+        parse_sse_json_events(&out).pop().unwrap()
+    };
+    for (kind, code, status, google) in [
+        (
+            "rate_limit_error",
+            "rate_limit_exceeded",
+            429,
+            "RESOURCE_EXHAUSTED",
+        ),
+        (
+            "overloaded_error",
+            "server_is_overloaded",
+            503,
+            "UNAVAILABLE",
+        ),
+        (
+            "request_too_large",
+            "request_too_large",
+            413,
+            "INVALID_ARGUMENT",
+        ),
+    ] {
+        let native = json!({"type":"error","error":{"type":kind,"message":"fixture"}});
+        let body = crate::protocol::convert_response_non_stream(
+            AnthropicMessages,
+            OpenAiResponses,
+            &native,
+            &ctx,
+            &ctx,
+        )
+        .unwrap()
+        .body;
+        assert_eq!(body["error"]["code"], code);
+        let last = stream(AnthropicMessages, OpenAiResponses, &native);
+        if status == 429 {
+            assert_eq!(last["type"], "response.failed");
+            assert_eq!(last["response"]["status"], "failed");
+            assert_eq!(last["response"]["error"]["code"], code);
+        } else {
+            assert_eq!(last["error"]["code"], code);
+        }
+        let gemini = stream(AnthropicMessages, GeminiNative, &native);
+        assert_eq!(gemini["error"]["code"], status);
+        assert_eq!(gemini["error"]["status"], google);
+    }
+    for (reason, expected) in [
+        ("RATE_LIMIT_EXCEEDED", Some("rate_limit_exceeded")),
+        ("MODEL_CAPACITY_EXHAUSTED", Some("server_is_overloaded")),
+        ("QUOTA_EXHAUSTED", None),
+        ("INSUFFICIENT_G1_CREDITS_BALANCE", None),
+        ("UNKNOWN_REASON", None),
+    ] {
+        let native = json!({"error":{"code":429, "status":"RESOURCE_EXHAUSTED", "message":"quota",
+            "details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo", "reason":reason}]}});
+        let converted = crate::protocol::convert_response_non_stream(
+            GeminiNative,
+            OpenAiResponses,
+            &native,
+            &ctx,
+            &ctx,
+        )
+        .unwrap();
+        let chat = crate::protocol::convert_response_non_stream(
+            GeminiNative,
+            OpenAiChat,
+            &native,
+            &ctx,
+            &ctx,
+        )
+        .unwrap();
+        for body in [&converted.body, &chat.body] {
+            assert_eq!(body["error"]["retryable"], expected.is_some(), "{reason}");
+            if expected.is_none() {
+                assert_eq!(body["error"]["code"], "RESOURCE_EXHAUSTED");
+                assert_eq!(
+                    body["error"]["details"]["details"],
+                    native["error"]["details"]
+                );
+            }
+        }
+        let last = stream(GeminiNative, OpenAiResponses, &native);
+        let terminal = last.get("response").unwrap_or(&last);
+        for body in [&converted.body, terminal] {
+            let actual = body["error"]["code"].as_str();
+            if let Some(expected) = expected {
+                assert_eq!(actual, Some(expected), "{reason}");
+            } else {
+                assert!(
+                    !matches!(actual, Some("rate_limit_exceeded" | "server_is_overloaded")),
+                    "{reason}"
+                );
+            }
+        }
+    }
+    for (code, message) in [
+        (
+            "output_limit_exceeded",
+            "the requested output exceeds the available output token limit",
+        ),
+        ("invalid_request_error", "max_tokens is too large"),
+        ("rate_limit_exceeded", "too many tokens per minute"),
+        ("request_too_large", "attachment too large"),
+        ("invalid_encrypted_content", "ciphertext rejected"),
+    ] {
+        let native =
+            json!({"error":{"type":"invalid_request_error","code":code,"message":message}});
+        let body = crate::protocol::convert_response_non_stream(
+            OpenAiChat,
+            AnthropicMessages,
+            &native,
+            &ctx,
+            &ctx,
+        )
+        .unwrap()
+        .body;
+        assert_eq!(body["error"]["message"], message);
+        assert_eq!(
+            stream(OpenAiChat, AnthropicMessages, &native)["error"]["message"],
+            message
+        );
+    }
+}
+
+#[test]
 fn provider_stream_error_never_turns_into_a_synthetic_success() {
     let raw = concat!(
         "event: error\n",
@@ -1627,6 +1816,19 @@ fn interrupted_responses_do_not_complete_a_partial_tool_on_foreign_protocols() {
         "name":"partial_lookup","arguments":"{","status":"incomplete"});
     let complete = json!({"type":"function_call","id":"fc-2","call_id":"call-2",
         "name":"valid_lookup","arguments":"{}","status":"completed"});
+    let failed = json!({"status":"failed","output":[partial],
+        "error":{"code":"server_is_overloaded","message":"interrupted"}});
+    let converted = crate::protocol::convert_response_non_stream(
+        source,
+        ProtocolKind::OpenAiChat,
+        &failed,
+        &context,
+        &context,
+    )
+    .unwrap()
+    .body;
+    assert_eq!(converted["error"]["code"], "server_is_overloaded");
+    assert_eq!(converted["error"]["retryable"], false);
     let prefix = format!(
         "data: {}\n\ndata: {}\n\n",
         json!({"type":"response.output_item.added","output_index":0,"item":partial}),

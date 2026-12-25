@@ -530,7 +530,7 @@ tokio::task_local! {
 
 impl ProbeModelOrder {
     pub(crate) fn from_config(config: Option<&crate::model::ClientConfig>) -> Arc<Self> {
-        let groups = crate::model_compatibility::probe_compatibility_groups(config);
+        let groups = crate::model_compatibility::effective_compatibility_groups(config);
         let mut positions = HashMap::new();
         // Groups and their members are maintained highest/most preferred first.
         // Only ordered members carry a position. A request-only match or a tier

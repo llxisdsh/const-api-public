@@ -18,7 +18,7 @@ import {
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { ConfirmDialogState, LanShareHostStatus, LanShareMemberStatus } from "../appTypes";
-import { DialogBackdrop } from "../DialogBackdrop";
+import { DialogBackdrop, DialogPanel } from "../DialogBackdrop";
 import { ModalCloseButton } from "../ModalCloseButton";
 import { useEscapeDismiss } from "../useEscapeDismiss";
 import { InlineActionFeedback, type InlineActionFeedbackValue } from "../account/InlineActionFeedback";
@@ -341,7 +341,7 @@ export function LanSharingPanel({
     refreshInFlight.current = true;
     // Usage polling must not keep fetching the model directory.
     if (!silent) void refreshPresentation();
-    if (!silent) setLoading(true);
+    setLoading(true);
     try {
       const next = await invoke<LanShareHostStatus>("get_lan_share_status");
       setStatus(next);
@@ -350,7 +350,7 @@ export function LanSharingPanel({
       if (!silent) setError(errorText(nextError));
     } finally {
       refreshInFlight.current = false;
-      if (!silent) setLoading(false);
+      setLoading(false);
     }
   }, [refreshPresentation]);
 
@@ -475,14 +475,13 @@ export function LanSharingPanel({
   }
 
   return (
-    <div className="lan-share-drawer-content">
+    <DialogPanel className="detail-drawer lan-share-drawer" header={
       <div className="drawer-header">
-        <div>
-          <h2 id="lan-share-title">{t("lanShare.title")}</h2>
-          <p id="lan-share-description">{t("lanShare.description")}</p>
-        </div>
+        <h2 id="lan-share-title">{t("lanShare.title")}</h2>
         {onClose ? <ModalCloseButton onClick={onClose} /> : null}
       </div>
+    }>
+      <p className="dialog-intro" id="lan-share-description">{t("lanShare.description")}</p>
 
       {status ? (
         <div className="drawer-summary lan-share-summary">
@@ -528,7 +527,7 @@ export function LanSharingPanel({
               </div>
               <div className="actions channel-actions">
                 <button type="button" className="quiet" onClick={() => void refresh()} disabled={effectiveBusy}>
-                  <RefreshCw size={15} />{t("common.refresh")}
+                  <RefreshCw className={loading || effectiveBusy ? "spin-icon" : undefined} size={15} />{t("common.refresh")}
                 </button>
                 <button
                   type="button"
@@ -701,7 +700,7 @@ export function LanSharingPanel({
           </div>
         </>
       ) : null}
-    </div>
+    </DialogPanel>
   );
 }
 
@@ -717,9 +716,7 @@ export function LanSharingDrawer({
       aria-describedby="lan-share-description"
       variant="drawer"
     >
-      <div className="detail-drawer lan-share-drawer">
-        <LanSharingPanel {...panelProps} onClose={onClose} />
-      </div>
+      <LanSharingPanel {...panelProps} onClose={onClose} />
     </DialogBackdrop>
   );
 }

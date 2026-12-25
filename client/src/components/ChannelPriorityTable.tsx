@@ -11,11 +11,22 @@ type Gesture = {
   offsetX: number; offsetY: number; width: number; height: number;
 };
 
+function keyboardTierChanges(channels: readonly PriorityChannel[], patch: Record<string, number>) {
+  const rank = (item: PriorityChannel) => patch[item.id] ?? item.local_priority;
+  const ranks = [...new Set(channels.map(rank))].sort((a, b) => a - b);
+  const tiers = new Map(ranks.map((value, index) => [value, index + 1]));
+  const changes: Record<string, number> = {};
+  for (const item of channels) {
+    const tier = tiers.get(rank(item))!;
+    if (tier !== item.local_priority) changes[item.id] = tier;
+  }
+  return changes;
+}
+
 export function ChannelPriorityTable<T extends PriorityChannel>({
-  channels, allChannels, disabled, selectedId, header, empty, name, onOpen, onSave, children,
+  channels, disabled, selectedId, header, empty, name, onOpen, onSave, children,
 }: {
   channels: readonly T[];
-  allChannels: readonly { id: string; local_priority?: number; solo?: boolean }[];
   disabled: boolean;
   selectedId: string;
   header: ReactNode;
@@ -34,11 +45,11 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
   const renderedOrder = useRef("");
   const [drag, setDrag] = useState<Gesture | null>(null);
   const [keyboardPreview, setKeyboardPreview] = useState<
-    { id: string; priority: number; patch?: Record<string, number> } | null
+    { id: string; patch: Record<string, number> } | null
   >(null);
-  const current = useRef({ channels, allChannels, disabled, onSave });
-  current.current = { channels, allChannels, disabled, onSave };
-  const signature = JSON.stringify(allChannels.map((channel) => [channel.id, channel.local_priority]));
+  const current = useRef({ channels, disabled, onSave });
+  current.current = { channels, disabled, onSave };
+  const signature = JSON.stringify(channels.map((channel) => [channel.id, channel.local_priority]));
   function captureLayout() {
     if (!table.current) return;
     const top = table.current.getBoundingClientRect().top;
@@ -148,7 +159,7 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
     function update(value: Gesture) {
       value.target = targetAt(value.x, value.y, value.id);
       if (value.target?.kind !== "insert") value.insertionArea = null;
-      const values = value.target ? prioritiesForChannelDrop(current.current.allChannels, value.id, value.target) : {};
+      const values = value.target ? prioritiesForChannelDrop(current.current.channels, value.id, value.target) : {};
       const order = [...current.current.channels].sort((a, b) => (values[a.id] ?? a.local_priority) - (values[b.id] ?? b.local_priority));
       if (JSON.stringify(order.map((channel) => channel.id)) !== renderedOrder.current) captureLayout();
       setDrag({ ...value });
@@ -200,7 +211,7 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
         : null;
       cancel();
       cancelAnimationFrame(frame);
-      if (value.moved && target) save(prioritiesForChannelDrop(current.current.allChannels, value.id, target));
+      if (value.moved && target) save(prioritiesForChannelDrop(current.current.channels, value.id, target));
       // A captured pointer can still produce a click after its pointerup.
       setTimeout(() => { suppressClick.current = false; }, 0);
     }
@@ -242,25 +253,20 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
   }
   function keyDown(event: ReactKeyboardEvent<HTMLButtonElement>, channel: T) {
     if (disabled || gesture.current) return;
-    const value = keyboardPreview?.id === channel.id ? keyboardPreview.priority : channel.local_priority;
     if (event.key === "ArrowUp" || event.key === "ArrowDown") {
       event.preventDefault();
       const delta = event.key === "ArrowUp" ? -1 : 1;
-      const currentPatch = keyboardPreview?.id === channel.id
-        ? (keyboardPreview.patch ?? { [channel.id]: keyboardPreview.priority })
-        : undefined;
+      const currentPatch = keyboardPreview?.id === channel.id ? keyboardPreview.patch : undefined;
+      const value = currentPatch?.[channel.id] ?? channel.local_priority;
       const previewBase = currentPatch
-        ? allChannels.map((item) => ({ ...item, local_priority: currentPatch[item.id] ?? item.local_priority }))
-        : allChannels;
-      const soloPriorities = new Set(
-        previewBase.filter((item) => item.solo && item.id !== channel.id).map((item) => item.local_priority),
-      );
-      if (channel.solo || soloPriorities.has(value + delta)) {
-        const ordered = [...channels].map((item) => ({
-          ...item,
-          local_priority: currentPatch?.[item.id] ?? item.local_priority,
-        })).sort((a, b) => a.local_priority - b.local_priority);
-        const peers = ordered.filter((item) => item.id !== channel.id);
+        ? channels.map((item) => ({ ...item, local_priority: currentPatch[item.id] ?? item.local_priority }))
+        : channels;
+      // A lone last row has no lower tier to move into. Don't accumulate
+      // invisible steps that the user would have to undo with ArrowUp.
+      if (delta > 0 && !previewBase.some((item) => item.id !== channel.id && item.local_priority >= value)) return;
+      let stepPatch: Record<string, number>;
+      if (channel.solo || previewBase.some((item) => item.solo && item.local_priority === value + delta)) {
+        const peers = previewBase.filter((item) => item.id !== channel.id).sort((a, b) => a.local_priority - b.local_priority);
         const groups = peers.filter((item, index) => index === 0 || peers[index - 1].local_priority !== item.local_priority);
         let insertBefore: string | null;
         if (delta < 0) {
@@ -278,44 +284,15 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
           if (nextGroupIndex === -1) return;
           insertBefore = groups[nextGroupIndex + 1]?.id ?? null;
         }
-        const stepPatch = prioritiesForChannelDrop(previewBase, channel.id, { kind: "insert", beforeChannelId: insertBefore });
-        if (Object.keys(stepPatch).length === 0) return;
-        const merged = { ...currentPatch, ...stepPatch };
-        const originalById = new Map(allChannels.map((item) => [item.id, item.local_priority]));
-        const cleaned = Object.fromEntries(
-          Object.entries(merged).filter(([id, priority]) => originalById.get(id) !== priority),
-        );
-        const nextPriority = cleaned[channel.id] ?? channel.local_priority;
-        setKeyboardPreview({
-          id: channel.id,
-          priority: nextPriority,
-          patch: Object.keys(cleaned).length > 0 ? cleaned : {},
-        });
-        return;
+        stepPatch = prioritiesForChannelDrop(previewBase, channel.id, { kind: "insert", beforeChannelId: insertBefore });
+      } else {
+        stepPatch = { [channel.id]: Math.max(1, Math.min(MAX_LOCAL_PRIORITY, value + delta)) };
       }
-      if (currentPatch && keyboardPreview?.patch) {
-        const nextValue = Math.max(1, Math.min(MAX_LOCAL_PRIORITY, value + delta));
-        const merged = { ...currentPatch, [channel.id]: nextValue };
-        const originalById = new Map(allChannels.map((item) => [item.id, item.local_priority]));
-        const cleaned = Object.fromEntries(
-          Object.entries(merged).filter(([id, priority]) => originalById.get(id) !== priority),
-        );
-        setKeyboardPreview({ id: channel.id, priority: nextValue, patch: cleaned });
-        return;
-      }
-      setKeyboardPreview({
-        id: channel.id,
-        priority: Math.max(1, Math.min(MAX_LOCAL_PRIORITY, value + delta)),
-      });
+      setKeyboardPreview({ id: channel.id, patch: { ...currentPatch, ...stepPatch } });
     } else if (event.key === "Enter" && keyboardPreview) {
       event.preventDefault();
-      const pendingPatch = keyboardPreview.patch;
       setKeyboardPreview(null);
-      if (pendingPatch) {
-        save(pendingPatch);
-      } else if (value !== channel.local_priority) {
-        save({ [channel.id]: value });
-      }
+      save(preview);
     } else if (event.key === "Escape") {
       event.preventDefault();
       setKeyboardPreview(null);
@@ -324,8 +301,10 @@ export function ChannelPriorityTable<T extends PriorityChannel>({
   const target = drag?.target;
   const join = target?.kind === "join" ? channels.find((channel) => channel.id === target.channelId) : undefined;
   const dragged = channels.find((channel) => channel.id === drag?.id);
-  const preview = drag?.target ? prioritiesForChannelDrop(allChannels, drag.id, drag.target)
-    : keyboardPreview ? (keyboardPreview.patch ?? { [keyboardPreview.id]: keyboardPreview.priority }) : {};
+  // Keep the raw keyboard position so reversing a merge can restore the
+  // vacated tier. Preview and commit only the consecutive visible numbers.
+  const preview = drag?.target ? prioritiesForChannelDrop(channels, drag.id, drag.target)
+    : keyboardPreview ? keyboardTierChanges(channels, keyboardPreview.patch) : {};
   const priorityNumber = (channel: T) => preview[channel.id] ?? channel.local_priority;
   const orderedChannels = [...channels].sort((a, b) => priorityNumber(a) - priorityNumber(b));
   renderedOrder.current = JSON.stringify(orderedChannels.map((channel) => channel.id));

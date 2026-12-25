@@ -4307,7 +4307,7 @@ fn require_config_api_key(cfg: &ClientConfig) -> Result<String, String> {
     }
 }
 
-async fn refresh_endpoint_registry_inner(_: &AppState) -> Result<EndpointDiscoveryResult, String> { Ok(EndpointDiscoveryResult { source: "local_only".into(), version: 0, platform_id: String::new(), endpoints: Vec::new(), refresh_warning: None }) }
+async fn refresh_endpoint_registry_inner(_: &AppState) -> Result<EndpointDiscoveryResult, String> { Ok(EndpointDiscoveryResult { source: "local_only".into(), version: 0, platform_id: String::new(), legacy_home_servers: Default::default(), endpoints: Vec::new(), refresh_warning: None }) }
 
 #[tauri::command]
 async fn refresh_endpoint_registry(
@@ -4328,7 +4328,7 @@ fn get_release_source_status(
 async fn discover_endpoints(
     registry_sources: &[String],
     cache_path: &std::path::Path,
-) -> Result<EndpointDiscoveryResult> {
+) -> Result<(EndpointDiscoveryResult, Option<VerifiedEndpointManifest>)> {
     let (cache, mut last_err) = match load_cached_endpoint_manifest(cache_path) {
         Ok(cache) => (Some(cache), None),
         Err(err) => (None, Some(err)),
@@ -4350,7 +4350,8 @@ async fn discover_endpoints(
             cache.as_ref(),
             bundled.as_ref(),
             "no registry sources configured",
-        );
+        )
+        .map(|discovery| (discovery, None));
     }
     let minimum_version = cache
         .as_ref()
@@ -4360,10 +4361,10 @@ async fn discover_endpoints(
         .max()
         .unwrap_or_default();
     for source in sources {
-        match fetch_endpoint_manifest(&source, cache_path, minimum_version).await {
+        match fetch_endpoint_manifest(&source, minimum_version).await {
             Ok(manifest) => {
                 match endpoint_discovery_from_verified_manifest(source.clone(), &manifest) {
-                    Ok(result) => return Ok(result),
+                    Ok(result) => return Ok((result, Some(manifest))),
                     Err(err) => {
                         last_err = Some(err);
                         continue;
@@ -4380,6 +4381,7 @@ async fn discover_endpoints(
             .unwrap_or_else(|| anyhow!("endpoint registry discovery failed"))
             .to_string(),
     )
+    .map(|discovery| (discovery, None))
 }
 
 async fn fetch_local_json(

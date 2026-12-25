@@ -3,7 +3,7 @@ import { Check, ChevronDown, ChevronRight, Copy, ExternalLink, LoaderCircle, Ref
 import { useTranslation } from "react-i18next";
 
 import type { CopyField, ModelCompatibilityPolicyState } from "../appTypes";
-import { DialogBackdrop } from "../DialogBackdrop";
+import { DialogBackdrop, DialogPanel } from "../DialogBackdrop";
 import { ModalCloseButton } from "../ModalCloseButton";
 import { publicModelId } from "../modelPresentation";
 import type { RefreshOptions } from "../refreshPolicy";
@@ -150,14 +150,13 @@ export function ConnectionGuideModal({
 
   return (
     <DialogBackdrop aria-labelledby="connection-guide-title">
-      <div className="modal-panel access-guide-modal">
+      <DialogPanel className="modal-panel access-guide-modal" header={
         <div className="section-title-row">
-          <div>
-            <h2 id="connection-guide-title">{t("access.connectionGuide")}</h2>
-            <p className="section-hint">{t("access.connectionGuideHint")}</p>
-          </div>
+          <h2 id="connection-guide-title">{t("access.connectionGuide")}</h2>
           <ModalCloseButton onClick={onClose} />
         </div>
+      }>
+        <p className="dialog-intro">{t("access.connectionGuideHint")}</p>
 
         <section className="guide-root-card" aria-label={t("access.guide.rootTitle")}>
           <div>
@@ -282,7 +281,7 @@ export function ConnectionGuideModal({
             </details>
           </div>
         </details>
-      </div>
+      </DialogPanel>
     </DialogBackdrop>
   );
 }

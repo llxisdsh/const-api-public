@@ -631,6 +631,17 @@ fn push_model_observation_with_id(
     } else {
         output
     };
+    // A media-only listing can use pricing.prompt for a character, second
+    // or hour. Do not persist it as a per-token quote.
+    let input_price_micro_usd_per_1m = if output_modalities.is_empty()
+        || output_modalities
+            .iter()
+            .any(|kind| matches!(kind.as_str(), "text" | "embedding" | "embeddings"))
+    {
+        catalog_input_price_micro_usd_per_1m(entry)
+    } else {
+        None
+    };
     out.push(ModelObservation {
         id,
         priority,
@@ -669,7 +680,7 @@ fn push_model_observation_with_id(
         media_operations: crate::media_models::MediaOperations::from_entry(entry),
         kiro_request_schema: None,
         probe_cost_nanos: catalog_probe_cost(entry),
-        input_price_micro_usd_per_1m: catalog_input_price_micro_usd_per_1m(entry),
+        input_price_micro_usd_per_1m,
     });
 }
 
@@ -1205,6 +1216,22 @@ mod tests {
             crate::coding_gateway::catalog_supports_protocol(&models[2], "anthropic_messages"),
             Some(true)
         );
+    }
+
+    #[test]
+    fn openrouter_media_prompt_quotes_are_not_token_prices() {
+        let models = model_observations_from_value(
+            ModelCatalogKind::OpenAI,
+            &serde_json::json!({"data":[
+                {"id":"microsoft/azure-llm-speech","architecture":{"output_modalities":["transcription"]},"pricing":{"prompt":"0.36"}},
+                {"id":"speechify/simba-3.5","architecture":{"output_modalities":["speech"]},"pricing":{"prompt":"0.000015"}},
+                {"id":"example/text","architecture":{"output_modalities":["text"]},"pricing":{"prompt":"0.000001"}}
+            ]}),
+            "openrouter",
+        );
+        assert_eq!(models[0].input_price_micro_usd_per_1m, None);
+        assert_eq!(models[1].input_price_micro_usd_per_1m, None);
+        assert_eq!(models[2].input_price_micro_usd_per_1m, Some(1_000_000));
     }
 
     #[test]

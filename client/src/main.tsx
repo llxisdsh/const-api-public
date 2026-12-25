@@ -36,7 +36,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { useTranslation } from "react-i18next";
 import { AppErrorBoundary, RendererFailure } from "./AppErrorBoundary";
-import { DialogBackdrop } from "./DialogBackdrop";
+import { DialogBackdrop, DialogPanel } from "./DialogBackdrop";
 import { AccessPageHeader } from "./components/AccessPageHeader";
 import { BuiltinSkillSetting } from "./components/BuiltinSkillSetting";
 import { ToolModelInjectionSettings } from "./components/ToolModelInjectionSettings";
@@ -526,7 +526,6 @@ function ProductApp({
     channels,
     savedChannels,
     displayChannels,
-    priorityChannels,
     pendingPriorities,
     pendingPlatformPriority,
     priorityReorderDisabled,
@@ -1315,11 +1314,12 @@ function ProductApp({
               </p>
               {showAccessAdvanced && (
                 <DialogBackdrop aria-labelledby="access-settings-title" variant="drawer">
-                <div className="detail-drawer access-settings-drawer" id="access-settings-panel">
+                <DialogPanel className="detail-drawer access-settings-drawer" id="access-settings-panel" header={
                   <div className="drawer-header">
                     <h2 id="access-settings-title">{t("access.settingsTitle")}</h2>
                     <ModalCloseButton onClick={() => setShowAccessAdvanced(false)} />
                   </div>
+                }>
                   {configLoadState !== "ready" ? (
                     <div className="drawer-section" role="status">
                       {configLoadState === "loading" ? t("common.loading") : (
@@ -1406,12 +1406,12 @@ function ProductApp({
                   <div className="drawer-section advanced-routing-section">
                     <h2>{t("access.accessAndRouting")}</h2>
                     <div className="advanced-routing-options">
-                      {false && (<InputPriceLimitSetting
+                      <InputPriceLimitSetting
                         valueUSD={config.max_input_price_usd_per_1m}
                         cnyPerUSD={cnyPerUSD}
                         disabled={configActionBusy || Boolean(routingPreferenceSaving.max_input_price_usd_per_1m)}
                         onSave={saveMaxInputPriceLimit}
-                      />)}
+                      />
                       <div className="model-equivalence-toggle advanced-strategy-toggle">
                         <div className="model-equivalence-check">
                           <input
@@ -1477,7 +1477,7 @@ function ProductApp({
                     </div>
                   </div>
                   </>}
-                </div>
+                </DialogPanel>
                 </DialogBackdrop>
               )}
 
@@ -1534,7 +1534,7 @@ function ProductApp({
 
               {toolLocator && (
                 <DialogBackdrop aria-labelledby="tool-locator-title">
-                  <div className="modal-panel tool-locator-modal">
+                  <DialogPanel className="modal-panel tool-locator-modal" header={
                     <div className="section-title-row">
                       <div>
                         <h2 id="tool-locator-title">{t("access.locator.title", { tool: toolLocator.title })}</h2>
@@ -1542,6 +1542,7 @@ function ProductApp({
                       </div>
                       <ModalCloseButton onClick={() => setToolLocator(null)} />
                     </div>
+                  }>
                     <div className="actions secondary-actions compact-actions">
                       <button
                         type="button"
@@ -1552,7 +1553,7 @@ function ProductApp({
                         )}
                         disabled={toolLocator.loading}
                       >
-                        <RefreshCw size={16} />{t("access.locator.searchAgain")}
+                        <RefreshCw className={toolLocator.loading ? "spin-icon" : undefined} size={16} />{t("access.locator.searchAgain")}
                       </button>
                       <button
                         type="button"
@@ -1707,7 +1708,7 @@ function ProductApp({
                         );
                       })()
                     )}
-                  </div>
+                  </DialogPanel>
                 </DialogBackdrop>
               )}
             </>
@@ -1798,7 +1799,6 @@ function ProductApp({
                           ? "pending"
                           : "good";
                   const priorityTableModel = buildModelMarketPriorityItems({
-                    allLocal: priorityChannels,
                     visibleLocal: displayChannels,
                     includePlatformMarket: signedIn,
                     platformEnabled: platformMarketEnabled,
@@ -1809,7 +1809,6 @@ function ProductApp({
                   return <>
                     <ChannelPriorityTable
                       channels={priorityTableModel.displayItems}
-                      allChannels={priorityTableModel.allItems}
                       disabled={priorityReorderDisabled}
                       selectedId={platformMarketDetailOpen ? PLATFORM_MARKET_PRIORITY_ID : (supplierDetailOpen ? selectedChannelRowId : "")}
                       name={(row) => (row.isPlatformMarket ? t("supplier.platformMarket.title") : channelDisplayName(row))}
@@ -1823,7 +1822,7 @@ function ProductApp({
                       }}
                       onSave={(dropPatch) => {
                         const normalizedPatch = finalizePrioritySavePatch(
-                          priorityTableModel.allItems,
+                          priorityTableModel.displayItems,
                           channels,
                           config.platform_priority,
                           dropPatch,
@@ -1963,7 +1962,7 @@ function ProductApp({
                     )}
                     {platformMarketDetailOpen && signedIn && (
                       <DialogBackdrop aria-labelledby="platform-market-detail-title" variant="drawer">
-                        <div className="detail-drawer">
+                        <DialogPanel className="detail-drawer" header={
                           <div className="drawer-header">
                             <div>
                               <h2 id="platform-market-detail-title">{t("supplier.platformMarket.title")}</h2>
@@ -1973,6 +1972,7 @@ function ProductApp({
                             </div>
                             <ModalCloseButton onClick={() => setPlatformMarketDetailOpen(false)} />
                           </div>
+                        }>
 
                           <div className="drawer-summary drawer-summary-two-col">
                             <div>
@@ -2022,7 +2022,7 @@ function ProductApp({
                               <p>{t("supplier.platformMarket.priorityNote")}</p>
                             </div>
                           </div>
-                        </div>
+                        </DialogPanel>
                       </DialogBackdrop>
                     )}
                   </>;
@@ -2381,8 +2381,8 @@ function ProductApp({
 
               {supplierDetailOpen && (
                 <DialogBackdrop aria-labelledby="supplier-detail-title" variant="drawer">
-                  <div className="detail-drawer">
-                    <div className="drawer-header">
+                  <DialogPanel className="detail-drawer" header={
+                    <div className="drawer-header supplier-detail-header">
                       <div>
                         <h2 id="supplier-detail-title">{selectedChannelDisplayName}</h2>
                         <p>
@@ -2396,6 +2396,7 @@ function ProductApp({
                       </div>
                       <ModalCloseButton onClick={() => void closeSupplierDetail()} />
                     </div>
+                  }>
 
                     <div className="drawer-summary">
                       <div>
@@ -2650,7 +2651,7 @@ function ProductApp({
                         />
                         {selectedChannel.source_driver !== "lan_share" ? (
                           <>
-                            {false && (<label>
+                            <label>
                               {t("supplier.priceRatio")}
                               <div className="supplier-market-control-row">
                                 <PriceRatioInput
@@ -2659,7 +2660,7 @@ function ProductApp({
                                   value={selectedChannel.price_ratio}
                                   onValueChange={(priceRatio) => updateSupplier({ price_ratio: priceRatio })}
                                 />
-                                <button
+                                {false && (<button
                                   type="button"
                                   className="quiet supplier-market-link"
                                   onClick={() => setMarketPricesContext({
@@ -2672,10 +2673,10 @@ function ProductApp({
                                 >
                                   <CircleDollarSign size={14} />
                                   {t("market.supplierAction")}
-                                </button>
+                                </button>)}
                               </div>
                               <span className="field-hint">{t("supplier.priceRatioHintDetailed", { max: MAX_PRICE_RATIO })}</span>
-                            </label>)}
+                            </label>
                             <label>
                               {t("supplier.advanced.maxConcurrency")}
                               <input
@@ -3082,7 +3083,7 @@ function ProductApp({
                         )}
                       </div>
                     )}
-                  </div>
+                  </DialogPanel>
                 </DialogBackdrop>
               )}
 
@@ -3410,7 +3411,7 @@ function ProductApp({
                           </span>
                         </div>
                         <button className="quiet" type="button" onClick={() => refreshAccount()} disabled={debugEndpointRefreshing}>
-                        <RefreshCw size={16} />{debugEndpointRefreshing
+                        <RefreshCw className={debugEndpointRefreshing ? "spin-icon" : undefined} size={16} />{debugEndpointRefreshing
                           ? t("common.refreshing")
                           : t("debugConsole.refreshEndpointData")}
                         </button>
@@ -3582,7 +3583,7 @@ function ProductApp({
                           onClick={() => refreshRoutePlan()}
                           disabled={routePlanState.status === "loading" || Boolean(routePlanUnavailableReason)}
                         >
-                        <RefreshCw size={16} />{routePlanState.status === "loading"
+                        <RefreshCw className={routePlanState.status === "loading" ? "spin-icon" : undefined} size={16} />{routePlanState.status === "loading"
                           ? t("common.refreshing")
                           : t("debugConsole.route.refresh")}
                         </button>
@@ -3733,6 +3734,12 @@ function ProductApp({
               cache={marketPriceCache}
               cacheScope={marketPriceScope}
               platformAvailable={account.status.state === "signed_in"}
+              starting={!account.statusReady || account.status.state === "refreshing" || !localEntryStatusReady
+                || !!supplierStatus.starting || pendingSupplierChannelIds.length > 0
+                || (status.running && !!modelCompatibilityPolicy.localModelReadinessPending)}
+              supplyKey={JSON.stringify([status.running, supplierStatus.running,
+                supplierStatus.channel_transports?.filter((channel) => channel.platform_registered)
+                  .map((channel) => channel.channel_id).sort(), modelCompatibilityPolicy.localAvailableModels.length])}
               cnyPerUSD={account.status.display_cny_per_usd}
               initialView={marketPricesContext.initialView}
               channelContext={marketPricesContext.channel}

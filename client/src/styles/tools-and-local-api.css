@@ -99,7 +99,7 @@
 }
 
 .detail-drawer.access-settings-drawer {
-  width: min(680px, 100vw);
+  width: min(100vw, clamp(680px, 42vw, 820px));
   min-width: 0;
 }
 
@@ -325,12 +325,8 @@
   box-shadow: 0 0 0 2px var(--panel);
 }
 
-.lan-share-drawer {
+.lan-share-drawer > .dialog-body {
   scrollbar-gutter: stable;
-}
-
-.lan-share-drawer-content {
-  min-width: 0;
 }
 
 .lan-share-connection-import {
@@ -376,17 +372,19 @@
 }
 
 .modal-panel.lan-share-connection-wizard {
-  display: grid;
+  --dialog-inset: 20px;
   width: min(820px, calc(100vw - 48px));
-  gap: 16px;
-  padding: 18px 20px;
 }
 
 .lan-share-connection-wizard > .section-title-row {
   align-items: flex-start;
-  margin: 0;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--art-rule);
+  padding-block: 18px 15px;
+}
+
+.lan-share-connection-wizard > .dialog-body {
+  display: grid;
+  gap: 16px;
+  padding-top: 16px;
 }
 
 .lan-share-connection-wizard-actions {
@@ -2004,23 +2002,20 @@ button.modal-close-button:focus-visible {
 .modal-panel.tool-locator-modal {
   width: min(620px, calc(100vw - 48px));
   max-width: none;
-  padding: 18px;
+}
+
+.tool-locator-modal > .section-title-row {
+  padding-top: 18px;
 }
 
 .modal-panel.access-guide-modal {
-  width: min(920px, 100%);
+  width: min(100%, clamp(920px, 56vw, 1040px));
   max-width: none;
-  padding: 18px;
 }
 
 .modal-panel.model-alias-modal {
   width: min(980px, calc(100vw - 48px));
   max-width: none;
-  padding: 18px;
-}
-
-.tool-locator-modal .section-title-row {
-  margin-bottom: 12px;
 }
 
 .input-price-limit-body {

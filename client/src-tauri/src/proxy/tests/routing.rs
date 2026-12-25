@@ -81,9 +81,10 @@
             assert_eq!(first.status(), 200);
             let page: serde_json::Value = serde_json::from_slice(first.body()).unwrap();
             assert_eq!(page["has_more"], true, "{page}");
-            let next = query(&format!("{dir}?limit=1&after_id={}", page["last_id"].as_str().unwrap())).reply(&proxy).await;
+            let next = query(&format!("{dir}?after_id={}", page["last_id"].as_str().unwrap())).reply(&proxy).await;
             let next: serde_json::Value = serde_json::from_slice(next.body()).unwrap();
             assert_eq!(next["has_more"], false);
+            assert!(next["data"].as_array().unwrap().len() > 1);
             assert_ne!(next["first_id"], page["first_id"]);
             let detail = query(&format!("{dir}/const-claude-sonnet")).reply(&proxy).await;
             let detail: serde_json::Value = serde_json::from_slice(detail.body()).unwrap();
@@ -6829,6 +6830,38 @@ data: [DONE]\n\n",
                 expected
             );
         }
+        for path in ["/v1/chat/completions", "/v1/responses", "/anthropic/v1/messages", "/gemini/v1/models/model-a:generateContent"] {
+            let text = "x".repeat(800000);
+            let body = match path {
+                "/v1/responses" => serde_json::json!({"model":"model-a","input":text,"max_output_tokens":1000}),
+                p if p.starts_with("/gemini/") => serde_json::json!({"contents":[{"role":"user","parts":[{"text":text}]}],"generationConfig":{"maxOutputTokens":1000}}),
+                _ => serde_json::json!({"model":"model-a","messages":[{"role":"user","content":text}],"max_tokens":1000}),
+            };
+            let response = forward_with_failover(
+                warp::http::Method::POST, path, "", HeaderMap::new(), body.to_string().into(), &shared,
+            ).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            assert_eq!(response.headers()["x-const-error-code"], "context_length_exceeded");
+            let bytes = crate::test_body_bytes(response.into_body()).await.unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let message = value["error"]["message"].as_str().unwrap();
+            assert!(message.contains(" tokens > 199000 maximum"), "{path} {message}");
+            match path {
+                "/anthropic/v1/messages" => assert_eq!(value["type"], "error"),
+                p if p.starts_with("/gemini/") => assert_eq!(value["error"]["status"], "INVALID_ARGUMENT"),
+                _ => assert_eq!(value["error"]["code"], "context_length_exceeded"),
+            }
+        }
+        let output_only = forward_with_failover(
+            warp::http::Method::POST, "/v1/responses", "", HeaderMap::new(),
+            serde_json::json!({"model":"model-a","input":"short","max_output_tokens":4001}).to_string().into(),
+            &shared,
+        ).await.unwrap();
+        assert_eq!(output_only.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(output_only.headers()["x-const-error-code"], "output_limit_exceeded");
+        let bytes = crate::test_body_bytes(output_only.into_body()).await.unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value["error"]["code"], "output_limit_exceeded");
         assert_eq!(*calls.lock().unwrap(), vec!["small", "large"]);
         task.abort();
     }
@@ -7061,7 +7094,7 @@ data: [DONE]\n\n",
         let method = warp::http::Method::POST;
         let path = "/v1/chat/completions";
         let body = br#"{"model":"private-unlisted","messages":[]}"#;
-        let mut prices = InputPriceBlockTracker::for_request(&cfg, &method, path, body);
+        let mut prices = RouteBlockTracker::for_request(&cfg, &method, path, body);
         let ready = HashSet::from([cfg.channels[0].id.clone()]);
         let selected = select_ready_local_channel_with_model_route_policy_in_band(
             &cfg, &method, path, body, &ready, &HashMap::new(), now_unix(),
@@ -7071,6 +7104,26 @@ data: [DONE]\n\n",
         assert_eq!(selected.route_model, "private-unlisted");
         assert!(prices.lowest.is_none());
         assert!(prices.build_response(path, body).is_none());
+    }
+
+    #[tokio::test]
+    async fn input_price_limit_blocks_bundled_model_before_local_dispatch() {
+        let mut cfg = default_config();
+        cfg.platform_supply_enabled = false;
+        cfg.account_device_api_key.clear();
+        cfg.endpoints.clear();
+        cfg.max_input_price_usd_per_1m = Some(1.0);
+        let mut channel = local_model_channel(&["step-5"], "http://127.0.0.1:9/v1");
+        channel.share_enabled = false;
+        channel.price_ratio = 2.0;
+        cfg.channels = vec![channel];
+        let shared = Arc::new(ProxyShared::from_config(cfg, Client::new()));
+        let blocked = forward_with_failover(
+            warp::http::Method::POST, "/v1/chat/completions", "", HeaderMap::new(),
+            bytes::Bytes::from_static(br#"{"model":"step-5","messages":[]}"#), &shared,
+        ).await.unwrap();
+        assert_eq!(blocked.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(blocked.headers()[crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_USD_HEADER], "2");
     }
 
     #[tokio::test]

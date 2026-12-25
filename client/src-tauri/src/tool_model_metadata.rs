@@ -401,6 +401,38 @@ pub(crate) fn active_tool_compatibility_groups() -> Vec<EmbeddedToolCompatibilit
     with_document(|document| document.compatibility_groups.clone())
 }
 
+/// Claude's installed picker is a stable menu, not a live routing advertisement.
+/// Intersect ordered group members with canonical Anthropic catalog IDs. Channel
+/// spellings, request-only matches and locally added effort variants stay out.
+pub(crate) fn claude_picker_models(
+    config: &crate::model::ClientConfig,
+    models: &[ToolModelInfo],
+) -> Vec<String> {
+    let groups = crate::model_compatibility::effective_compatibility_groups(Some(config));
+    let mut ids = with_document(|document| {
+        let mut canonical: HashSet<_> = document
+            .catalog_models
+            .iter()
+            .filter(|m| m.id.starts_with("claude-") && m.vendor.eq_ignore_ascii_case("anthropic"))
+            .map(|m| m.id.as_str())
+            .collect();
+        groups
+            .into_iter()
+            .filter(|group| !group.disabled)
+            .flat_map(|group| group.models)
+            .filter(|id| canonical.remove(id.as_str()))
+            .collect::<Vec<_>>()
+    });
+    if let Some(policy) = models
+        .iter()
+        .find_map(|model| model.presentation.as_deref())
+    {
+        ids.retain(|id| !policy.rank(id).1);
+        ids.sort_by_cached_key(|id| (std::cmp::Reverse(policy.rank(id).0), id.clone()));
+    }
+    ids
+}
+
 pub(crate) fn active_tool_compatibility_version_id() -> String {
     with_document(|document| document.compatibility_version_id.trim().to_string())
 }

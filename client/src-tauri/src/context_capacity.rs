@@ -3,6 +3,64 @@
 //! opaque history remain explicitly incomplete instead of counting ciphertext.
 use serde_json::Value;
 
+pub(crate) const CONTEXT_ERROR: &str = "context_length_exceeded";
+pub(crate) const OUTPUT_ERROR: &str = "output_limit_exceeded";
+
+pub(crate) fn rejection_body(protocol: &str, code: &str, message: &str) -> Value {
+    match protocol {
+        "gemini_native" => {
+            serde_json::json!({"error":{"code":400,"status":"INVALID_ARGUMENT","message":message}})
+        }
+        "anthropic_messages" => {
+            serde_json::json!({"type":"error","error":{"type":"invalid_request_error","message":message}})
+        }
+        _ => {
+            serde_json::json!({"error":{"type":"invalid_request_error","code":code,"message":message}})
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Overflow {
+    pub(crate) kind: &'static str,
+    input_tokens: u64,
+    incomplete: bool,
+    // No usable input budget means that compacting history cannot help.
+    budget: Option<u64>,
+}
+
+impl Overflow {
+    pub(crate) fn code(self) -> &'static str {
+        if self.budget.is_some() {
+            CONTEXT_ERROR
+        } else {
+            OUTPUT_ERROR
+        }
+    }
+
+    pub(crate) fn message(self) -> String {
+        match self.budget {
+            // Claude uses the marker and excess count to compact the next request.
+            Some(max) => {
+                let estimate = if self.incomplete {
+                    "partial estimate by CONST"
+                } else {
+                    "estimated by CONST"
+                };
+                format!(
+                    "prompt is too long: {} tokens > {max} maximum ({estimate}). Compact the conversation and retry.",
+                    self.input_tokens
+                )
+            }
+            None => "the requested output exceeds the available output token limit; reduce the requested output".into(),
+        }
+    }
+
+    pub(crate) fn excess(self) -> u64 {
+        self.budget.map_or(u64::MAX, |max| self.input_tokens - max)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Requirement {
     pub(crate) input_tokens: u64,
@@ -143,40 +201,48 @@ impl Requirement {
         }
     }
 
-    pub(crate) fn fits(&self, limits: crate::tool_model_metadata::ModelTokenLimits) -> bool {
-        if self.input_tokens == 0 && self.output_tokens.is_none() {
-            return true;
-        }
-        if limits
-            .input_tokens
-            .is_some_and(|limit| self.input_tokens > limit)
-        {
-            return false;
-        }
-        if self
-            .output_tokens
-            .zip(limits.output_tokens)
-            .is_some_and(|(requested, limit)| requested > limit)
-        {
-            return false;
-        }
-        // An omitted output limit is not a request for the model's maximum.
-        // Reserving that maximum rejects even tiny requests on small gateways.
-        let reserve = self.output_tokens.unwrap_or(0);
+    pub(crate) fn exceeded_limit(
+        &self,
+        limits: crate::tool_model_metadata::ModelTokenLimits,
+    ) -> Option<Overflow> {
         // An explicit input-only limit is not evidence of a joint window.
-        !limits
-            .max_context_tokens
-            .or_else(|| {
-                limits
-                    .input_tokens
-                    .is_none()
-                    .then_some(limits.context_tokens)
-                    .flatten()
-            })
-            .is_some_and(|limit| self.input_tokens.saturating_add(reserve) > limit)
+        let window = limits.max_context_tokens.or_else(|| {
+            limits
+                .input_tokens
+                .is_none()
+                .then_some(limits.context_tokens)
+                .flatten()
+        });
+        // Reserve only the output actually requested by the caller.
+        let reserve = self.output_tokens.unwrap_or(0);
+        let remaining = window.map(|max| max.saturating_sub(reserve));
+        let budget = limits.input_tokens.into_iter().chain(remaining).min();
+        let output_exceeded = limits.output_tokens.is_some_and(|max| reserve > max);
+        let kind = if output_exceeded {
+            "output"
+        } else if limits
+            .input_tokens
+            .is_some_and(|max| self.input_tokens > max)
+        {
+            "input"
+        } else if window.is_some_and(|max| self.input_tokens.saturating_add(reserve) > max) {
+            "window"
+        } else {
+            return None;
+        };
+        Some(Overflow {
+            kind,
+            input_tokens: self.input_tokens,
+            incomplete: self.incomplete,
+            budget: budget.filter(|&max| max > 0 && !output_exceeded),
+        })
     }
 
-    pub(crate) fn fits_channel(&self, channel: &crate::model::ChannelConfig, model: &str) -> bool {
+    pub(crate) fn channel_overflow(
+        &self,
+        channel: &crate::model::ChannelConfig,
+        model: &str,
+    ) -> Option<Overflow> {
         let history = self
             .previous_response_id
             .as_deref()
@@ -202,10 +268,11 @@ impl Requirement {
         };
         let measured = Self {
             input_tokens: input.saturating_add(history.map_or(0, |(tokens, _)| tokens)),
+            incomplete: self.incomplete || input < self.input_tokens,
             output_tokens: self.output_tokens,
             ..Self::default()
         };
-        measured.fits(crate::tool_model_metadata::channel_model_token_limits(
+        measured.exceeded_limit(crate::tool_model_metadata::channel_model_token_limits(
             channel, model,
         ))
     }
@@ -336,15 +403,28 @@ mod tests {
             &serde_json::json!({"messages":[{"role":"user", "content":"x".repeat(40000)}], "tools":[{"type":"function", "function":{"description":"x".repeat(40000)}}], "max_tokens":4000}),
         );
         assert!(request.input_tokens > 20000);
-        assert!(!request.fits(ModelTokenLimits {
-            context_tokens: Some(20000),
-            ..Default::default()
-        }));
+        assert!(
+            request
+                .exceeded_limit(ModelTokenLimits {
+                    context_tokens: Some(20000),
+                    ..Default::default()
+                })
+                .is_some()
+        );
         let image = Requirement::from_value(
             &serde_json::json!({"input":[{"type":"input_image", "image_url":format!("data:image/png;base64,{}", "x".repeat(400000))}]}),
         );
         assert!(image.incomplete);
         assert!(image.input_tokens < 100);
+        let mut with_image = image;
+        with_image.input_tokens += 1000;
+        let overflow = with_image
+            .exceeded_limit(ModelTokenLimits {
+                max_context_tokens: Some(900),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(overflow.message().contains("partial estimate"));
     }
 
     #[test]
@@ -387,11 +467,16 @@ mod tests {
             output_tokens: Some(100),
             ..Default::default()
         };
-        assert!(request.fits(input_only));
-        assert!(!request.fits(ModelTokenLimits {
-            max_context_tokens: Some(1000),
-            ..input_only
-        }));
+        assert!(request.exceeded_limit(input_only).is_none());
+        assert_eq!(
+            request
+                .exceeded_limit(ModelTokenLimits {
+                    max_context_tokens: Some(1000),
+                    ..input_only
+                })
+                .map(|overflow| overflow.kind),
+            Some("window")
+        );
         let limits = ModelTokenLimits {
             max_context_tokens: Some(1050000),
             input_tokens: Some(922000),
@@ -403,11 +488,29 @@ mod tests {
             output_tokens: Some(128000),
             ..Default::default()
         };
-        assert!(requirement.fits(limits));
+        assert!(requirement.exceeded_limit(limits).is_none());
         requirement.input_tokens += 1;
-        assert!(!requirement.fits(limits));
-        requirement.input_tokens = 900000;
+        let overflow = requirement.exceeded_limit(limits).unwrap();
+        assert_eq!(overflow.kind, "input");
+        assert_eq!(overflow.excess(), 1);
+        assert!(
+            overflow
+                .message()
+                .contains("922001 tokens > 922000 maximum")
+        );
         requirement.output_tokens = Some(200000);
-        assert!(!requirement.fits(limits));
+        assert!(requirement.exceeded_limit(limits).unwrap().budget.is_none());
+        requirement.input_tokens = 900000;
+        assert_eq!(requirement.exceeded_limit(limits).unwrap().kind, "output");
+        assert!(
+            requirement
+                .exceeded_limit(ModelTokenLimits {
+                    max_context_tokens: Some(200000),
+                    ..Default::default()
+                })
+                .unwrap()
+                .budget
+                .is_none()
+        );
     }
 }

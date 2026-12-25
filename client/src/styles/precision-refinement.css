@@ -1180,17 +1180,12 @@ textarea:focus-visible,
 }
 
 .detail-drawer {
-  width: min(760px, calc(100vw - 220px));
-  padding: 22px 24px 34px;
+  --dialog-inset: 24px;
+  --dialog-bottom: 34px;
+  width: min(clamp(760px, 48vw, 960px), calc(100vw - 220px));
   border: 0;
   border-left: 1px solid var(--art-rule);
   border-radius: var(--radius-panel) 0 0 var(--radius-panel);
-}
-
-.drawer-header {
-  margin-bottom: 0;
-  padding-bottom: 18px;
-  border-bottom: 1px solid var(--art-rule);
 }
 
 .drawer-header h2 {
@@ -1203,6 +1198,22 @@ textarea:focus-visible,
   margin-top: 4px;
   color: var(--muted);
   font-size: 12px;
+}
+
+.supplier-detail-header {
+  padding-block: 8px;
+}
+
+.supplier-detail-header > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 14px;
+  min-width: 0;
+}
+
+.supplier-detail-header p {
+  margin: 0;
 }
 
 .drawer-summary {
@@ -1774,16 +1785,6 @@ textarea:focus-visible,
 }
 
 /* The compatibility editor follows the same ruled-sheet hierarchy as the app. */
-
-.modal-panel.compatibility-editor-modal {
-  padding: 18px 20px;
-}
-
-.compatibility-editor-modal .section-title-row {
-  margin: 0;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--art-rule);
-}
 
 .compatibility-editor-summary {
   gap: 0;
@@ -2438,7 +2439,8 @@ table,
   }
 
   .modal-panel.compatibility-editor-modal {
-    padding: 16px;
+    --dialog-inset: 16px;
+    --dialog-bottom: 16px;
   }
 
   .compatibility-editor-footer {

@@ -69,11 +69,12 @@ struct PriceComponent {
     price_usd: Option<f64>,
 }
 
-fn input_component(components: &[PriceComponent]) -> Option<f64> {
+fn input_component(components: &[PriceComponent], endpoint: &str) -> Option<f64> {
     components
         .iter()
         .find(|price| {
-            price.meter_kind == "input_tokens"
+            (price.meter_kind == "input_tokens"
+                || (endpoint == "embedding" && price.meter_kind == "embedding_tokens"))
                 && price.unit == "per_1m_tokens"
                 && price.qualifier.is_empty()
         })
@@ -185,7 +186,9 @@ impl InputPriceCatalog {
         }
         catalog.variant_rules = doc.variant_rules;
         for rule in doc.text_prices {
-            let Some(input_usd) = input_component(&rule.components).or(rule.input_usd) else {
+            let Some(input_usd) =
+                input_component(&rule.components, &rule.endpoint_kind).or(rule.input_usd)
+            else {
                 continue;
             };
             anyhow::ensure!(input_usd >= 0.0, "invalid catalog input price");
@@ -207,7 +210,7 @@ impl InputPriceCatalog {
             let daily_pricing = rule
                 .daily_pricing
                 .as_ref()
-                .map(compile_daily_pricing_schedule)
+                .map(|schedule| compile_daily_pricing_schedule(schedule, &rule.endpoint_kind))
                 .transpose()?;
             catalog.rules.push(InputPriceRule {
                 provider: rule.provider.trim().to_ascii_lowercase(),
@@ -536,7 +539,10 @@ fn parse_daily_pricing_weekdays(values: &[String]) -> [bool; 7] {
     days
 }
 
-fn compile_daily_pricing_schedule(schedule: &DailyPricing) -> Result<DailyPricingSchedule> {
+fn compile_daily_pricing_schedule(
+    schedule: &DailyPricing,
+    endpoint: &str,
+) -> Result<DailyPricingSchedule> {
     anyhow::ensure!(
         schedule.timezone == "UTC",
         "unsupported daily price timezone"
@@ -546,7 +552,7 @@ fn compile_daily_pricing_schedule(schedule: &DailyPricing) -> Result<DailyPricin
             .periods
             .iter()
             .find(|period| period.id == id)
-            .and_then(|period| input_component(&period.prices))
+            .and_then(|period| input_component(&period.prices, endpoint))
             .filter(|price| *price >= 0.0)
             .context("missing daily input price")
     };
@@ -789,6 +795,11 @@ impl LocalInputPrices {
                 })
             })
             .or_else(|| {
+                // A channel's generic prompt quote has no tier or media unit.
+                // Audio/video providers can quote hours, characters or seconds here.
+                if self.mode != "standard" || matches!(self.endpoint, "audio" | "video" | "image") {
+                    return None;
+                }
                 channel_declared_input_price_usd_per_1m(channel, route_model, upstream_model)
             })?;
         Some(base * channel.price_ratio)
@@ -1182,6 +1193,21 @@ mod tests {
     }
 
     #[test]
+    fn embedding_tokens_are_input_only_for_embedding_requests() {
+        let catalog = embedded_catalog();
+        for (mode, price) in [("standard", 0.15), ("batch", 0.075)] {
+            assert_eq!(
+                catalog.lookup_model("codestral-embed", "mistral", "embedding", mode, 0),
+                Some(price)
+            );
+            assert_eq!(
+                catalog.lookup_model("codestral-embed", "mistral", "text", mode, 0),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn local_input_prices_respect_unshared_multiplier_catalog_tiers_and_unknown_models() {
         let mut channel = crate::config::default_config().channels.remove(0);
         channel.share_enabled = false;
@@ -1211,6 +1237,22 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(prices.price(&channel, "private", "custom"), Some(2.5));
+        assert_eq!(accelerated.price(&channel, "private", "custom"), None);
+        for endpoint in ["audio", "video", "image"] {
+            assert_eq!(
+                LocalInputPrices::new(endpoint, "standard", 0).price(&channel, "private", "custom"),
+                None
+            );
+        }
+        // An explicit token-denominated audio rule is still applicable.
+        assert_eq!(
+            LocalInputPrices::new("audio", "standard", 0).price(
+                &channel,
+                "qwen-audio-3.1-tts-next",
+                "qwen-audio-3.1-tts-next"
+            ),
+            Some(1.86)
+        );
         channel.share_enabled = true;
         assert_eq!(prices.price(&channel, "private", "custom"), Some(2.5));
         channel

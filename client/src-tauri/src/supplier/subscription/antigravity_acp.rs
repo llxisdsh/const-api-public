@@ -71,16 +71,11 @@ fn agy_local_failure(status: u16, code: &str, message: &str, prompt_dispatched: 
     payload
 }
 
-fn agy_context_rejection(message: &str, inbound: &str) -> serde_json::Map<String, serde_json::Value> {
-    const CODE: &str = "context_length_exceeded";
-    let body = match inbound {
-        "gemini_native" => serde_json::json!({"error":{"code":400,"status":"INVALID_ARGUMENT","message":message}}),
-        "anthropic_messages" => serde_json::json!({"type":"error","error":{"type":"invalid_request_error","message":message}}),
-        _ => serde_json::json!({"error":{"type":"invalid_request_error","code":CODE,"message":message}}),
-    };
+fn agy_context_rejection(code: &str, message: &str, inbound: &str) -> serde_json::Map<String, serde_json::Value> {
+    let body = crate::context_capacity::rejection_body(inbound, code, message);
     let mut payload = subscription_wire_response_payload_with_owned_headers(400, "application/json", body.to_string(),
-        &[("x-const-error-code".into(), CODE.into())], true);
-    payload.insert("error_code".into(), CODE.into());
+        &[("x-const-error-code".into(), code.into())], true);
+    payload.insert("error_code".into(), code.into());
     payload.insert("failure_scope".into(), "request".into());
     payload.insert("upstream_attempted".into(), false.into());
     payload
@@ -204,17 +199,18 @@ async fn forward_antigravity_acp(
     // Count the complete conversation before dropping a resumed prefix. Only the
     // catalog actually advertised to agy consumes its initial declaration budget.
     let prepared = crate::context_capacity::Requirement::for_prepared_prompt(&prompt.blocks, tools.advertised(), &gemini);
-    if !prepared.fits(crate::tool_model_metadata::channel_model_token_limits(&channel, &model)) {
-        return Ok(Some(agy_context_rejection(
-            "the prepared agy prompt or requested output exceeds the model's context limits", &converted.inbound_protocol,
-        )));
+    let limits = crate::tool_model_metadata::channel_model_token_limits(&channel, &model);
+    if let Some(overflow) = prepared.exceeded_limit(limits) {
+        let mut rejection = agy_context_rejection(overflow.code(), &overflow.message(), &converted.inbound_protocol);
+        rejection.insert("context_limit".into(), overflow.kind.into());
+        return Ok(Some(rejection));
     }
     let previous = match &continuation {
         Some(key) => key.checkout(contents).await,
         None => None,
     };
     let (saved, skip_turns) = previous.map_or((None, 0), |(saved, n)| (Some(saved), n));
-    let Running { mut session, mut bridge } = match Running::open(&channel, tools, prompt.requires_tool, saved).await {
+    let (Running { mut session, mut bridge }, models) = match Running::open(&channel, tools, prompt.requires_tool, saved).await {
         Ok(agent) => agent,
         Err(StartError::Tools(error)) => {
             let message = crate::native_i18n::text(
@@ -222,6 +218,9 @@ async fn forward_antigravity_acp(
                 "Could not open the agy tool connection. Check that CONST API can listen on the loopback interface, then retry.",
             );
             return Ok(Some(agy_local_failure(502, "agy_tools_unavailable", &format!("{message} ({error})"), false)));
+        }
+        Err(StartError::EmptyCatalog(error)) => {
+            return Ok(Some(agy_local_failure(502, "agy_empty_model_catalog", &error.to_string(), false)));
         }
         Err(StartError::Session(error)) => {
             let message = error.to_string();
@@ -241,10 +240,16 @@ async fn forward_antigravity_acp(
         Ok(plan) => plan,
         Err(error) => {
             session.close_after_turn(false).await;
-            return Ok(Some(agy_context_rejection(&error.to_string(), &converted.inbound_protocol)));
+            // The replay limit is measured in bytes, not model tokens.
+            let message = if converted.inbound_protocol == "anthropic_messages" {
+                format!("prompt is too long: {error}")
+            } else {
+                error.to_string()
+            };
+            return Ok(Some(agy_context_rejection(crate::context_capacity::CONTEXT_ERROR, &message, &converted.inbound_protocol)));
         }
     };
-    let selected = match session.choose_model(&selection).await {
+    let selected = match session.choose_model(&selection, models).await {
         Ok(selected) if !prompt.has_image || session.images => selected,
         Ok(_) => {
             session.close_after_turn(false).await;

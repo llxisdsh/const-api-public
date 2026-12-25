@@ -124,14 +124,13 @@ pub(crate) struct ToolBridge {
 }
 
 impl ToolBridge {
-    pub(crate) async fn listen(tools: ToolCatalog) -> Result<Self> {
+    pub(crate) async fn listen(catalog: Arc<ToolCatalog>) -> Result<Self> {
         let socket = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let url = format!("http://{}/{nonce}", socket.local_addr()?);
         let active = Arc::new(Mutex::new(None::<mpsc::Sender<Value>>));
         let endpoint = active.clone();
         let (listed_tx, listed) = tokio::sync::watch::channel(false);
-        let catalog = std::sync::Arc::new(tools);
         let names = catalog
             .advertised()
             .iter()
@@ -321,7 +320,7 @@ mod tests {
         let tools = ToolCatalog::new(vec![
             json!({"name":"weather","inputSchema":{"type":"object"}}),
         ]);
-        let mut bridge = ToolBridge::listen(tools).await.unwrap();
+        let mut bridge = ToolBridge::listen(Arc::new(tools)).await.unwrap();
         let url = bridge.url.clone();
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let invoke = |turn| {

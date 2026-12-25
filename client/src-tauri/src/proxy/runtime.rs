@@ -1589,7 +1589,7 @@ async fn forward_with_failover_with_query_presence(
 
     let mut local_err: Option<anyhow::Error> = None;
     let mut local_server_response: Option<warp::reply::Response> = None;
-    let mut non_fidelity_price_tracker = InputPriceBlockTracker::for_request(config, &method, path, &body);
+    let mut non_fidelity_price_tracker = RouteBlockTracker::for_request(config, &method, path, &body);
     if let Some(pre_band) = pre_platform_local_band.filter(|_| !is_model_control) {
         let ready = ready_local_channel_ids.get_or_insert_with(|| shared.ready_local_channel_ids());
         if let Some(result) = forward_ready_local_channel_in_band(
@@ -2070,7 +2070,7 @@ fn model_route_failure_priority(response: &warp::reply::Response) -> u8 {
 	let status = response.status();
     match status {
         StatusCode::BAD_REQUEST if response.headers().get("x-const-error-code")
-            .is_some_and(|code| code == "context_length_exceeded") => 75,
+            .is_some_and(|code| code == "context_length_exceeded" || code == "output_limit_exceeded") => 75,
         StatusCode::PAYMENT_REQUIRED => 100,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => 90,
         StatusCode::LOCKED | StatusCode::TOO_MANY_REQUESTS => 80,
@@ -2128,13 +2128,15 @@ fn local_route_price_endpoint_kind(route: Option<&crate::surface::ApiRoute>) -> 
 }
 
 #[derive(Default)]
-struct InputPriceBlockTracker {
+struct RouteBlockTracker {
     limit_usd: Option<f64>,
     lowest: Option<InputPriceCandidate>,
     local: Option<crate::local_pricing::LocalInputPrices>,
+    context: Option<crate::context_capacity::Overflow>,
+    platform_price_blocked: bool,
 }
 
-impl InputPriceBlockTracker {
+impl RouteBlockTracker {
     fn for_request(cfg: &ClientConfig, method: &warp::http::Method, path: &str, body: &[u8]) -> Self {
         if cfg.max_input_price_usd_per_1m.is_none() {
             return Self::default();
@@ -2158,6 +2160,8 @@ impl InputPriceBlockTracker {
             limit_usd,
             local: limit_usd.map(|_| crate::local_pricing::LocalInputPrices::new(endpoint, mode, tokens)),
             lowest: None,
+            context: None,
+            platform_price_blocked: false,
         }
     }
 
@@ -2203,6 +2207,9 @@ impl InputPriceBlockTracker {
         if !platform_response_is_input_price_limit(response) {
             return;
         }
+        // An older server may reject the price without a numeric quote.
+        // Preserve that response even if a local route was also too small.
+        self.platform_price_blocked = true;
         let Some(price_usd) = response
             .headers()
             .get(crate::local_pricing::PLATFORM_LOWEST_INPUT_PRICE_USD_HEADER)
@@ -2221,6 +2228,11 @@ impl InputPriceBlockTracker {
     }
 
     fn build_response(&self, path: &str, body: &[u8]) -> Option<warp::reply::Response> {
+        if self.lowest.is_none() && !self.platform_price_blocked {
+            let overflow = self.context?;
+            let body = crate::context_capacity::rejection_body(&protocol_from_path(path), overflow.code(), &overflow.message());
+            return Some(context_error_response(overflow.code(), &body));
+        }
         let limit_usd = self.limit_usd?;
         let lowest = self.lowest.as_ref()?;
         let body_text = String::from_utf8_lossy(body);
@@ -2744,7 +2756,7 @@ async fn forward_model_request_by_fidelity_once(
     budget: &mut UpstreamAttemptBudget,
 ) -> FidelityRunOutcome {
 	let mut failures = ModelRouteFailures::default();
-    let mut price_tracker = InputPriceBlockTracker::for_request(config, &method, path, &body);
+    let mut price_tracker = RouteBlockTracker::for_request(config, &method, path, &body);
     let mut platform_routes_blocked = false;
     let mut attempted_local_routes = HashSet::new();
     let mut capacity_excluded_local_channels = HashSet::new();
@@ -2939,7 +2951,7 @@ async fn forward_model_request_by_fidelity_once(
             return FidelityRunOutcome::RetryWithoutCodexWebSearch(stripped);
         }
     }
-    let blocked_by_price = budget.remaining == MODEL_REQUEST_MAX_UPSTREAM_ATTEMPTS
+    let no_route_attempted = budget.remaining == MODEL_REQUEST_MAX_UPSTREAM_ATTEMPTS
         && failures.balance_terminal.is_none()
         && failures.error.is_none()
         && failures.response.as_ref().is_none_or(|(_, scope, response)| {
@@ -2947,7 +2959,7 @@ async fn forward_model_request_by_fidelity_once(
                 && *scope == ModelSupplyScope::Platform
                 && response_is_price_replaceable_route_miss(response)
         });
-    if blocked_by_price {
+    if no_route_attempted {
         if let Some(response) = price_tracker.build_response(path, &body) {
             return FidelityRunOutcome::Done(Ok(response));
         }
@@ -2997,7 +3009,7 @@ async fn attempt_local_model_route(
     attempted_route_keys: &mut HashSet<String>,
     capacity_excluded_channel_ids: &mut HashSet<String>,
     market_tried: &HashSet<String>,
-    prices: &mut InputPriceBlockTracker,
+    prices: &mut RouteBlockTracker,
     budget: &mut UpstreamAttemptBudget,
 ) -> ModelRouteAttempt {
     let mut last_response = None;
@@ -3350,7 +3362,7 @@ async fn forward_ready_local_channel_in_band(
     ready_local_channel_ids: &HashSet<String>,
     shared: &Arc<ProxyShared>,
     priority_band: LocalPriorityBand,
-    prices: &mut InputPriceBlockTracker,
+    prices: &mut RouteBlockTracker,
 ) -> Option<Result<warp::reply::Response>> {
     let mut excluded_routes = HashSet::new();
     let mut excluded_channels = HashSet::new();
@@ -3408,7 +3420,7 @@ async fn forward_ready_local_channel_with_match(
     excluded_route_keys: &HashSet<String>,
     excluded_channel_ids: &HashSet<String>,
     promotion: Option<LocalRoutePromotion>,
-    prices: &mut InputPriceBlockTracker,
+    prices: &mut RouteBlockTracker,
 ) -> Option<LocalChannelExecution> {
     let routing_body = if let Some(route) = crate::surface::resolve_api_route(method.as_str(), path, false) {
         match crate::media_request::media_routing_body(route.operation, headers, body).await {
@@ -3735,7 +3747,7 @@ fn reselect_preferred_local_channel<'a>(
     priority_band: LocalPriorityBand,
     excluded_route_keys: &HashSet<String>,
     excluded_channel_ids: &HashSet<String>,
-    prices: &mut InputPriceBlockTracker,
+    prices: &mut RouteBlockTracker,
 ) -> LocalChannelSelection<'a> {
     let route_key = local_model_route_key(selection.channel, &selection.route_model);
     if !shared.begin_local_reselection(affinity_key, &route_key, now_unix()) {
@@ -3764,13 +3776,17 @@ fn reselect_preferred_local_channel<'a>(
     }
 }
 
+fn context_error_response(code: &'static str, body: &serde_json::Value) -> warp::reply::Response {
+    let mut response = warp::reply::with_status(warp::reply::json(body), StatusCode::BAD_REQUEST).into_response();
+    response.headers_mut().insert("x-const-error-code", warp::http::HeaderValue::from_static(code));
+    response
+}
+
 fn proxy_execution_error_response(error: &anyhow::Error) -> warp::reply::Response {
-    let evidence = crate::supplier::execution_evidence_for_error(error);
-    if evidence.error_code == "context_length_exceeded" && !evidence.upstream_attempted {
-        return warp::reply::with_status(warp::reply::json(&serde_json::json!({
-            "error": {"type":"invalid_request_error", "code":"context_length_exceeded", "message":error.to_string()}
-        })), StatusCode::BAD_REQUEST).into_response();
+    if let Some((code, body)) = crate::channel_executor::context_rejection(error) {
+        return context_error_response(code, &body);
     }
+    let evidence = crate::supplier::execution_evidence_for_error(error);
     if evidence.error_code == "concurrency_full" && !evidence.upstream_attempted {
         return error_response(
             StatusCode::TOO_MANY_REQUESTS,
@@ -5178,7 +5194,7 @@ fn select_ready_local_channel_with_model_route_policy<'a>(
         required_route_key,
         excluded_route_keys,
         excluded_channel_ids,
-        &mut InputPriceBlockTracker::for_request(cfg, method, path, body),
+        &mut RouteBlockTracker::for_request(cfg, method, path, body),
     )
 }
 
@@ -5196,7 +5212,7 @@ fn select_ready_local_channel_with_model_route_policy_in_band<'a>(
     required_route_key: Option<&str>,
     excluded_route_keys: &HashSet<String>,
     excluded_channel_ids: &HashSet<String>,
-    prices: &mut InputPriceBlockTracker,
+    prices: &mut RouteBlockTracker,
 ) -> Option<LocalChannelSelection<'a>> {
     let resolved_route = crate::surface::resolve_api_route(method.as_str(), path, false);
     let mut select = |allow_soft_failure| {
@@ -5581,7 +5597,7 @@ fn select_local_channel_route_where_with_model<'a>(
         body,
         ModelMatchMode::Configured,
         predicate,
-        &mut InputPriceBlockTracker::for_request(cfg, &warp::http::Method::POST, path, body),
+        &mut RouteBlockTracker::for_request(cfg, &warp::http::Method::POST, path, body),
     )
 }
 
@@ -5591,7 +5607,7 @@ fn select_local_channel_route_where_with_model_and_match<'a>(
     body: &[u8],
     match_mode: ModelMatchMode,
     predicate: impl Fn(&ChannelConfig, &str) -> bool,
-    prices: &mut InputPriceBlockTracker,
+    prices: &mut RouteBlockTracker,
 ) -> Option<LocalChannelSelection<'a>> {
     let body = String::from_utf8_lossy(body);
     let requested = requested_model_from_body_or_path(&body, path)?;
@@ -5635,7 +5651,6 @@ fn select_local_channel_route_where_with_model_and_match<'a>(
                     return None;
                 }
                 let upstream_model = channel_upstream_model_for_request(channel, Some(&route_model));
-                if !context_requirement.fits_channel(channel, &upstream_model) { return None; }
                 let native = crate::coding_gateway::channel_model_protocol(channel, &upstream_model);
                 let protocol_rank =
                     local_channel_protocol_fidelity_rank(channel, &protocol, &upstream_model, || *tool_request)?;
@@ -5645,6 +5660,13 @@ fn select_local_channel_route_where_with_model_and_match<'a>(
                     &channel.capability_profiles,
                     &required_channel_evidence,
                 )?;
+                // Only an otherwise eligible route can explain a context miss.
+                if let Some(overflow) = context_requirement.channel_overflow(channel, &upstream_model) {
+                    if prices.context.is_none_or(|old| overflow.excess() < old.excess()) {
+                        prices.context = Some(overflow);
+                    }
+                    return None;
+                }
                 if !prices.allows_local(channel, &route_model) { return None; }
                 Some((channel, rank, protocol_rank))
             })
@@ -5843,6 +5865,7 @@ fn local_execution_error_marks_channel_unready(error: &anyhow::Error) -> bool {
                     | "conversion_failed"
                     | "ambiguous_transport"
                     | "context_length_exceeded"
+                    | "output_limit_exceeded"
             )
         )
 }

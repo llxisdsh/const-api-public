@@ -528,10 +528,9 @@ fn supplier_execution_error_payload(
     } else {
         None
     };
-    let (status, body) = if evidence.error_code == "context_length_exceeded"
-        && !evidence.upstream_attempted
-    {
-        (400, serde_json::json!({"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":error_text}}).to_string())
+    let context = crate::channel_executor::context_rejection(error);
+    let (status, body) = if let Some((_, body)) = &context {
+        (400, body.to_string())
     } else if transport_interruption {
         let message = if evidence.error_code == "ambiguous_transport" {
             format!("upstream request outcome is unknown; automatic replay was refused; {diagnostic_text}")
@@ -574,6 +573,9 @@ fn supplier_execution_error_payload(
         )
     };
     let mut headers = reqwest::header::HeaderMap::new();
+    if let Some((code, _)) = context {
+        headers.insert("x-const-error-code", reqwest::header::HeaderValue::from_static(code));
+    }
     headers.insert(
         reqwest::header::CONTENT_TYPE,
         reqwest::header::HeaderValue::from_static("application/json"),
@@ -583,7 +585,9 @@ fn supplier_execution_error_payload(
     payload.insert(
         "error_kind".to_string(),
         serde_json::Value::String(
-            if transport_interruption {
+            if context.is_some() {
+                "request_error"
+            } else if transport_interruption {
                 &evidence.error_code
             } else {
                 "supplier_execution_error"
@@ -596,6 +600,10 @@ fn supplier_execution_error_payload(
         serde_json::Value::String(evidence.error_code.clone()),
     );
     attach_execution_evidence(&mut payload, &evidence);
+    if let Some((code, _)) = context {
+        payload.insert("error_code".into(), code.into());
+        payload.insert("failure_scope".into(), "request".into());
+    }
     if transport_interruption || evidence.response_started || evidence.usable_output_produced {
         payload.insert("safe_to_retry_other_channel".to_string(), false.into());
         payload.insert("safe_to_retry_same_channel".to_string(), false.into());

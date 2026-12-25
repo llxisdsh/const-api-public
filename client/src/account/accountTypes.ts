@@ -231,6 +231,13 @@ export type BillingPage = {
   older_archived?: boolean;
 };
 
+export type BillingTotals = { usage: number; supply: number };
+export type BillingStatement = BillingPage & {
+  revision: string;
+  summary: BillingSummary;
+  totals: BillingTotals;
+};
+
 export type AccountAuthMode = "password" | "code" | "register" | "reset";
 
 export type AccountView = "overview" | "funds" | "billing" | "referral" | "settings";

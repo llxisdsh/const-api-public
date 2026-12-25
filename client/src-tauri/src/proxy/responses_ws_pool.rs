@@ -1360,13 +1360,14 @@ impl ResponsesWsPooledConnection {
                         }
                         Some(Ok(tokio_tungstenite::tungstenite::Message::Frame(_))) => {}
                         Some(Err(error)) => {
-                            self.record_closed("upstream_read_error");
+                            let reason = responses_ws_read_close_reason(&error);
+                            self.record_closed(reason);
                             log::warn!(
-                                "[const-api][upstream-ws-pool] read_failed connection_id={} error={error}",
+                                "[const-api][upstream-ws-pool] read_failed connection_id={} reason={reason}",
                                 self.id,
                             );
                             self.broadcast(Err(error.to_string())).await;
-                            break "upstream_read_error";
+                            break reason;
                         }
                         None => {
                             self.record_closed("upstream_eof");

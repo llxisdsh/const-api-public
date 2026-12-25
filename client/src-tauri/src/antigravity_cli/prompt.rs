@@ -135,9 +135,25 @@ impl Prompt {
                     .or(part.get("function_response"))
                     .is_some()
                 {
-                    prompt
-                        .blocks
-                        .push(json!({"type":"text","text":part.to_string()}));
+                    // A Gemini part signature authenticates wire history. It is
+                    // not conversation text. Keep the original part for resume
+                    // matching and leave tool arguments and results untouched.
+                    let text = if part.get("thoughtSignature").is_some()
+                        || part.get("thought_signature").is_some()
+                    {
+                        let visible: std::collections::BTreeMap<_, _> = part
+                            .as_object()
+                            .expect("tool part has a function field")
+                            .iter()
+                            .filter(|(key, _)| {
+                                !matches!(key.as_str(), "thoughtSignature" | "thought_signature")
+                            })
+                            .collect();
+                        serde_json::to_string(&visible)?
+                    } else {
+                        part.to_string()
+                    };
+                    prompt.blocks.push(json!({"type":"text","text":text}));
                 } else if let Some(file) = part.get("fileData").or_else(|| part.get("file_data")) {
                     ensure!(
                         file.get("fileUri")

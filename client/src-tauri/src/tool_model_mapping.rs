@@ -342,6 +342,11 @@ pub(crate) fn directory_rows(
     map: &ModelMap,
 ) -> Vec<serde_json::Value> {
     let models = crate::tool_model_metadata::tool_models_from_response(inventory);
+    // A fully hidden inventory has no surviving row to carry its presentation
+    // policy. Do not reconstruct a public directory from the bare catalog.
+    if models.is_empty() {
+        return Vec::new();
+    }
     let native = crate::tool_config::claude_desktop_inference_models(config, &models);
     let map = visible_mapping(map, &models);
     picker_entries(config, &map, native, &models, true).into_iter().filter_map(|entry| {
