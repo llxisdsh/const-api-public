@@ -14,7 +14,7 @@ describe("SupplierChannelChecks", () => {
     const input = props();
     const { container } = render(<SupplierChannelChecks {...input}><div>Test response</div></SupplierChannelChecks>);
     const full = screen.getByRole("button", { name: "完整检查并保存" });
-    const results = screen.getByText("每组测试一个模型，并检查协议能力");
+    const results = screen.getByText("分组检查，优先使用所选文本模型");
     const test = screen.getByRole("button", { name: "测试" });
     expect(results.compareDocumentPosition(full) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(results.compareDocumentPosition(test) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -65,7 +65,7 @@ describe("SupplierChannelChecks", () => {
       checks: [{ name: "availability_group", capability: "other", status: "available", checked_at_unix: 1789110732 }],
     };
     const { container, rerender } = render(<SupplierChannelChecks {...input} />);
-    const summary = screen.getByRole("button", { name: /^每组测试一个模型/ });
+    const summary = screen.getByRole("button", { name: /^分组检查，优先使用/ });
     const full = screen.getByRole("button", { name: "完整检查并保存" });
     expect(container.querySelectorAll("h4")).toHaveLength(0);
     expect(summary.closest(".supplier-check-actions")!.querySelectorAll("p")).toHaveLength(0);
@@ -96,7 +96,7 @@ describe("SupplierChannelChecks", () => {
       onFullCheck: vi.fn(() => pending),
     };
     const { rerender } = render(<SupplierChannelChecks {...input} />);
-    const summary = screen.getByRole("button", { name: /^每组测试一个模型/ });
+    const summary = screen.getByRole("button", { name: /^分组检查，优先使用/ });
     expect(summary).toHaveAttribute("aria-expanded", "false");
     // Ordinary saves and newer background evidence must not open the results.
     rerender(<SupplierChannelChecks {...input} busy saving />);
@@ -126,16 +126,16 @@ describe("SupplierChannelChecks", () => {
       onFullCheck: vi.fn(() => pending),
     };
     const first = render(<SupplierChannelChecks {...input} />);
-    fireEvent.click(screen.getByRole("button", { name: /^每组测试一个模型/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^分组检查，优先使用/ }));
     fireEvent.click(screen.getByRole("button", { name: "完整检查并保存" }));
     first.unmount();
     const reopened = render(<SupplierChannelChecks key="channel-a" {...input} />);
-    expect(screen.getByRole("button", { name: /^每组测试一个模型/ })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: /^分组检查，优先使用/ })).toHaveAttribute("aria-expanded", "false");
     await act(async () => { complete(); await pending; });
-    expect(screen.getByRole("button", { name: /^每组测试一个模型/ })).toHaveAttribute("aria-expanded", "false");
-    fireEvent.click(screen.getByRole("button", { name: /^每组测试一个模型/ }));
+    expect(screen.getByRole("button", { name: /^分组检查，优先使用/ })).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(screen.getByRole("button", { name: /^分组检查，优先使用/ }));
     reopened.rerender(<SupplierChannelChecks key="channel-b" {...input} />);
-    expect(screen.getByRole("button", { name: /^每组测试一个模型/ })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: /^分组检查，优先使用/ })).toHaveAttribute("aria-expanded", "false");
   });
 
   it("localizes the full panel in English", async () => {
@@ -145,7 +145,7 @@ describe("SupplierChannelChecks", () => {
       expect(screen.getByRole("button", { name: "Test" })).toBeInTheDocument();
       expect(screen.getByRole("heading", { name: "Checks and testing" })).toBeInTheDocument();
       expect(screen.getByRole("combobox", { name: /Test model/ })).toHaveValue("custom-model");
-      expect(screen.getByText("Test one model per group and check protocol capabilities")).toBeInTheDocument();
+      expect(screen.getByText("Check each group, starting with the selected text model")).toBeInTheDocument();
       expect(screen.getByText("No full check yet")).toBeInTheDocument();
     } finally { await changeAppLanguage("zh-CN"); }
   });

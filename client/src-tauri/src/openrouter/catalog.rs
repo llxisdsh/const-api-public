@@ -19,6 +19,7 @@ pub(crate) fn protocol_probe_model(
     }
     let conversational = catalog
         .iter()
+        .filter(|model| !crate::media_models::is_music_generator(&model.id))
         .filter(|model| {
             model.output_modalities.is_empty()
                 || model.output_modalities.iter().any(|kind| kind == "text")
@@ -335,6 +336,11 @@ mod tests {
                 ..Default::default()
             },
             ModelObservation {
+                id: "google/lyria-4".into(),
+                output_modalities: vec!["text".into(), "audio".into()],
+                ..Default::default()
+            },
+            ModelObservation {
                 id: "vendor/text".into(),
                 output_modalities: vec!["text".into()],
                 ..Default::default()
@@ -354,7 +360,11 @@ mod tests {
             );
         }
         channel.set_source_driver(SourceDriverId::Openrouter);
-        assert!(protocol_probe_model(&channel, &catalog[..1], "vendor/speech".into()).is_err());
+        assert!(protocol_probe_model(&channel, &catalog[..2], "google/lyria-4".into()).is_err());
+        assert_eq!(
+            protocol_probe_model(&channel, &catalog, "google/lyria-4".into()).unwrap(),
+            "vendor/text"
+        );
         assert_eq!(
             protocol_probe_model(&channel, &catalog, "vendor/text".into()).unwrap(),
             "vendor/text"

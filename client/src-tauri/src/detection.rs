@@ -412,9 +412,8 @@ pub(crate) fn channel_check_deadline() -> Option<tokio::time::Instant> {
 }
 
 pub(crate) async fn detect_channel(channel: ChannelConfig) -> Result<ChannelDetectionResult> {
-    // Discovery and inference remain separate entry points. Full checks first collect
-    // the current directory, then choose representative targets independently of an
-    // expensive, unavailable, or automatic configured default.
+    // Only a full check runs inference. Resolve the selected test model against
+    // the refreshed directory before choosing the other groups' representatives.
     let mut metadata = check_deadline::run(refresh_channel(channel.clone())).await?;
     let mut inspected = channel.clone();
     crate::supplier::merge_channel_detection_result(&mut inspected, &metadata);

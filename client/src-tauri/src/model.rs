@@ -1642,6 +1642,12 @@ pub(crate) struct EndpointRegistryManifest {
     // Former account origins identify their original shard, never a network destination.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub(crate) legacy_home_servers: HashMap<String, String>,
+    // Signed account-home migrations translate a previously persisted logical
+    // server ID to the new shard after a cold merge. Older clients ignore this
+    // additive field and therefore still require the old server to remain a
+    // compatible entrance during the transition.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub(crate) home_server_redirects: HashMap<String, String>,
     pub(crate) expires_at: String,
     #[serde(default)]
     pub(crate) endpoints: Vec<EndpointRegistryNode>,
@@ -1682,6 +1688,8 @@ pub(crate) struct EndpointDiscoveryResult {
     pub(crate) platform_id: String,
     #[serde(skip)]
     pub(crate) legacy_home_servers: HashMap<String, String>,
+    #[serde(skip)]
+    pub(crate) home_server_redirects: HashMap<String, String>,
     pub(crate) endpoints: Vec<Endpoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) refresh_warning: Option<String>,
@@ -1790,6 +1798,7 @@ pub(crate) struct AppState {
     pub(crate) model_compatibility_http_cache:
         Arc<StdMutex<crate::model_compatibility::ModelCompatibilityHttpCache>>,
     pub(crate) account_refresh_notify: Arc<tokio::sync::Notify>,
+    pub(crate) announcement_refresh_notify: Arc<tokio::sync::Notify>,
     pub(crate) platform_api_key: Arc<StdMutex<String>>,
     pub(crate) platform_transport: Arc<crate::platform_transport::PlatformHttpTransport>,
     pub(crate) subscription_oauth_callbacks:

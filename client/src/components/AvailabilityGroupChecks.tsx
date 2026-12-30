@@ -12,6 +12,8 @@ type Row = {
   status: string;
   checkedAt?: number;
   model?: string;
+  rejectedModel?: string;
+  modelRejectionsOnly?: boolean;
   attempts?: number;
   message?: string;
 };
@@ -38,6 +40,7 @@ export function AvailabilityGroupChecks({ checks, groups, renderAction }: Availa
     ? groups.map((group) => ({
         group: group.group, status: group.status, checkedAt: group.checked_at,
         model: group.representative, attempts: group.attempts, message: group.message,
+        rejectedModel: group.rejected_model, modelRejectionsOnly: group.model_rejections_only,
       }))
     : checks.filter((check) => check.name === "availability_group").map((check) => ({
         group: check.capability || "", status: check.status,
@@ -55,7 +58,8 @@ export function AvailabilityGroupChecks({ checks, groups, renderAction }: Availa
   };
   const visible = [...byGroup.values()].sort((a, b) => rank(a.group) - rank(b.group) || a.group.localeCompare(b.group));
   const latest = checkedDate(Math.max(0, ...visible.map((row) => (checkedDate(row.checkedAt)?.getTime() ?? 0) / 1000)));
-  const channelPaused = visible.some((row) => row.group === "other" && row.status === "suspended");
+  const channelPaused = visible.some((row) =>
+    row.group === "other" && row.status === "suspended" && !row.modelRejectionsOnly);
   return (
     <section className="capability-overview-section availability-group-checks" aria-label={t("supplier.availability.title")}>
       <header className="supplier-check-actions">
@@ -96,6 +100,7 @@ export function AvailabilityGroupChecks({ checks, groups, renderAction }: Availa
                 </div>
                 <div className="availability-group-details field-hint">
                   <div className="availability-group-meta">
+                    {row.rejectedModel && <span>{t("supplier.availability.rejectedModel", { model: modelDisplayName(row.rejectedModel) })}</span>}
                     {row.model && <span>{t("supplier.availability.testModel")}: {modelDisplayName(row.model)}</span>}
                     {row.attempts !== undefined && <span>{row.attempts === 0 && row.status === "available"
                       ? t("supplier.availability.attemptsUnrecorded")

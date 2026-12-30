@@ -4849,7 +4849,7 @@ fn select_native_duplex_channel(
         Cow::Borrowed("the native duplex route is not available in this client build"),
     ))?;
 
-    let mut prices = RouteBlockTracker::new(config, "realtime", "standard", 0);
+    let mut prices = RouteBlockTracker::new(config, "realtime");
     let price_error = |message| ("input_price_limit_exceeded", Cow::Owned(message));
     if let Some(owner_channel_id) = owner_channel_id {
         let selected = local_channels(config).find(|channel| {
@@ -8157,7 +8157,7 @@ mod responses_websocket_tests {
     }
 
     #[test]
-    fn websocket_input_price_limit_checks_native_route_and_each_bound_turn() {
+    fn websocket_input_price_limit_uses_standard_reference_for_native_route_and_each_bound_turn() {
         let mut channel = channel_from_supplier("priced-openai".to_string(), &default_supplier_config());
         channel.set_source_driver(crate::source_driver::SourceDriverId::OpenAiSubscription);
         channel.surface_bindings = crate::source_driver_surface_bindings(
@@ -8187,8 +8187,10 @@ mod responses_websocket_tests {
             &channel.public_model, 1.75, 3.5, &channel.public_model,
             crate::local_pricing::current_display_cny_per_usd(),
         );
-        assert_eq!(bound_responses_price_rejection(&config, &channel, &channel.public_model, fast)
-            .as_deref(), Some(expected.as_str()));
+        // The priority tier may cost more at execution time, but the limit
+        // uses the standard short-context reference tariff.
+        assert!(bound_responses_price_rejection(&config, &channel, &channel.public_model, fast)
+            .is_none());
         config.channels[0].price_ratio = 2.0;
         assert!(matches!(select_responses_websocket_route(&shared, &config, &headers, body),
             ResponsesWebsocketRoute::HttpBridge("input_price_limit_exceeded")));

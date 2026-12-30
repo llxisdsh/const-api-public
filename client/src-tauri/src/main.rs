@@ -4307,7 +4307,7 @@ fn require_config_api_key(cfg: &ClientConfig) -> Result<String, String> {
     }
 }
 
-async fn refresh_endpoint_registry_inner(_: &AppState) -> Result<EndpointDiscoveryResult, String> { Ok(EndpointDiscoveryResult { source: "local_only".into(), version: 0, platform_id: String::new(), legacy_home_servers: Default::default(), endpoints: Vec::new(), refresh_warning: None }) }
+async fn refresh_endpoint_registry_inner(_: &AppState) -> Result<EndpointDiscoveryResult, String> { Ok(EndpointDiscoveryResult { source: "local_only".into(), version: 0, platform_id: String::new(), legacy_home_servers: Default::default(), home_server_redirects: Default::default(), endpoints: Vec::new(), refresh_warning: None }) }
 
 #[tauri::command]
 async fn refresh_endpoint_registry(

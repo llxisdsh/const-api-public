@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "const-api-local"
-version = "0.1.74"
+version = "0.1.76"
 dependencies = [
  "aes 0.9.4",
  "anyhow",

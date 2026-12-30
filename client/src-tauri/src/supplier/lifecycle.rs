@@ -1314,12 +1314,15 @@ pub(crate) fn merge_channel_detection_result(
     detection: &ChannelDetectionResult,
 ) {
     channel.models = dedupe_models(detection.models.clone());
-    let configured = [&channel.upstream_model, &channel.public_model];
-    // An empty default tracks each discovery. Only replace an explicitly selected model that retired.
-    if configured.iter().any(|model| !model.trim().is_empty())
+    // OpenRouter fills an empty default from the first catalog row below. Prefer
+    // the ranked suggestion before that happens, without overriding a real choice.
+    let needs_default = channel.source_driver() == crate::source_driver::SourceDriverId::Openrouter
+        || !channel.upstream_model.trim().is_empty()
+        || !channel.public_model.trim().is_empty();
+    if needs_default
         && let Some(suggested) = detection.suggested_test_model.as_deref()
         && let Some(observed) = channel.models.iter().find(|model| model.eq_ignore_ascii_case(suggested))
-        && !configured.iter().any(|model| crate::config::resolve_model_name(&channel.models, model).is_some())
+        && crate::detection::configured_probe_model(&channel.models, channel).is_none()
     {
         channel.upstream_model = observed.clone();
         channel.public_model = observed.clone();

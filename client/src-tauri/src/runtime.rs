@@ -196,6 +196,7 @@ pub(crate) fn create_runtime_state(config_path: PathBuf, initial_config: ClientC
         account: Arc::new(Mutex::new(account)),
         model_compatibility_http_cache: Arc::new(StdMutex::new(Default::default())),
         account_refresh_notify: Arc::new(tokio::sync::Notify::new()),
+        announcement_refresh_notify: Arc::new(tokio::sync::Notify::new()),
         platform_api_key: Arc::new(StdMutex::new(platform_api_key)),
         platform_transport,
         subscription_oauth_callbacks:

@@ -23,6 +23,8 @@ pub(crate) struct ClientToastNotice {
     #[serde(skip_serializing_if = "Option::is_none")]
     restriction_until: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    account_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
@@ -102,6 +104,7 @@ pub(crate) fn record_platform_access_notice(response: &warp::reply::Response) {
             created_at: now,
             dedupe_key,
             restriction_until: hold_until.map(str::to_string),
+            account_key: None,
             version: None,
             title: None,
             body: None,
@@ -172,6 +175,7 @@ fn record_platform_balance_notice(response: &warp::reply::Response, context: &'s
             created_at: now,
             dedupe_key,
             restriction_until: None,
+            account_key: None,
             version: None,
             title: None,
             body: None,
@@ -180,7 +184,12 @@ fn record_platform_balance_notice(response: &warp::reply::Response, context: &'s
     );
 }
 
-pub(crate) fn record_platform_announcement(version: String, title: String, body: String) {
+pub(crate) fn record_platform_announcement(
+    account_key: Option<String>,
+    version: String,
+    title: String,
+    body: String,
+) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
@@ -194,6 +203,7 @@ pub(crate) fn record_platform_announcement(version: String, title: String, body:
             created_at: now,
             dedupe_key,
             restriction_until: None,
+            account_key,
             version: Some(version),
             title: Some(title),
             body: Some(body),
@@ -215,6 +225,7 @@ pub(crate) fn clear_platform_announcement(version: String) {
             created_at: now,
             dedupe_key: "platform_announcement".to_string(),
             restriction_until: None,
+            account_key: None,
             version: Some(version),
             title: None,
             body: None,

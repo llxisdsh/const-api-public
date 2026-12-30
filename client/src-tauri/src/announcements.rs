@@ -2,7 +2,7 @@ use crate::{
     account::select_account_endpoint,
     client_toasts::{clear_platform_announcement, record_platform_announcement},
     config::load_config_from_path,
-    model::{AppState, Endpoint},
+    model::{AppState, ClientConfig, Endpoint},
 };
 use anyhow::{Context, Result, anyhow};
 use reqwest::{
@@ -10,6 +10,7 @@ use reqwest::{
     header::{ACCEPT, ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH},
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 
 const ANNOUNCEMENT_PATH: &str = "/api/announcements/current";
@@ -40,13 +41,37 @@ enum AnnouncementFetch {
     Unsupported,
 }
 
-fn announcement_endpoint(config: &crate::model::ClientConfig) -> Result<Endpoint> {
+#[derive(PartialEq, Eq)]
+struct AnnouncementSource {
+    endpoint: Endpoint,
+    account_key: Option<String>,
+}
+
+// Built-in admin IDs can repeat across servers. The renderer only needs an
+// opaque, stable local preference key, not the user's identity or session.
+pub(crate) fn announcement_account_key(config: &ClientConfig) -> Option<String> {
+    if config.account_user_id.is_empty() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(&config.account_platform_id);
+    hash.update([0]);
+    hash.update(&config.account_home_server_id);
+    hash.update([0]);
+    hash.update(&config.account_user_id);
+    Some(hex::encode(hash.finalize()))
+}
+
+fn announcement_source(config: &ClientConfig) -> Result<AnnouncementSource> {
     let required_platform = config.account_platform_id.trim();
     let (_, endpoint) = select_account_endpoint(
         config,
         (!required_platform.is_empty()).then_some(required_platform),
     )?;
-    Ok(endpoint.clone())
+    Ok(AnnouncementSource {
+        endpoint: endpoint.clone(),
+        account_key: announcement_account_key(config),
+    })
 }
 
 fn normalize_announcement(announcement: PlatformAnnouncement) -> Option<PlatformAnnouncement> {
@@ -123,82 +148,104 @@ async fn fetch_announcement(
 }
 
 pub(crate) async fn run_platform_announcement_refresh_loop(state: AppState) {
-    let mut active_endpoint = String::new();
-    let mut unsupported_endpoint = String::new();
+    let mut active_source = None;
+    let mut unsupported = false;
     let mut etag: Option<String> = None;
     let mut delivered_version = String::new();
 
     loop {
-        let endpoint = load_config_from_path(&state.config_path)
+        let source = load_config_from_path(&state.config_path)
             .ok()
-            .and_then(|config| announcement_endpoint(&config).ok());
-        if let Some(endpoint) = endpoint {
-            let endpoint_key = format!(
-                "{}|{}",
-                endpoint.base_url.trim(),
-                endpoint.supplier_quic_url.trim()
-            );
-            if endpoint_key != active_endpoint {
-                if !delivered_version.is_empty() {
-                    clear_platform_announcement(delivered_version.clone());
-                }
-                active_endpoint = endpoint_key.clone();
-                unsupported_endpoint.clear();
-                etag = None;
-                delivered_version.clear();
-            }
-            if unsupported_endpoint != endpoint_key {
-                match fetch_announcement(&state, &endpoint, etag.as_deref()).await {
-                    Ok(AnnouncementFetch::Current {
-                        announcement,
-                        etag: next_etag,
-                    }) => {
-                        etag = next_etag;
-                        if let Some(announcement) = announcement {
-                            if announcement.version != delivered_version {
-                                delivered_version = announcement.version.clone();
-                                record_platform_announcement(
-                                    announcement.version,
-                                    announcement.title,
-                                    announcement.content,
-                                );
-                            }
-                        } else {
-                            if !delivered_version.is_empty() {
-                                clear_platform_announcement(delivered_version.clone());
-                            }
-                            delivered_version.clear();
-                        }
-                    }
-                    Ok(AnnouncementFetch::NotModified) => {}
-                    Ok(AnnouncementFetch::Unsupported) => {
-                        if !delivered_version.is_empty() {
-                            clear_platform_announcement(delivered_version.clone());
-                            delivered_version.clear();
-                        }
-                        unsupported_endpoint = endpoint_key;
-                    }
-                    Err(error) => {
-                        log::debug!("[const-api][announcement] refresh deferred: {error:#}");
-                    }
-                }
-            }
-        } else {
+            .and_then(|config| announcement_source(&config).ok());
+        if source != active_source {
             if !delivered_version.is_empty() {
-                clear_platform_announcement(delivered_version.clone());
+                clear_platform_announcement(std::mem::take(&mut delivered_version));
             }
-            active_endpoint.clear();
-            unsupported_endpoint.clear();
+            active_source = source;
+            unsupported = false;
             etag = None;
-            delivered_version.clear();
         }
-        tokio::time::sleep(ANNOUNCEMENT_REFRESH_INTERVAL).await;
+        if let Some(source) = &active_source
+            && !unsupported
+        {
+            let result = tokio::select! {
+                biased;
+                _ = state.announcement_refresh_notify.notified() => continue,
+                result = fetch_announcement(&state, &source.endpoint, etag.as_deref()) => result,
+            };
+            match result {
+                Ok(AnnouncementFetch::Current {
+                    announcement,
+                    etag: next_etag,
+                }) => {
+                    etag = next_etag;
+                    if let Some(announcement) = announcement {
+                        if announcement.version != delivered_version {
+                            delivered_version = announcement.version.clone();
+                            record_platform_announcement(
+                                source.account_key.clone(),
+                                announcement.version,
+                                announcement.title,
+                                announcement.content,
+                            );
+                        }
+                    } else if !delivered_version.is_empty() {
+                        clear_platform_announcement(std::mem::take(&mut delivered_version));
+                    }
+                }
+                Ok(AnnouncementFetch::NotModified) => {}
+                Ok(AnnouncementFetch::Unsupported) => {
+                    if !delivered_version.is_empty() {
+                        clear_platform_announcement(std::mem::take(&mut delivered_version));
+                    }
+                    unsupported = true;
+                }
+                Err(error) => {
+                    log::debug!("[const-api][announcement] refresh deferred: {error:#}");
+                }
+            }
+        }
+        tokio::select! {
+            _ = state.announcement_refresh_notify.notified() => {},
+            _ = tokio::time::sleep(ANNOUNCEMENT_REFRESH_INTERVAL) => {},
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn announcement_source_separates_accounts_even_when_the_endpoint_and_version_match() {
+        let mut cfg = crate::config::default_config();
+        cfg.platform_id = "platform".into();
+        cfg.endpoints = vec![Endpoint {
+            server_id: "a".into(),
+            name: "a".into(),
+            base_url: "https://a.example".into(),
+            supplier_ws_url: String::new(),
+            supplier_quic_url: String::new(),
+            enabled: true,
+        }];
+        let guest = announcement_source(&cfg).unwrap();
+        assert!(guest.account_key.is_none());
+        cfg.account_platform_id = cfg.platform_id.clone();
+        cfg.account_home_server_id = "a".into();
+        cfg.account_user_id = "user-admin".into();
+        let admin = announcement_source(&cfg).unwrap();
+        assert!(guest != admin);
+        cfg.account_user_id = "user-new".into();
+        assert!(announcement_source(&cfg).unwrap() != admin);
+        cfg.account_user_id = "user-admin".into();
+        cfg.account_email = "updated@example.com".into();
+        assert!(announcement_source(&cfg).unwrap() == admin);
+        cfg.account_home_server_id = "b".into();
+        assert_ne!(
+            announcement_source(&cfg).unwrap().account_key,
+            admin.account_key
+        );
+    }
 
     #[test]
     fn rejects_empty_or_oversized_announcement_payloads() {

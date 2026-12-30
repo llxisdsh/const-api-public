@@ -361,6 +361,8 @@ export type AvailabilityGroupResult = {
   group: string;
   representative: string;
   upstream_model: string;
+  rejected_model?: string;
+  model_rejections_only?: boolean;
   status: string;
   cause: string;
   rule_id: string;

@@ -875,10 +875,10 @@ function ProductApp({
       dismissGuidanceNotice(platformAnnouncementNoticeKey);
       return;
     }
-    if (platformAnnouncementDismissed(notice.version)) return;
+    if (platformAnnouncementDismissed(notice)) return;
     showGuidanceNotice({
       dedupeKey: notice.dedupeKey,
-      persistentDismissalKey: notice.version,
+      announcement: { version: notice.version, accountKey: notice.accountKey },
       scope: "global",
       tone: "info",
       icon: "info",
@@ -3826,8 +3826,8 @@ function ProductApp({
                     }
                   }}
                   onDismiss={() => {
-                    if (visibleGuidanceNotice.persistentDismissalKey) {
-                      dismissPlatformAnnouncement(visibleGuidanceNotice.persistentDismissalKey);
+                    if (visibleGuidanceNotice.announcement) {
+                      dismissPlatformAnnouncement(visibleGuidanceNotice.announcement);
                     }
                     dismissGuidanceNotice(visibleGuidanceNotice.dedupeKey);
                   }}

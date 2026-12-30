@@ -705,6 +705,25 @@
   white-space: nowrap;
 }
 
+/* Date ticks must remain readable when Linux fonts are wider than the
+ * reference desktop font. The first and last ticks stay inside the scroll
+ * viewport instead of losing their month prefix at the chart edge. */
+.account-center-trend-day small[data-tick] {
+  width: max-content;
+  max-width: none;
+  overflow: visible;
+  text-overflow: clip;
+  font-variant-numeric: tabular-nums;
+}
+
+.account-center-trend-day:first-child small[data-tick] {
+  justify-self: start;
+}
+
+.account-center-trend-day:last-child small[data-tick] {
+  justify-self: end;
+}
+
 /* Hidden labels keep every day's bar baseline aligned. */
 .account-center-trend-day small:not([data-tick]) {
   visibility: hidden;

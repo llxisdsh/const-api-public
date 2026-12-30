@@ -1,10 +1,17 @@
-import { describe, expect, test } from "vitest";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { renderHook, waitFor } from "@testing-library/react";
+import { describe, expect, test, vi } from "vitest";
 
 import {
   freshNativeToastNotices,
   nativeNoticeSeenKey,
+  useNativeToasts,
   validNativeToastNotice,
 } from "./nativeToasts";
+
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 
 describe("native toast notices", () => {
   const notice = {
@@ -58,6 +65,7 @@ describe("native toast notices", () => {
       body: "服务已经恢复。",
     } as const;
     expect(validNativeToastNotice(announcement)).toBe(true);
+    expect(validNativeToastNotice({ ...announcement, accountKey: "bad" })).toBe(false);
     expect(validNativeToastNotice({ ...announcement, context: "request_blocked" })).toBe(false);
     expect(validNativeToastNotice({ ...announcement, body: "x".repeat(8_001) })).toBe(false);
     expect(validNativeToastNotice({
@@ -77,6 +85,34 @@ describe("native toast notices", () => {
       dedupeKey: "platform_announcement",
       version: "announcement_1",
     })).toBe("platform_announcement_clear:announcement_1");
+  });
+
+  test("clears and redelivers the same version when accounts change, ignoring a stale startup queue", async () => {
+    let resolveQueue!: (notices: unknown[]) => void;
+    vi.mocked(invoke).mockReturnValueOnce(new Promise((resolve) => { resolveQueue = resolve; }));
+    const notify = vi.fn();
+    const { unmount } = renderHook(() => useNativeToasts(true, notify));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("drain_client_toast_notices"));
+    const deliver = vi.mocked(listen).mock.calls[0][1];
+    const first = {
+      id: "notice", code: "platform_announcement", context: "platform", createdAt: Date.now(),
+      dedupeKey: "platform_announcement", version: "same", title: "Title", body: "Content",
+      accountKey: "a".repeat(64),
+    };
+    const second = { ...first, accountKey: "b".repeat(64) };
+    const clear = { ...first, code: "platform_announcement_clear" };
+    const send = (payload: unknown) => deliver({ event: "client-guidance-notice", id: 1, payload });
+    send(first);
+    send(first);
+    resolveQueue([second]);
+    await Promise.resolve();
+    expect(notify).toHaveBeenCalledTimes(1);
+    send(clear);
+    send(second);
+    send(clear);
+    send(first);
+    expect(notify.mock.calls.map(([notice]) => notice)).toEqual([first, clear, second, clear, first]);
+    unmount();
   });
 
   test("drops stale or future native notices instead of showing old toasts", () => {

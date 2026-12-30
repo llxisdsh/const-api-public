@@ -516,7 +516,7 @@ pub(crate) fn observe_value(status: u16, value: &Value, model: Option<&str>) -> 
     };
     let (cause, scope, rule) = match kind {
         "__invalid_credential__" => ("auth_error", "channel", "auth.credential.v1"),
-        // Codex 0.179 reports this as a sign-in requirement in a stream or
+        // Codex 0.180 reports this as a sign-in requirement in a stream or
         // HTTP 403. An explicit 5xx still describes a service failure.
         "daybreak_red_strong_session_required" if classification_status >= 500 => {
             scoped_message(classification_status, &message_lower, model)

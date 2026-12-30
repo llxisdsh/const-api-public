@@ -581,7 +581,7 @@
     "maxInputPriceUnitUsd": "USD / 1M input tokens",
     "maxInputPriceClear": "Clear",
     "maxInputPriceInvalid": "Enter a valid number between 0 and {{max}} USD, or leave blank for no limit.",
-    "maxInputPriceHint": "Leave blank for no limit. Requests still follow your channel order and automatically skip channels whose known input price exceeds your limit; if all exceed it, the request stops and shows the lowest available price.",
+    "maxInputPriceHint": "Leave blank for no limit. The limit filters routes using the model's standard short-context reference price. Routes above the limit are skipped; the request stops only when every available route exceeds it and shows the lowest reference price.",
     "maxInputPriceHintDetails": "Estimates use the bundled or channel input price times the channel multiplier, including for compatible alternatives. Channels with unknown prices remain eligible, so a limit of 0 can still incur charges.",
     "restoreDefaults": "Restore the default listening address, generate a new API key and turn off LAN access. Save to apply.",
     "messages": {
@@ -830,7 +830,8 @@
       "sectionTitle": "Checks and testing",
       "title": "Group check results",
       "fullCheck": "Full check and save",
-      "hint": "Test one model per group and check protocol capabilities",
+      "hint": "Check each group, starting with the selected text model",
+      "rejectedModel": "{{model}} was rejected. Another model in this group was selected.",
       "channelPaused": "The Other models group did not pass. Supply is paused for this channel.",
       "notChecked": "No full check yet",
       "lastChecked": "Last checked",
@@ -1047,7 +1048,7 @@
         "cursor": "Grok Build AgentService · Connect / HTTP2"
       }
     },
-    "defaultModelHint": "Test uses the selected model. Full checks prefer the lowest quoted cost in each group. Without a quote, they start at the lowest compatibility tier and work backward through its models.",
+    "defaultModelHint": "Test uses only the selected model. A full check tries it first for its group and prefers a low-cost text model in each other group.",
     "bedrockModelHint": "Prefer an OpenAI-compatible model name from bedrock-mantle. Actual capabilities follow online validation.",
     "priceRatioHintDetailed": "The limit check multiplies the reference input price by this value. The default is 1 and the maximum is {{max}}. Your provider determines the actual cost.",
     "testRunning": "Testing",
@@ -3147,6 +3148,8 @@
       "maximum_withdrawal_exceeded": "The withdrawal exceeds the per-request maximum.",
       "usage_gifts_disabled": "Usage-balance gifts are not currently available.",
       "gift_recipient_not_found": "No verified account eligible to receive this gift was found.",
+      "gift_recipient_unavailable": "The recipient's server is temporarily unavailable. Try again later.",
+      "gift_pending": "The gift amount is reserved. The server will confirm delivery automatically. Refresh later and avoid sending it again.",
       "gift_self_not_allowed": "You cannot gift the current account. Use Transfer to usage balance instead.",
       "gift_recipient_rate_limited": "Recipient lookups are too frequent. Try again later.",
       "invalid_recipient_token": "The recipient confirmation expired. Look up and confirm the recipient again.",

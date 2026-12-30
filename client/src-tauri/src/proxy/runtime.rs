@@ -2087,18 +2087,6 @@ struct InputPriceCandidate {
     model: String,
 }
 
-fn local_request_service_mode(body: &[u8]) -> &'static str {
-    let tier = crate::supplier::top_level_json_string(body, "service_tier").unwrap_or_default();
-    match tier.trim().to_ascii_lowercase().as_str() {
-        "priority" | "fast" => "priority",
-        "ultrafast" => "ultrafast",
-        "flex" => "flex",
-        _ if crate::supplier::top_level_json_string(body, "speed")
-            .is_some_and(|speed| speed.trim().eq_ignore_ascii_case("fast")) => "fast",
-        _ => "standard",
-    }
-}
-
 fn local_route_price_endpoint_kind(route: Option<&crate::surface::ApiRoute>) -> &'static str {
     let Some(route) = route else {
         return "text";
@@ -2137,7 +2125,7 @@ struct RouteBlockTracker {
 }
 
 impl RouteBlockTracker {
-    fn for_request(cfg: &ClientConfig, method: &warp::http::Method, path: &str, body: &[u8]) -> Self {
+    fn for_request(cfg: &ClientConfig, method: &warp::http::Method, path: &str, _body: &[u8]) -> Self {
         if cfg.max_input_price_usd_per_1m.is_none() {
             return Self::default();
         }
@@ -2146,19 +2134,19 @@ impl RouteBlockTracker {
             return Self::default();
         }
         let endpoint = local_route_price_endpoint_kind(route.as_ref());
-        let (mode, tokens) = if endpoint == "text" {
-            (local_request_service_mode(body), crate::context_capacity::Requirement::for_request(path, body).input_tokens)
-        } else {
-            ("standard", 0)
-        };
-        Self::new(cfg, endpoint, mode, tokens)
+        // The preference is a route affordability filter. Always compare the
+        // standard short-context reference tariff, while the request itself
+        // may use a longer context or a faster/persistent service tier.
+        Self::new(cfg, endpoint)
     }
 
-    fn new(cfg: &ClientConfig, endpoint: &'static str, mode: &'static str, tokens: u64) -> Self {
+    fn new(cfg: &ClientConfig, endpoint: &'static str) -> Self {
         let limit_usd = cfg.max_input_price_usd_per_1m;
         Self {
             limit_usd,
-            local: limit_usd.map(|_| crate::local_pricing::LocalInputPrices::new(endpoint, mode, tokens)),
+            local: limit_usd.map(|_| {
+                crate::local_pricing::LocalInputPrices::new(endpoint, "standard", 0)
+            }),
             lowest: None,
             context: None,
             platform_price_blocked: false,

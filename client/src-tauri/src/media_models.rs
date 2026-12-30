@@ -32,6 +32,14 @@ pub(crate) fn catalog_declares_gemini_image(
         }
 }
 
+/// Probe exclusion only. Lyria advertises text alongside audio, but even a
+/// normal chat request can purchase a track. This does not grant execution.
+pub(crate) fn is_music_generator(model: &str) -> bool {
+    crate::config::short_model_name(model)
+        .split_once('-')
+        .is_some_and(|(family, _)| family.eq_ignore_ascii_case("lyria"))
+}
+
 fn catalog_declares_openrouter_music(p: &crate::model::ChannelCapabilityProfile) -> bool {
     // These Chat models generate a track. Other audio outputs can be speech or conversation.
     p.catalog_metadata

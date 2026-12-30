@@ -10,7 +10,7 @@ pub(crate) use installation::installation_id;
 /// It changes together with the adapter; discovering a newer package version
 /// at runtime is not evidence that this binary implements its wire contract.
 /// The models endpoint also gates its catalog on this version's `client_version`.
-pub(crate) const BUNDLED_CODEX_CLIENT_VERSION: &str = "0.179.0";
+pub(crate) const BUNDLED_CODEX_CLIENT_VERSION: &str = "0.180.0";
 /// The subscription adapter presents one official interactive Codex client.
 /// The User-Agent prefix, `originator`, and `version` header must always name
 /// the same client family. This is a compatibility invariant, not evidence
@@ -18,8 +18,8 @@ pub(crate) const BUNDLED_CODEX_CLIENT_VERSION: &str = "0.179.0";
 pub(crate) const CODEX_ORIGINATOR: &str = "Codex Desktop";
 // Store package OpenAI.Codex 26.1215.9514.0, verified 2026-12-22. Pair the
 // packaged codex.exe with owl-app.ini's AppVersion independently of CLI releases.
-// Evidence and Core SHA256: docs/subscription-adapters.md.
-const DESKTOP_CORE_VERSION: &str = "0.179.0";
+// The wire version is pinned to the stable rust-v0.180.0 tag, not ref/codex main.
+const DESKTOP_CORE_VERSION: &str = "0.180.0";
 const DESKTOP_APP_VERSION: &str = "26.1215.71434";
 pub(crate) const LIVE_MODEL: &str = "gpt-live-1.1-codex";
 

@@ -32,14 +32,21 @@ pub(crate) fn channel_has_only_non_text_models(channel: &ChannelConfig) -> bool 
 }
 
 fn media_probe_kind(channel: &ChannelConfig, model: &str) -> Option<MediaProbeKind> {
+    use crate::media_models::is_music_generator;
     let profiles = channel
         .capability_profiles
         .iter()
         .filter(|profile| profile.model_pattern.eq_ignore_ascii_case(model))
         .collect::<Vec<_>>();
-    let non_text = profiles
-        .iter()
-        .any(|profile| profile.catalog_metadata && profile.catalog_text_output == Some(false));
+    let non_text = is_music_generator(model)
+        || profiles.iter().any(|profile| {
+            profile.catalog_metadata
+                && (profile.catalog_text_output == Some(false)
+                    || profile
+                        .catalog_source_model
+                        .as_deref()
+                        .is_some_and(is_music_generator))
+        });
     // A chat model's hosted image tool is not an Images API model. Gemini's
     // native generation operation, unlike Images, can output both text/images.
     let image = profiles.iter().any(|profile| profile.image_output)

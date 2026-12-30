@@ -226,7 +226,7 @@ pub(crate) fn load_bundled_endpoint_manifest() -> Result<VerifiedEndpointManifes
     )
 }
 
-pub(crate) fn bundled_endpoint_discovery() -> Result<EndpointDiscoveryResult> { Ok(EndpointDiscoveryResult { source: "local_only".into(), version: 0, platform_id: String::new(), legacy_home_servers: Default::default(), endpoints: Vec::new(), refresh_warning: None }) }
+pub(crate) fn bundled_endpoint_discovery() -> Result<EndpointDiscoveryResult> { Ok(EndpointDiscoveryResult { source: "local_only".into(), version: 0, platform_id: String::new(), legacy_home_servers: Default::default(), home_server_redirects: Default::default(), endpoints: Vec::new(), refresh_warning: None }) }
 
 pub(crate) fn endpoint_registry_cache_path(config_path: &Path) -> PathBuf {
     config_path.with_file_name(ENDPOINT_REGISTRY_CACHE_FILE)
@@ -342,7 +342,7 @@ pub(crate) async fn probe_endpoint_registry(
         }
         let (id, base) = previous_account_home(current);
         if !id.is_empty() {
-            Some(id)
+            Some(redirected_home_server(discovery, id))
         } else {
             let key = endpoint_api_key(base);
             let home = discovery
@@ -351,7 +351,10 @@ pub(crate) async fn probe_endpoint_registry(
                 .find(|ep| !ep.server_id.is_empty() && endpoint_api_key(&ep.base_url) == key)
                 .map(|ep| ep.server_id.as_str())
                 .or_else(|| retired_home_server(discovery, platform, &key));
-            Some(home.ok_or_else(|| anyhow!("account_home_unavailable"))?)
+            Some(
+                home.ok_or_else(|| anyhow!("account_home_unavailable"))?
+                    .to_owned(),
+            )
         }
     } else {
         None
@@ -361,7 +364,9 @@ pub(crate) async fn probe_endpoint_registry(
         let endpoint = &discovery.endpoints[index];
         if !endpoint.enabled
             || endpoint.base_url.trim().is_empty()
-            || required.is_some_and(|id| id != endpoint.server_id)
+            || required
+                .as_deref()
+                .is_some_and(|id| id != endpoint.server_id)
         {
             continue;
         }
@@ -442,6 +447,7 @@ pub(crate) fn endpoint_discovery_from_manifest(
         version: manifest.version,
         platform_id: manifest.platform_id,
         legacy_home_servers: manifest.legacy_home_servers,
+        home_server_redirects: manifest.home_server_redirects,
         endpoints: merge_discovered_endpoints(discovered),
         refresh_warning: None,
     })
@@ -479,7 +485,7 @@ pub(crate) fn fallback_endpoint_discovery(
     ))
 }
 
-pub(crate) fn trusted_endpoint_discovery(_: &Path) -> Result<EndpointDiscoveryResult> { Ok(EndpointDiscoveryResult { source: "local_only".into(), version: 0, platform_id: String::new(), legacy_home_servers: Default::default(), endpoints: Vec::new(), refresh_warning: None }) }
+pub(crate) fn trusted_endpoint_discovery(_: &Path) -> Result<EndpointDiscoveryResult> { Ok(EndpointDiscoveryResult { source: "local_only".into(), version: 0, platform_id: String::new(), legacy_home_servers: Default::default(), home_server_redirects: Default::default(), endpoints: Vec::new(), refresh_warning: None }) }
 
 fn apply_development_endpoint_preference(
     endpoints: &mut [Endpoint],
@@ -558,6 +564,29 @@ fn retired_home_server<'a>(
         return None;
     }
     discovery.legacy_home_servers.get(key).map(String::as_str)
+}
+
+fn redirected_home_server(discovery: &EndpointDiscoveryResult, server: &str) -> String {
+    let mut current = server.to_string();
+    let mut seen = HashSet::new();
+    seen.insert(current.clone());
+    // The manifest validator rejects cycles. Keep the visited-set boundary in
+    // case a caller constructs a discovery value directly.
+    while let Some(next) = discovery.home_server_redirects.get(&current) {
+        if !seen.insert(next.clone()) {
+            break;
+        }
+        current = next.clone();
+    }
+    current
+}
+
+fn account_home_redirect_matches_platform(
+    config: &ClientConfig,
+    discovery: &EndpointDiscoveryResult,
+) -> bool {
+    let platform = previous_home_platform(config);
+    platform.is_empty() || (platform != "local-dev" && platform == discovery.platform_id)
 }
 
 pub(crate) fn apply_endpoint_discovery_to_config(config: &mut ClientConfig, _: &EndpointDiscoveryResult) { crate::local_policy::enforce(config); }
@@ -902,6 +931,31 @@ fn validate_endpoint_manifest(
             ));
         }
     }
+    let known_servers = nodes()
+        .map(|endpoint| endpoint.server_id.as_str())
+        .filter(|server| !server.is_empty())
+        .collect::<HashSet<_>>();
+    for (old_server, new_server) in &manifest.home_server_redirects {
+        if !valid_server_id(old_server)
+            || old_server.trim() != old_server
+            || !valid_server_id(new_server)
+            || new_server.trim() != new_server
+            || old_server == new_server
+            || !known_servers.contains(new_server.as_str())
+        {
+            return Err(anyhow!(
+                "invalid home server redirect {old_server}->{new_server}"
+            ));
+        }
+        let mut current = old_server.as_str();
+        let mut seen = HashSet::new();
+        while let Some(next) = manifest.home_server_redirects.get(current) {
+            if !seen.insert(current) {
+                return Err(anyhow!("home server redirect cycle at {current}"));
+            }
+            current = next;
+        }
+    }
     for (origin, server) in &manifest.legacy_home_servers {
         let url = validate_registry_url(origin, "legacy account origin", "https")?;
         if url.origin().ascii_serialization() != *origin
@@ -1000,6 +1054,17 @@ fn valid_key_id(key_id: &str) -> bool {
         && key_id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn valid_server_id(server_id: &str) -> bool {
+    let bytes = server_id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 63
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
 }
 
 fn write_verified_endpoint_cache(cache_path: &Path, raw: &[u8]) -> Result<()> {

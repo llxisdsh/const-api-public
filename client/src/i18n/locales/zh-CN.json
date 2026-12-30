@@ -581,7 +581,7 @@
     "maxInputPriceUnitUsd": "美元 / 百万输入 Token",
     "maxInputPriceClear": "清除",
     "maxInputPriceInvalid": "请输入 0 到 {{max}} 元之间的有效数字，或留空表示不限制。",
-    "maxInputPriceHint": "留空不限制。请求仍按你的渠道顺序自动避开已知超价的渠道；全部超价时会停止请求，并提示当前最低可选单价。",
+    "maxInputPriceHint": "留空不限制。填写后只按模型的标准短上下文参考价筛选渠道，参考价超过上限的渠道会被跳过；所有可选渠道都超过上限时才会停止请求，并提示最低参考价。",
     "maxInputPriceHintDetails": "按内置参考输入价或渠道提供的输入价乘以渠道倍率估算，兼容替代也适用。查不到价格的渠道仍可用，填 0 也可能产生费用。",
     "restoreDefaults": "恢复默认监听地址，生成新的 API Key，并关闭局域网访问。保存后生效。",
     "messages": {
@@ -830,7 +830,8 @@
       "sectionTitle": "检测与测试",
       "title": "分组检查结果",
       "fullCheck": "完整检查并保存",
-      "hint": "每组测试一个模型，并检查协议能力",
+      "hint": "分组检查，优先使用所选文本模型",
+      "rejectedModel": "{{model}} 被拒绝，已选择同组备用模型",
       "channelPaused": "其他模型组检查未通过，渠道已暂停供应。",
       "notChecked": "尚未完整检查",
       "lastChecked": "最近检查",
@@ -1047,7 +1048,7 @@
         "cursor": "Grok Build AgentService · Connect / HTTP2"
       }
     },
-    "defaultModelHint": "单独测试使用这里选定的型号。完整检查按组优先选择报价较低的型号，无报价时优先选择兼容列表的低档型号，同档从后往前选。",
+    "defaultModelHint": "「测试」只用所选模型。完整检查优先用它检查所属组，其他组各自选择低成本的文本模型。",
     "bedrockModelHint": "推荐使用 bedrock-mantle 的 OpenAI-compatible 模型名；能力以上线检测结果为准。",
     "priceRatioHintDetailed": "检查输入单价上限时，参考输入价会乘以这个倍率。默认 1，最高 {{max}}。实际费用以上游账单为准。",
     "testRunning": "测试中",
@@ -3147,6 +3148,8 @@
       "maximum_withdrawal_exceeded": "提现金额超过单笔上限。",
       "usage_gifts_disabled": "平台暂未开放赠送使用余额。",
       "gift_recipient_not_found": "未找到可接收赠送的已验证账户。",
+      "gift_recipient_unavailable": "接收账户所在服务器暂时不可用，请稍后重试。",
+      "gift_pending": "赠送金额已预扣，服务器会自动确认结果。请勿重复赠送，稍后刷新查看。",
       "gift_self_not_allowed": "不能赠送给当前账号；请使用“转入使用余额”。",
       "gift_recipient_rate_limited": "查找收款账户过于频繁，请稍后重试。",
       "invalid_recipient_token": "收款账户确认已失效，请重新查找并确认。",

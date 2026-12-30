@@ -7127,6 +7127,75 @@ data: [DONE]\n\n",
     }
 
     #[tokio::test]
+    async fn input_price_limit_uses_standard_short_reference_for_local_priority_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let upstream = warp::post()
+            .and(warp::path!("v1" / "chat" / "completions"))
+            .map(move || {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                warp::reply::json(&serde_json::json!({
+                    "id": "chatcmpl-local-priority",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop"
+                    }]
+                }))
+            });
+        let (addr, server) = crate::bind_ephemeral!(upstream, ([127, 0, 0, 1], 0));
+        let task = tokio::spawn(server);
+
+        let mut cfg = default_config();
+        cfg.platform_supply_enabled = false;
+        cfg.account_device_api_key.clear();
+        cfg.endpoints.clear();
+        // Gemini's priority tariff is above this cap, while its standard
+        // short-context reference tariff is within it.
+        cfg.max_input_price_usd_per_1m = Some(0.4);
+        let mut channel = local_model_channel(
+            &["gemini-2.5-flash"],
+            &format!("http://{addr}/v1"),
+        );
+        channel.share_enabled = false;
+        cfg.channels = vec![channel];
+
+        let shared = Arc::new(ProxyShared::from_config(cfg, Client::new()));
+        let response = forward_with_failover(
+            warp::http::Method::POST,
+            "/v1/chat/completions",
+            "",
+            HeaderMap::new(),
+            bytes::Bytes::from_static(
+                br#"{"model":"gemini-2.5-flash","service_tier":"priority","messages":[]}"#,
+            ),
+            &shared,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The same affordability decision must survive a large context and a
+        // faster service tier. Those fields affect the frozen execution quote,
+        // but they do not create a second input-price gate.
+        let config = shared.config_snapshot();
+        let long_body = br#"{"model":"gemini-2.5-flash","service_tier":"priority","messages":[{"role":"user","content":"large context"}]}"#;
+        let mut prices = RouteBlockTracker::for_request(
+            &config,
+            &warp::http::Method::POST,
+            "/v1/chat/completions",
+            long_body,
+        );
+        assert!(prices.allows_local(&config.channels[0], "gemini-2.5-flash"));
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn input_price_limit_filters_exact_then_compatible_before_any_dispatch() {
         let mut cfg = default_config();
         cfg.platform_supply_enabled = false;

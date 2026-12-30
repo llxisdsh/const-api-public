@@ -718,14 +718,19 @@ pub(crate) fn channel_provider_hint(channel: &ChannelConfig) -> String {
     }
 }
 
-pub(crate) fn pick_primary_model(models: &[String], channel: &ChannelConfig) -> String {
-    for configured in [&channel.upstream_model, &channel.public_model] {
-        if let Some(observed) = crate::config::resolve_model_name(models, configured) {
-            return observed.to_owned();
-        }
-    }
+pub(crate) fn configured_probe_model<'a>(
+    models: &'a [String],
+    channel: &ChannelConfig,
+) -> Option<&'a str> {
+    [&channel.upstream_model, &channel.public_model]
+        .into_iter()
+        .find_map(|configured| crate::config::resolve_model_name(models, configured))
+}
 
-    crate::supplier::availability::preferred_probe_model(channel, models)
+pub(crate) fn pick_primary_model(models: &[String], channel: &ChannelConfig) -> String {
+    configured_probe_model(models, channel)
+        .map(str::to_owned)
+        .or_else(|| crate::supplier::availability::preferred_probe_model(channel, models))
         .unwrap_or_else(|| channel.default_model_from(models))
 }
 

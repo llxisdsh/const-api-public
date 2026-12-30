@@ -1167,6 +1167,29 @@ describe("channel refresh and inference command boundaries", () => {
     });
   });
 
+  it("passes an unsaved OpenRouter selection to both Test and Full Check", async () => {
+    const selected = "kimi-k3.2-flash";
+    wire.channels[0].models.push(selected);
+    const base = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === "validate_channel_upstream") {
+        return { channel: { ...wire.channels[0], default_model: selected }, health: { status: "available" } };
+      }
+      return base(command, args);
+    });
+    const { result } = renderHook(() => useAppController());
+    await waitFor(() => expect(result.current.selectedChannel.id).toBe("refresh-channel"));
+    act(() => result.current.updateSupplier({ default_model: selected, upstream_model: selected, public_model: selected }));
+    await act(async () => { await result.current.testSupplierUpstream(); });
+    expect(invoke).toHaveBeenCalledWith("test_channel_upstream", expect.objectContaining({ model: selected }));
+    expect(wire.channels[0].default_model).toBe("vendor/selected");
+    await act(async () => { await result.current.saveSupplierChanges(result.current.selectedChannel, true); });
+    expect(invoke).toHaveBeenCalledWith("validate_channel_upstream", {
+      channel: expect.objectContaining({ default_model: selected }),
+    });
+    expect(wire.channels[0].default_model).toBe(selected);
+  });
+
   it.each([true, false])("full check stays local for either stored sharing flag (%s)", async (shared) => {
     wire.channels[0].enabled = true;
     wire.channels[0].share_enabled = shared;

@@ -186,7 +186,7 @@ fn prepare_codex_subscription_adjustment(
         }
     }
     metadata.remove("installation_id");
-    // Codex 0.179 includes the sending client's originator in HTTP and WS bodies.
+    // Codex 0.180 includes the sending client's originator in HTTP and WS bodies.
     // The virtual session header is reserved for the submitter's own eligible
     // first-party connection. It cannot be reused on a supplier account.
     metadata.remove("ws_request_header_oai_client_session");
@@ -1488,6 +1488,53 @@ mod native_codex_endpoint_tests {
                 assert_eq!(metadata["extra"], "keep");
             }
         }
+    }
+
+    #[test]
+    fn codex_0180_internal_turn_metadata_survives_subscription_scoping() {
+        let body = serde_json::json!({
+            "model": "gpt-5.6",
+            "input": [],
+            "client_metadata": {
+                "session_id": "caller-session",
+                "thread_id": "caller-thread",
+                "x-codex-turn-metadata": serde_json::json!({
+                    "installation_id": "caller-installation",
+                    "sampling_request_id": "550e8400-e29b-41d4-a716-446655440000",
+                    "predecessor_response_ids": ["resp_parent", "resp_pending"]
+                }).to_string()
+            }
+        })
+        .to_string();
+
+        let scoped = prepare_codex_subscription_body(
+            "channel-0180",
+            "",
+            &body,
+            Some("caller-cache"),
+            None,
+        )
+        .expect("scope Codex 0.180 metadata");
+        let value: serde_json::Value = serde_json::from_str(&scoped).unwrap();
+        let turn_metadata: serde_json::Value = serde_json::from_str(
+            value["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            turn_metadata["installation_id"],
+            crate::codex_identity::installation_id("channel-0180").unwrap()
+        );
+        assert_eq!(
+            turn_metadata["sampling_request_id"],
+            "550e8400-e29b-41d4-a716-446655440000"
+        );
+        assert_eq!(
+            turn_metadata["predecessor_response_ids"],
+            serde_json::json!(["resp_parent", "resp_pending"])
+        );
     }
 
     #[test]

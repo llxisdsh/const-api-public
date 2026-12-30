@@ -1,3 +1,5 @@
+import type { AnnouncementIdentity } from "./platformAnnouncements";
+
 export type GuidanceNoticeTone = "info" | "success" | "warning" | "error" | "decision" | "local";
 
 export type GuidanceNoticePage = "access" | "supplier" | "account" | "about";
@@ -31,7 +33,7 @@ export type GuidanceNotice = {
   footnote?: string;
   actions?: GuidanceNoticeAction[];
   dismissible?: boolean;
-  persistentDismissalKey?: string;
+  announcement?: AnnouncementIdentity;
 };
 
 export const MAX_ACTIVE_GUIDANCE_NOTICES = 20;

@@ -705,7 +705,12 @@ fn catalog_probe_cost(entry: &serde_json::Value) -> Option<u64> {
             .or_else(|| value.as_str()?.parse::<f64>().ok())?;
         (number.is_finite() && number >= 0.0).then_some(number)
     };
-    let cost = (price("prompt")? * 32.0 + price("completion")? * 16.0) * 1_000_000_000.0;
+    // A fixed fee can be the entire quote even when both token prices are zero.
+    let request = match entry.get("pricing")?.get("request") {
+        None | Some(serde_json::Value::Null) => 0.0,
+        Some(_) => price("request")?,
+    };
+    let cost = (request + price("prompt")? * 32.0 + price("completion")? * 16.0) * 1_000_000_000.0;
     (cost.is_finite() && cost <= u64::MAX as f64).then(|| cost.ceil() as u64)
 }
 
@@ -1215,6 +1220,25 @@ mod tests {
         assert_eq!(
             crate::coding_gateway::catalog_supports_protocol(&models[2], "anthropic_messages"),
             Some(true)
+        );
+    }
+
+    #[test]
+    fn probe_cost_counts_fixed_fees_without_turning_invalid_quotes_into_free_models() {
+        let quote = |fee| {
+            catalog_probe_cost(&serde_json::json!({
+                "pricing": {"prompt": "0", "completion": "0", "request": fee}
+            }))
+        };
+        assert_eq!(quote("0.1"), Some(100_000_000));
+        assert_eq!(quote("0"), Some(0));
+        assert_eq!(quote("-1"), None);
+        assert_eq!(quote("unknown"), None);
+        assert_eq!(
+            catalog_probe_cost(&serde_json::json!({
+                "pricing": {"prompt": "0.000001", "completion": "0"}
+            })),
+            Some(32_000)
         );
     }
 

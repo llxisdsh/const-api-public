@@ -12,7 +12,7 @@ const runtimeGroup = (group: string, status = "available"): AvailabilityGroupRes
 describe("AvailabilityGroupChecks", () => {
   it("keeps the result area visible without inventing checks", () => {
     const { container } = render(<AvailabilityGroupChecks checks={[]} />);
-    expect(screen.getByText("每组测试一个模型，并检查协议能力")).toBeInTheDocument();
+    expect(screen.getByText("分组检查，优先使用所选文本模型")).toBeInTheDocument();
     expect(screen.getByText("尚未完整检查")).toBeInTheDocument();
     expect(container.querySelectorAll("details")).toHaveLength(0);
     expect(container.querySelector("time")).toBeNull();
@@ -23,7 +23,7 @@ describe("AvailabilityGroupChecks", () => {
       { name: "availability_group", capability: "openai_closed", status: "available", message: "gpt-luna: 1 attempt" },
     ]} />);
     expect(screen.getByText("其他模型组检查未通过，渠道已暂停供应。")).toBeInTheDocument();
-    const summary = screen.getByRole("button", { name: /^每组测试一个模型/ });
+    const summary = screen.getByRole("button", { name: /^分组检查，优先使用/ });
     fireEvent.click(summary);
     expect(summary).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("qwen-27b: HTTP 503; 2 attempts")).toBeVisible();
@@ -35,6 +35,19 @@ describe("AvailabilityGroupChecks", () => {
     expect(screen.queryByText("暂停供应")).not.toBeInTheDocument();
   });
 
+  it("distinguishes a rejected sample from the result of the second check", () => {
+    render(<AvailabilityGroupChecks checks={[]} groups={[
+      { ...runtimeGroup("other", "suspended"), model_rejections_only: true,
+        rejected_model: "qwen-27b", representative: "deepseek-chat", attempts: 2 },
+      runtimeGroup("openai_closed"),
+    ]} />);
+    fireEvent.click(screen.getByRole("button", { name: /^分组检查，优先使用/ }));
+    expect(screen.getByText("qwen-27b 被拒绝，已选择同组备用模型")).toBeVisible();
+    expect(screen.getByText("测试模型: deepseek-chat")).toBeVisible();
+    expect(screen.getByText("请求 2 次")).toBeVisible();
+    expect(screen.queryByText(/渠道已暂停供应/)).not.toBeInTheDocument();
+  });
+
   it("shows current runtime results even when config evidence is empty", () => {
     const group = runtimeGroup("openai_closed");
     group.representative = "openai/gpt-luna";
@@ -42,7 +55,7 @@ describe("AvailabilityGroupChecks", () => {
     expect(screen.getByText("OpenAI 闭源模型")).toBeInTheDocument();
     expect(screen.queryByText("尚未完整检查")).not.toBeInTheDocument();
     expect(container.querySelector("time")).toHaveAttribute("datetime", new Date(group.checked_at * 1000).toISOString());
-    const summary = screen.getByRole("button", { name: /^每组测试一个模型/ });
+    const summary = screen.getByRole("button", { name: /^分组检查，优先使用/ });
     expect(summary).toContainElement(container.querySelector("time"));
     expect(summary).not.toHaveTextContent(/通过|暂停供应|最近检查|（/);
     expect(container.querySelector("time")).toHaveAttribute("title", expect.stringContaining("最近检查:"));
@@ -67,7 +80,7 @@ describe("AvailabilityGroupChecks", () => {
     render(<AvailabilityGroupChecks checks={[]} groups={[{
       ...runtimeGroup("google_closed", status), representative: "gemini-4-hydrogen", attempts,
     }]} />);
-    fireEvent.click(screen.getByRole("button", { name: /^每组测试一个模型/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^分组检查，优先使用/ }));
     expect(screen.getByText(label)).toBeVisible();
     expect(screen.getByText(count)).toBeVisible();
     if (status === "available") expect(screen.queryByText("请求 0 次")).not.toBeInTheDocument();
